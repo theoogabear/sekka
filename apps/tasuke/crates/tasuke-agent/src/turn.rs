@@ -122,6 +122,13 @@ pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Con
         }
         let _ = mem.touch_project(pid);
     }
+    // Official ACP providers (e.g. Google Antigravity) run entirely inside
+    // their own unmodified ACP binary so Tasuke's HTTP loop never touches
+    // Google OAuth tokens or endpoints.
+    if options.wire() == crate::provider::Wire::Acp {
+        crate::acp::run(session, text, options, ctl);
+        return;
+    }
     // A cloud key is looked up here, on the turn's thread: a locked keyring may
     // ask to be unlocked, and the window mustn't wait for that.
     options.resolve_key();

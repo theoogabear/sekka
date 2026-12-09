@@ -82,6 +82,13 @@ impl Paths {
     pub fn sessions_dir(&self) -> PathBuf {
         self.data_dir.join("sessions")
     }
+
+    /// `~/.local/share/tasuke/antigravity/gemini`: isolated `--gemini-dir` owned
+    /// solely by the unmodified `antigravity acp` binary. Tasuke never reads
+    /// credentials from this directory.
+    pub fn antigravity_gemini_dir(&self) -> PathBuf {
+        self.data_dir.join("antigravity").join("gemini")
+    }
 }
 
 /// `config.toml`. Unknown tables and keys are kept when it is saved again,

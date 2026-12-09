@@ -122,6 +122,7 @@ pub fn timing(key: &str, catalog: &Catalog, hw: &Hardware) -> Option<Measured> {
         return Some(match r.provider {
             CloudProvider::Anthropic => made(74.3, 1180, None, 331, "Anthropic".into()),
             CloudProvider::OpenAi => made(96.1, 2240, None, 402, "OpenAI".into()),
+            CloudProvider::Google => made(85.0, 950, None, 350, "Google".into()),
         });
     }
     let entry = catalog.get(&ModelId::new(key))?;
@@ -135,6 +136,7 @@ pub fn account_models(p: CloudProvider) -> Vec<String> {
     let names: &[&str] = match p {
         CloudProvider::Anthropic => &["Claude Fable 5.1", "Claude Opus 5.5", "Claude Sonnet 5.5", "Claude Haiku 5.5"],
         CloudProvider::OpenAi => &["GPT-6 Astra", "GPT-6.1 Terra", "GPT-6 Luna"],
+        CloudProvider::Google => &["Antigravity Default"],
     };
     names.iter().map(|n| (*n).to_owned()).collect()
 }

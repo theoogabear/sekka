@@ -677,7 +677,34 @@ pub fn accounts() -> Vec<(CloudProvider, Account)> {
     CloudProvider::ALL
         .iter()
         .map(|&p| {
-            let a = if p == CloudProvider::OpenAi
+            let a = if p == CloudProvider::Google {
+                match tasuke_models::acp::probe(&paths) {
+                    tasuke_models::AcpStatus::Ready { agent_name, .. } => Account::Acp {
+                        agent_name,
+                        connected: true,
+                        binary_missing: false,
+                        error: None,
+                    },
+                    tasuke_models::AcpStatus::NotSignedIn { agent_name, .. } => Account::Acp {
+                        agent_name,
+                        connected: false,
+                        binary_missing: false,
+                        error: None,
+                    },
+                    tasuke_models::AcpStatus::BinaryMissing => Account::Acp {
+                        agent_name: "Antigravity".into(),
+                        connected: false,
+                        binary_missing: true,
+                        error: None,
+                    },
+                    tasuke_models::AcpStatus::Error(e) => Account::Acp {
+                        agent_name: "Antigravity".into(),
+                        connected: false,
+                        binary_missing: false,
+                        error: Some(e),
+                    },
+                }
+            } else if p == CloudProvider::OpenAi
                 && let tasuke_models::ChatGptStatus::SignedIn { label, plan_usage, .. } =
                     tasuke_models::chatgpt::status(&paths)
             {
@@ -695,6 +722,38 @@ pub fn accounts() -> Vec<(CloudProvider, Account)> {
             (p, a)
         })
         .collect()
+}
+
+/// Complete official Google Antigravity ACP sign-in (`antigravity acp --login`)
+/// and return the models exposed to `clientInfo.name = "tasuke"`.
+pub fn connect_google_acp(
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stream: Option<MsgSender<Msg>>,
+) -> Result<(String, Vec<tasuke_models::CloudModelInfo>), String> {
+    let paths = Paths::from_env();
+    match tasuke_models::acp::login_with_url_callback(&paths, &cancel, |url| {
+        if let Some(s) = &stream {
+            let _ = s.send(Msg::ConnectAuthUrl(url.to_owned()));
+        }
+    })? {
+        tasuke_models::AcpStatus::Ready { agent_name, models, .. } => Ok((agent_name, models)),
+        tasuke_models::AcpStatus::NotSignedIn { .. } => {
+            Err("Sign-in finished, but Antigravity ACP still requires authentication.".into())
+        }
+        tasuke_models::AcpStatus::BinaryMissing => {
+            Err("Antigravity CLI (`antigravity` or `agy`) wasn't found on PATH. Install Antigravity from Sekka's catalog first.".into())
+        }
+        tasuke_models::AcpStatus::Error(e) => Err(e),
+    }
+}
+
+/// Fetch live models exposed by the currently signed-in Antigravity ACP server.
+pub fn google_models() -> Vec<tasuke_models::CloudModelInfo> {
+    let paths = Paths::from_env();
+    match tasuke_models::acp::probe(&paths) {
+        tasuke_models::AcpStatus::Ready { models, .. } => models,
+        _ => Vec::new(),
+    }
 }
 
 /// Complete OpenAI's official "Sign in with ChatGPT" browser OAuth flow and
@@ -739,6 +798,12 @@ pub fn connect(p: CloudProvider, key: &ApiKey) -> Result<Vec<String>, String> {
 /// ChatGPT subscription is active.
 pub fn disconnect(p: CloudProvider) -> Vec<(CloudProvider, Account)> {
     let paths = Paths::from_env();
+    if p == CloudProvider::Google {
+        if let Err(e) = tasuke_models::acp::logout(&paths) {
+            log::warn!("signing out of Antigravity ACP: {e}");
+        }
+        return accounts();
+    }
     if p == CloudProvider::OpenAi
         && matches!(tasuke_models::chatgpt::status(&paths), tasuke_models::ChatGptStatus::SignedIn { .. })
     {

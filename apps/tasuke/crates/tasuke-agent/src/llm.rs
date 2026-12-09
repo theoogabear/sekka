@@ -189,6 +189,7 @@ impl Client {
                 self.desktop_active,
                 self.act,
             ),
+            Wire::Acp => unreachable!("ACP turns are handled by crate::acp, never the HTTP LLM client"),
         }
     }
 
@@ -197,6 +198,7 @@ impl Client {
             Wire::Chat => "chat/completions",
             Wire::Anthropic => "messages",
             Wire::Responses => "responses",
+            Wire::Acp => unreachable!("ACP turns do not use HTTP endpoints"),
         };
         format!("{}/{path}", self.base_url)
     }
@@ -205,11 +207,16 @@ impl Client {
     fn headers(&self) -> Vec<(String, String)> {
         let Some(k) = &self.api_key else { return Vec::new() };
         match self.wire {
-            Wire::Chat | Wire::Responses => vec![("Authorization".into(), format!("Bearer {k}"))],
+            Wire::Chat => vec![("Authorization".into(), format!("Bearer {k}"))],
+            Wire::Responses => vec![
+                ("Authorization".into(), format!("Bearer {k}")),
+                ("User-Agent".into(), tasuke_models::cloud::USER_AGENT.into()),
+            ],
             Wire::Anthropic => {
                 let mut h = vec![
                     ("x-api-key".into(), k.clone()),
                     ("anthropic-version".into(), tasuke_models::cloud::ANTHROPIC_VERSION.into()),
+                    ("User-Agent".into(), tasuke_models::cloud::USER_AGENT.into()),
                 ];
                 if let Some(beta) = crate::anthropic::betas_with_tools(
                     &self.model,
@@ -221,6 +228,7 @@ impl Client {
                 }
                 h
             }
+            Wire::Acp => Vec::new(),
         }
     }
 
@@ -639,6 +647,7 @@ impl Accumulator {
             }
             Wire::Anthropic => crate::anthropic::feed(self, v)?,
             Wire::Responses => crate::responses::feed(self, v)?,
+            Wire::Acp => Vec::new(),
         };
         if !out.is_empty() {
             let now = Instant::now();

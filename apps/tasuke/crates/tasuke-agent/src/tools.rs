@@ -357,7 +357,7 @@ pub(crate) fn accepted_names(o: &Options, schemas: &[Value]) -> Vec<String> {
                 out.push("computer".into());
             }
         }
-        None => {}
+        Some(tasuke_models::CloudProvider::Google) | None => {}
     }
     out
 }
@@ -759,7 +759,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             let allow_native = match o.provider {
                 Some(tasuke_models::CloudProvider::OpenAi) => o.tools.openai.local_shell,
                 Some(tasuke_models::CloudProvider::Anthropic) => o.tools.anthropic.bash,
-                None => false,
+                Some(tasuke_models::CloudProvider::Google) | None => false,
             };
             if !g.run_command && !allow_native {
                 return tool_off("Run commands");
@@ -838,6 +838,9 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
         ToolCall::McpApproval { server_label, tool_name, .. } => Approval::Ask {
             reason: format!("Remote MCP server {server_label:?} wants to run {tool_name:?}."),
         },
+        ToolCall::AcpTool { title, .. } => Approval::Ask {
+            reason: format!("Antigravity requested permission for {title:?}."),
+        },
         ToolCall::SystemUsage => {
             if g.system_usage { Approval::None } else { tool_off("System usage") }
         }
@@ -867,7 +870,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             let allow_native = match o.provider {
                 Some(tasuke_models::CloudProvider::OpenAi) => o.tools.openai.computer_use,
                 Some(tasuke_models::CloudProvider::Anthropic) => o.tools.anthropic.computer,
-                None => false,
+                Some(tasuke_models::CloudProvider::Google) | None => false,
             };
             if !g.desktop_control && !allow_native {
                 tool_off("Desktop control")
@@ -1180,6 +1183,7 @@ pub(crate) fn execute(
         ToolCall::McpApproval { server_label, tool_name, .. } => {
             Outcome::text(ToolOutput::done(format!("Approved MCP tool {server_label}/{tool_name}.")))
         }
+        ToolCall::AcpTool { title, .. } => Outcome::text(ToolOutput::done(format!("Approved ACP action {title}."))),
         ToolCall::Invalid { error, .. } => Outcome::text(ToolOutput::failed(error.clone())),
         action => {
             let done = match action {

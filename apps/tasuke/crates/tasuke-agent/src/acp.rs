@@ -1,0 +1,879 @@
+//! Official Google Antigravity Agent Client Protocol (ACP) turn runner.
+//!
+//! When `CloudProvider::Google` (`Wire::Acp`) is selected, Tasuke delegates the
+//! entire turn to the unmodified official `antigravity acp --stdio` binary over
+//! standard ACP JSON-RPC rather than calling Google's HTTP endpoints from
+//! `tasuke-agent`. Tasuke identifies itself honestly via `clientInfo: { name:
+//! "tasuke", ... }`, never accesses Google OAuth tokens, and surfaces
+//! `session/request_permission` requests through Tasuke's native approval cards.
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tasuke_models::{Paths, acp as acp_model};
+
+use crate::agent::Control;
+use crate::chat::Message;
+use crate::event::{Approval, Decision, Event, FinishReason, Level, ToolCall, ToolOutput, ToolStatus, Usage};
+use crate::ids::{CallId, Timestamp, TurnNumber};
+use crate::memory::Memory;
+use crate::options::{Options, home_dir};
+use crate::session::{Record, Session, Writer};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+struct AcpOut<'a> {
+    ctl: &'a Control,
+    writer: Option<Writer>,
+    turn: TurnNumber,
+    pending: Option<Event>,
+}
+
+impl AcpOut<'_> {
+    fn send(&mut self, event: Event) {
+        self.ctl.send(event.clone());
+        match (&mut self.pending, &event) {
+            (Some(Event::TextDelta { text: a }), Event::TextDelta { text: b }) => a.push_str(b),
+            (Some(Event::ReasoningDelta { text: a }), Event::ReasoningDelta { text: b }) => a.push_str(b),
+            _ => {
+                self.flush();
+                if matches!(event, Event::TextDelta { .. } | Event::ReasoningDelta { .. }) {
+                    self.pending = Some(event);
+                } else {
+                    self.record(&Record::Event { turn: self.turn, event });
+                }
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(e) = self.pending.take() {
+            self.record(&Record::Event { turn: self.turn, event: e });
+        }
+    }
+
+    fn record(&mut self, record: &Record) {
+        if let Some(w) = &mut self.writer
+            && let Err(e) = w.append(record)
+        {
+            log::warn!("tasuke(acp): writing the session: {e}");
+            self.writer = None;
+        }
+    }
+
+    fn finish(&mut self, reason: FinishReason, usage: Usage) {
+        self.send(Event::TurnFinished { reason, usage, decode_tps: None });
+        self.flush();
+        if let Some(w) = &mut self.writer {
+            let _ = w.sync();
+        }
+    }
+}
+
+struct AcpProcess {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<Value>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    next_id: u64,
+}
+
+impl AcpProcess {
+    fn spawn(binary: &std::path::Path, gemini_dir: &std::path::Path) -> Result<Self, String> {
+        let mut child = Command::new(binary)
+            .args(acp_model::stdio_args(gemini_dir))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("starting {} acp: {e}", binary.display()))?;
+        let stdin = child.stdin.take().ok_or_else(|| "missing stdin pipe".to_owned())?;
+        let stdout = child.stdout.take().ok_or_else(|| "missing stdout pipe".to_owned())?;
+        let (tx, rx) = mpsc::channel::<Value>();
+        let reader = std::thread::Builder::new()
+            .name("tasuke-acp-read".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                        && tx.send(v).is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("spawning ACP reader thread: {e}"))?;
+        Ok(Self { child, stdin, rx, reader: Some(reader), next_id: 1 })
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn write_json(&mut self, v: &Value) -> Result<(), String> {
+        let line = format!("{v}\n");
+        self.stdin.write_all(line.as_bytes()).map_err(|e| format!("writing to ACP server: {e}"))?;
+        self.stdin.flush().map_err(|e| format!("flushing ACP server: {e}"))
+    }
+
+    fn call(&mut self, method: &str, params: Value, ctl: &Control, timeout: Duration) -> Result<Value, RpcError> {
+        let id = self.alloc_id();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.write_json(&req).map_err(RpcError::Transport)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if ctl.cancelled() {
+                return Err(RpcError::Cancelled);
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RpcError::Transport(format!("ACP {method} timed out")));
+            };
+            match self.rx.recv_timeout(rem.min(POLL_INTERVAL)) {
+                Ok(msg) => {
+                    if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                        if let Some(err) = msg.get("error") {
+                            let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+                            let message = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("ACP request failed")
+                                .to_owned();
+                            return Err(RpcError::Server { code, message });
+                        }
+                        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(RpcError::Transport(format!("ACP server closed before answering {method}")));
+                }
+            }
+        }
+    }
+
+    fn shutdown(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+    }
+}
+
+enum RpcError {
+    Cancelled,
+    Transport(String),
+    Server { code: i64, message: String },
+}
+
+/// Run one user turn through the official unmodified Antigravity ACP binary.
+pub(crate) fn run(session: &Session, text: &str, options: Options, ctl: &Control) {
+    let (_history, last) = session.history().unwrap_or_else(|_| (Vec::new(), TurnNumber(0)));
+    let turn = last.next();
+    let writer = match Writer::open(session) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            ctl.send(Event::Notice { level: Level::Warning, text: format!("This conversation can't be saved: {e}") });
+            None
+        }
+    };
+    let mut out = AcpOut { ctl, writer, turn, pending: None };
+    out.record(&Record::User { turn, text: text.to_owned(), at: Timestamp::now() });
+    out.send(Event::TurnStarted { turn });
+
+    let (reason, assistant_text) = run_inner(session, text, &options, ctl, &mut out);
+    if !assistant_text.trim().is_empty() {
+        out.record(&Record::Message { message: Message::user(text.to_owned()) });
+        out.record(&Record::Message { message: Message::assistant(assistant_text) });
+    }
+    out.finish(reason, Usage::default());
+}
+
+fn run_inner(
+    session: &Session,
+    text: &str,
+    options: &Options,
+    ctl: &Control,
+    out: &mut AcpOut<'_>,
+) -> (FinishReason, String) {
+    let Some(binary) = acp_model::find_binary() else {
+        out.send(Event::Error {
+            text: "Antigravity CLI (`antigravity` or `agy`) wasn't found on PATH. Install Antigravity from Sekka's catalog, then sign in with `tasuke account login google`.".into(),
+            retryable: false,
+        });
+        return (FinishReason::Failed, String::new());
+    };
+
+    let paths = Paths {
+        config_dir: Paths::from_env().config_dir,
+        data_dir: options.data_dir.path().to_path_buf(),
+        runtime_dir: Paths::from_env().runtime_dir,
+    };
+    let gemini_dir = match acp_model::ensure_gemini_dir(&paths) {
+        Ok(d) => d,
+        Err(e) => {
+            out.send(Event::Error { text: format!("preparing Antigravity data directory: {e}"), retryable: false });
+            return (FinishReason::Failed, String::new());
+        }
+    };
+
+    let mut proc = match AcpProcess::spawn(&binary, &gemini_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            out.send(Event::Error { text: e, retryable: true });
+            return (FinishReason::Failed, String::new());
+        }
+    };
+
+    // 1. Honest ACP initialize handshake (`clientInfo.name = "tasuke"`).
+    let init_id = proc.alloc_id();
+    let init_req = acp_model::initialize_request(init_id);
+    if let Err(e) = proc.write_json(&init_req) {
+        proc.shutdown();
+        out.send(Event::Error { text: e, retryable: true });
+        return (FinishReason::Failed, String::new());
+    }
+    let init_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    loop {
+        if ctl.cancelled() {
+            proc.shutdown();
+            return (FinishReason::Cancelled, String::new());
+        }
+        let Some(rem) = init_deadline.checked_duration_since(Instant::now()) else {
+            proc.shutdown();
+            out.send(Event::Error { text: "Antigravity ACP server timed out during initialize".into(), retryable: true });
+            return (FinishReason::Failed, String::new());
+        };
+        match proc.rx.recv_timeout(rem.min(POLL_INTERVAL)) {
+            Ok(msg) if msg.get("id").and_then(Value::as_u64) == Some(init_id) => {
+                if let Some(err) = msg.get("error") {
+                    let m = err.get("message").and_then(Value::as_str).unwrap_or("initialize failed");
+                    proc.shutdown();
+                    out.send(Event::Error { text: format!("Antigravity ACP initialize failed: {m}"), retryable: false });
+                    return (FinishReason::Failed, String::new());
+                }
+                break;
+            }
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                proc.shutdown();
+                out.send(Event::Error { text: "Antigravity ACP server exited during initialize".into(), retryable: true });
+                return (FinishReason::Failed, String::new());
+            }
+        }
+    }
+
+    // 2. Resume existing ACP session for this conversation, or start a new one.
+    let cwd: PathBuf = options
+        .working_dir
+        .clone()
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(home_dir);
+    let cwd_str = cwd.display().to_string();
+
+    let mut acp_session_id = None;
+    if let Some(existing_id) = session.acp_session_id() {
+        let load_params = json!({
+            "sessionId": existing_id,
+            "cwd": cwd_str,
+            "mcpServers": [],
+        });
+        match proc.call("session/load", load_params, ctl, HANDSHAKE_TIMEOUT) {
+            Ok(_) => acp_session_id = Some(existing_id),
+            Err(RpcError::Cancelled) => {
+                proc.shutdown();
+                return (FinishReason::Cancelled, String::new());
+            }
+            Err(_) => {
+                // Fall back cleanly to creating a fresh ACP session.
+            }
+        }
+    }
+
+    if acp_session_id.is_none() {
+        let append_context = build_appended_context(options);
+        let mut new_params = json!({
+            "cwd": cwd_str,
+            "mcpServers": [],
+        });
+        if !append_context.is_empty() {
+            new_params["_meta"] = json!({
+                "antigravity": {
+                    "systemPrompt": {
+                        "append": append_context,
+                    }
+                }
+            });
+        }
+        match proc.call("session/new", new_params, ctl, HANDSHAKE_TIMEOUT) {
+            Ok(res) => {
+                let Some(sid) = res
+                    .get("sessionId")
+                    .or_else(|| res.get("session_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    proc.shutdown();
+                    out.send(Event::Error {
+                        text: "Antigravity ACP returned no sessionId".into(),
+                        retryable: false,
+                    });
+                    return (FinishReason::Failed, String::new());
+                };
+                out.record(&Record::AcpSession { session_id: sid.to_owned(), at: Timestamp::now() });
+                acp_session_id = Some(sid.to_owned());
+            }
+            Err(RpcError::Cancelled) => {
+                proc.shutdown();
+                return (FinishReason::Cancelled, String::new());
+            }
+            Err(RpcError::Server { code, message }) => {
+                proc.shutdown();
+                let friendly = if code == -32000 || message.to_ascii_lowercase().contains("auth") {
+                    "Not signed in to Google (Antigravity ACP). Run `tasuke account login google` or connect Google in Models.".to_owned()
+                } else {
+                    format!("Antigravity ACP session/new failed: {message}")
+                };
+                out.send(Event::Error { text: friendly, retryable: false });
+                return (FinishReason::Failed, String::new());
+            }
+            Err(RpcError::Transport(e)) => {
+                proc.shutdown();
+                out.send(Event::Error { text: e, retryable: true });
+                return (FinishReason::Failed, String::new());
+            }
+        }
+    }
+
+    let acp_sid = acp_session_id.expect("acp_session_id set above");
+
+    // 3. Optional model selection (only when user picked a specific model id).
+    let model = options.model.trim();
+    if !model.is_empty() && model != acp_model::DEFAULT_MODEL_ID {
+        let set_params = json!({
+            "sessionId": acp_sid,
+            "modelId": model,
+        });
+        if let Err(RpcError::Server { message, .. }) = proc.call("session/set_model", set_params, ctl, HANDSHAKE_TIMEOUT) {
+            out.send(Event::Notice {
+                level: Level::Warning,
+                text: format!("Antigravity kept its default model (could not select {model}: {message})."),
+            });
+        }
+    }
+
+    // 4. Build prompt content blocks (text + optional read-only vision frame).
+    let mut prompt_blocks = vec![json!({"type": "text", "text": text})];
+    if options.screen_vision
+        && options.vision
+        && options.vision_policy != crate::vision::VisionPolicy::Off
+        && let Some(frame) = &options.preflight_frame
+        && let Ok(encoded) = frame.encode_overview(options.vision_max_width, crate::vision::DEFAULT_JPEG_QUALITY)
+    {
+        prompt_blocks.push(json!({
+            "type": "image",
+            "data": crate::llm::base64(&encoded.bytes),
+            "mimeType": "image/jpeg",
+        }));
+    }
+
+    let prompt_id = proc.alloc_id();
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": prompt_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": acp_sid,
+            "prompt": prompt_blocks,
+        }
+    });
+    if let Err(e) = proc.write_json(&prompt_req) {
+        proc.shutdown();
+        out.send(Event::Error { text: e, retryable: true });
+        return (FinishReason::Failed, String::new());
+    }
+
+    // 5. Stream notifications, handle permission requests, and wait for prompt completion.
+    let mut assistant_text = String::new();
+    let mut announced_tools: HashSet<String> = HashSet::new();
+    let mut cancel_sent = false;
+    let prompt_deadline = Instant::now() + options.request_timeout;
+
+    let reason = loop {
+        if ctl.cancelled() && !cancel_sent {
+            cancel_sent = true;
+            let _ = proc.write_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": acp_sid },
+            }));
+        }
+        if Instant::now() > prompt_deadline {
+            out.send(Event::Error { text: "Antigravity ACP turn timed out".into(), retryable: true });
+            break FinishReason::TimeLimit;
+        }
+        let msg = match proc.rx.recv_timeout(POLL_INTERVAL) {
+            Ok(v) => v,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel_sent {
+                    break FinishReason::Cancelled;
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if cancel_sent {
+                    break FinishReason::Cancelled;
+                }
+                out.send(Event::Error {
+                    text: "Antigravity ACP server disconnected before finishing the turn".into(),
+                    retryable: true,
+                });
+                break FinishReason::Failed;
+            }
+        };
+
+        // Final response to session/prompt.
+        if msg.get("id").and_then(Value::as_u64) == Some(prompt_id) {
+            if let Some(err) = msg.get("error") {
+                let m = err.get("message").and_then(Value::as_str).unwrap_or("ACP prompt failed");
+                out.send(Event::Error { text: format!("Antigravity ACP error: {m}"), retryable: false });
+                break FinishReason::Failed;
+            }
+            let stop = msg
+                .pointer("/result/stopReason")
+                .or_else(|| msg.pointer("/result/stop_reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("end_turn");
+            break if stop == "cancelled" || cancel_sent {
+                FinishReason::Cancelled
+            } else {
+                FinishReason::Answered
+            };
+        }
+
+        // Incoming JSON-RPC method (notification or server->client request).
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            continue;
+        };
+        match method {
+            "session/update" => {
+                handle_session_update(&msg, &mut assistant_text, &mut announced_tools, out);
+            }
+            "session/request_permission" => {
+                if let Some(req_id) = msg.get("id").cloned() {
+                    let cancelled = handle_permission_request(
+                        req_id,
+                        msg.get("params").unwrap_or(&Value::Null),
+                        options,
+                        ctl,
+                        &mut proc,
+                        &mut announced_tools,
+                        out,
+                    );
+                    if cancelled && !cancel_sent {
+                        cancel_sent = true;
+                        let _ = proc.write_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": { "sessionId": acp_sid },
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+
+    proc.shutdown();
+    (reason, assistant_text)
+}
+
+fn build_appended_context(options: &Options) -> String {
+    let mut sections = Vec::new();
+    if let Ok(mem) = Memory::load(&options.data_dir) {
+        if let Some(pid) = options.project.as_deref()
+            && let Some(proj) = mem.project(pid)
+        {
+            let block = crate::projects::project_context_block(proj);
+            if !block.trim().is_empty() {
+                sections.push(block);
+            }
+        }
+        let mblock = mem.prompt_block_for(options.project.as_deref(), options.session.as_ref().map(|s| s.as_str()));
+        if !mblock.trim().is_empty() {
+            sections.push(mblock);
+        }
+    }
+    sections.join("\n\n")
+}
+
+fn handle_session_update(
+    msg: &Value,
+    assistant_text: &mut String,
+    announced_tools: &mut HashSet<String>,
+    out: &mut AcpOut<'_>,
+) {
+    let update = msg
+        .pointer("/params/update")
+        .or_else(|| msg.get("params"))
+        .unwrap_or(&Value::Null);
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("session_update"))
+        .or_else(|| update.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "agent_thought_chunk" => {
+            if let Some(t) = extract_content_text(update.get("content"))
+                && !t.is_empty()
+            {
+                out.send(Event::ReasoningDelta { text: t });
+            }
+        }
+        "agent_message_chunk" => {
+            if let Some(t) = extract_content_text(update.get("content"))
+                && !t.is_empty()
+            {
+                assistant_text.push_str(&t);
+                out.send(Event::TextDelta { text: t });
+            }
+        }
+        "tool_call" => {
+            let tid = update
+                .get("toolCallId")
+                .or_else(|| update.get("tool_call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("acp-tool")
+                .to_owned();
+            if announced_tools.insert(tid.clone()) {
+                let title = update.get("title").and_then(Value::as_str).unwrap_or("Antigravity action").to_owned();
+                let tkind = update.get("kind").and_then(Value::as_str).unwrap_or("other").to_owned();
+                let detail = summarize_raw_value(update.get("rawInput").or_else(|| update.get("raw_input")));
+                let id = CallId::new(tid);
+                out.send(Event::ToolCall {
+                    id: id.clone(),
+                    call: ToolCall::AcpTool { title, kind: tkind, detail },
+                    needs: Approval::None,
+                });
+                out.send(Event::ToolStarted { id });
+            }
+        }
+        "tool_call_update" => {
+            let tid = update
+                .get("toolCallId")
+                .or_else(|| update.get("tool_call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("acp-tool")
+                .to_owned();
+            let status_str = update.get("status").and_then(Value::as_str).unwrap_or("");
+            let status = match status_str {
+                "completed" => Some(ToolStatus::Done),
+                "failed" => Some(ToolStatus::Failed),
+                "cancelled" => Some(ToolStatus::Cancelled),
+                _ => None,
+            };
+            if let Some(status) = status {
+                let text = extract_tool_output(update);
+                out.send(Event::ToolOutput {
+                    id: CallId::new(tid),
+                    output: ToolOutput { status, text, exit_code: None, truncated: false, image: None },
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_permission_request(
+    req_id: Value,
+    params: &Value,
+    options: &Options,
+    ctl: &Control,
+    proc: &mut AcpProcess,
+    announced_tools: &mut HashSet<String>,
+    out: &mut AcpOut<'_>,
+) -> bool {
+    let tc = params.get("toolCall").or_else(|| params.get("tool_call")).unwrap_or(&Value::Null);
+    let tid = tc
+        .get("toolCallId")
+        .or_else(|| tc.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("acp-perm-{req_id}"));
+    let title = tc.get("title").and_then(Value::as_str).unwrap_or("Antigravity action").to_owned();
+    let kind = tc.get("kind").and_then(Value::as_str).unwrap_or("other").to_owned();
+    let detail = summarize_raw_value(tc.get("rawInput").or_else(|| tc.get("raw_input")));
+
+    let opts = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+    let find_opt = |kinds: &[&str]| -> Option<String> {
+        opts.iter().find_map(|o| {
+            let k = o.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kinds.contains(&k) {
+                o.get("optionId").or_else(|| o.get("option_id")).and_then(Value::as_str).map(str::to_owned)
+            } else {
+                None
+            }
+        })
+    };
+    let allow_id = find_opt(&["allow_once", "allow_always"])
+        .or_else(|| opts.first().and_then(|o| o.get("optionId").or_else(|| o.get("option_id")).and_then(Value::as_str)).map(str::to_owned));
+    let reject_id = find_opt(&["reject_once", "reject_always"]);
+
+    let call_id = CallId::new(tid.clone());
+    announced_tools.insert(tid);
+
+    if options.auto_approve_commands
+        && options.act
+        && let Some(oid) = allow_id.clone()
+    {
+        out.send(Event::ToolCall {
+            id: call_id.clone(),
+            call: ToolCall::AcpTool { title, kind, detail },
+            needs: Approval::None,
+        });
+        out.send(Event::ToolStarted { id: call_id });
+        let _ = proc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "outcome": { "outcome": "selected", "optionId": oid } },
+        }));
+        return false;
+    }
+
+    out.send(Event::ToolCall {
+        id: call_id.clone(),
+        call: ToolCall::AcpTool { title, kind, detail },
+        needs: Approval::Ask { reason: "Antigravity requested permission to run this action.".into() },
+    });
+
+    match ctl.wait_decision(&call_id) {
+        Some(Decision::Allow) => {
+            let outcome = match allow_id {
+                Some(oid) => json!({ "outcome": "selected", "optionId": oid }),
+                None => json!({ "outcome": "cancelled" }),
+            };
+            let _ = proc.write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "outcome": outcome },
+            }));
+            out.send(Event::ToolStarted { id: call_id });
+            false
+        }
+        Some(Decision::Deny { note }) => {
+            let outcome = match reject_id {
+                Some(oid) => json!({ "outcome": "selected", "optionId": oid }),
+                None => json!({ "outcome": "cancelled" }),
+            };
+            let _ = proc.write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "outcome": outcome },
+            }));
+            out.send(Event::ToolOutput {
+                id: call_id,
+                output: ToolOutput {
+                    status: ToolStatus::Denied,
+                    text: note.unwrap_or_else(|| "The person declined this action.".into()),
+                    exit_code: None,
+                    truncated: false,
+                    image: None,
+                },
+            });
+            false
+        }
+        None => {
+            let _ = proc.write_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "outcome": { "outcome": "cancelled" } },
+            }));
+            true
+        }
+    }
+}
+
+fn extract_content_text(content: Option<&Value>) -> Option<String> {
+    let c = content?;
+    if let Some(s) = c.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(t) = c.get("text").and_then(Value::as_str) {
+        return Some(t.to_owned());
+    }
+    if let Some(arr) = c.as_array() {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .or_else(|| item.pointer("/content/text"))
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined.join("\n"));
+        }
+    }
+    None
+}
+
+fn extract_tool_output(update: &Value) -> String {
+    if let Some(t) = extract_content_text(update.get("content"))
+        && !t.trim().is_empty()
+    {
+        return t;
+    }
+    summarize_raw_value(update.get("rawOutput").or_else(|| update.get("raw_output")))
+}
+
+fn summarize_raw_value(v: Option<&Value>) -> String {
+    let Some(v) = v else { return String::new() };
+    if v.is_null() {
+        return String::new();
+    }
+    if let Some(s) = v.as_str() {
+        return s.to_owned();
+    }
+    if let Some(cmd) = v.get("command").or_else(|| v.get("CommandLine")).and_then(Value::as_str) {
+        return cmd.to_owned();
+    }
+    if let Some(path) = v.get("path").or_else(|| v.get("Path")).and_then(Value::as_str) {
+        return path.to_owned();
+    }
+    let s = v.to_string();
+    if s == "{}" || s == "[]" {
+        String::new()
+    } else {
+        s.chars().take(400).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    use crate::Agent;
+    use crate::options::DataDir;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_mock_acp(dir: &std::path::Path) -> PathBuf {
+        let bin = dir.join("mock-antigravity");
+        let log = dir.join("acp-seen.jsonl");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Mock Antigravity","version":"1.0"}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp-sess-42"}}}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      # Extract the numeric id from the prompt request.
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"Thinking via ACP"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{{"sessionId":"acp-sess-42","toolCall":{{"toolCallId":"tc-1","title":"List files","kind":"execute","rawInput":{{"command":"ls -la"}}}},"options":[{{"optionId":"allow-1","kind":"allow_once","name":"Allow"}},{{"optionId":"deny-1","kind":"reject_once","name":"Deny"}}]}} }}'
+      IFS= read -r perm_reply
+      printf '%s\n' "$perm_reply" >> "{log}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed","rawOutput":"README.md"}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Hello from Antigravity ACP!"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$pid"
+      ;;
+  esac
+done
+"#,
+            log = log.display(),
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn acp_turn_streams_thought_handles_permission_card_and_saves_session() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-agent-acp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = make_mock_acp(&root);
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+
+        let data_dir = DataDir::new(root.join("data"));
+        let session = Session::create(&data_dir).unwrap();
+        let mut opts = Options::new("", "gemini-3-pro");
+        opts.data_dir = data_dir.clone();
+        opts.use_cloud(tasuke_models::CloudProvider::Google, "gemini-3-pro");
+
+        let handle = Agent::start(&session, "check files", opts);
+        let mut saw_thought = false;
+        let mut saw_text = String::new();
+        let mut saw_perm_ask = false;
+        let mut saw_output = false;
+        let mut finished = None;
+
+        for ev in handle.events() {
+            match ev {
+                Event::ReasoningDelta { text } if text.contains("Thinking via ACP") => saw_thought = true,
+                Event::TextDelta { text } => saw_text.push_str(&text),
+                Event::ToolCall { id, call: ToolCall::AcpTool { title, .. }, needs } if needs.asks() => {
+                    assert_eq!(title, "List files");
+                    saw_perm_ask = true;
+                    handle.decide(&id, Decision::Allow);
+                }
+                Event::ToolOutput { output, .. } if output.text.contains("README.md") => saw_output = true,
+                Event::TurnFinished { reason, .. } => finished = Some(reason),
+                Event::Error { text, .. } => panic!("unexpected ACP error: {text}"),
+                _ => {}
+            }
+        }
+        handle.join();
+
+        assert!(saw_thought, "expected reasoning delta from ACP");
+        assert!(saw_perm_ask, "expected permission approval card");
+        assert!(saw_output, "expected tool output update");
+        assert_eq!(saw_text, "Hello from Antigravity ACP!");
+        assert_eq!(finished, Some(FinishReason::Answered));
+
+        // Verify honest clientInfo and permission decision reached the ACP server.
+        let seen = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+        assert!(seen.contains(r#""name":"tasuke""#), "{seen}");
+        assert!(seen.contains(r#""optionId":"allow-1""#), "{seen}");
+
+        // Verify ACP sessionId was persisted for subsequent turns.
+        let reloaded = Session::load(&data_dir, session.id()).unwrap();
+        assert_eq!(reloaded.acp_session_id().as_deref(), Some("acp-sess-42"));
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
+    }
+}

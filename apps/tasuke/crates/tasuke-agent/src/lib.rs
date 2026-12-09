@@ -19,6 +19,7 @@
 //!
 //! See apps/tasuke/DESIGN.md.
 
+mod acp;
 mod agent;
 mod anthropic;
 pub mod bench;

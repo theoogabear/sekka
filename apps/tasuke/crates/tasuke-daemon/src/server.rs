@@ -1434,7 +1434,15 @@ mod tests {
     use tasuke_agent::{CaptureTarget, CapturedFrame, Event, FinishReason, WindowContext};
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tasuke-daemon-{tag}-{}-{}", std::process::id(), rand_suffix()));
+        // Unix domain socket paths are capped at SUN_LEN (~108 bytes on Linux),
+        // so fall back to /tmp when TMPDIR is deeply nested.
+        let base = std::env::temp_dir();
+        let base = if base.as_os_str().len() > 40 && Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            base
+        };
+        let dir = base.join(format!("td-{tag}-{}-{}", std::process::id(), rand_suffix()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

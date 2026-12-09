@@ -405,6 +405,7 @@ fn mcp_block(
             ToolsField::AnthropicMcpToken,
             ToolsField::AnthropicMcpAllowed,
         ),
+        CloudProvider::Google => return space(0.0).into(),
     };
     let mut items: Vec<Element<Msg>> = vec![aizome_kit::caption("Remote MCP servers").into()];
     for srv in servers {

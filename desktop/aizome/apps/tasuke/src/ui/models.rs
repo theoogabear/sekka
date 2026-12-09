@@ -358,8 +358,20 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             Account::Subscription { label, plan_usage: false, .. } => {
                 (format!("Signed in ({label}) · ChatGPT plan usage not enabled"), Role::Warning)
             }
+            Account::Acp { agent_name, connected: true, .. } => {
+                (format!("Connected · official {agent_name} ACP"), Role::Text2)
+            }
+            Account::Acp { binary_missing: true, .. } => {
+                ("Antigravity CLI not installed".to_owned(), Role::Text3)
+            }
+            Account::Acp { error: Some(e), .. } => (format!("ACP error · {e}"), Role::Warning),
+            Account::Acp { .. } => ("Not signed in (official ACP)".to_owned(), Role::Text3),
         };
         let control: Element<Msg> = match account {
+            Account::Acp { connected: true, .. } => button("Sign out")
+                .on_press(Msg::Disconnect(p))
+                .tooltip("Sign out of Tasuke's isolated Antigravity ACP session")
+                .into(),
             Account::Connected { from_env: false, .. } => button("Disconnect").on_press(Msg::Disconnect(p)).into(),
             Account::Connected { from_env: true, .. } => space(0.0),
             Account::Subscription { plan_usage: true, api_key_hint, .. } => {
@@ -477,15 +489,46 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                 );
             }
         }
+        if p == CloudProvider::Google {
+            let list: Vec<tasuke_models::CloudModelInfo> = if models.google_models.is_empty() {
+                vec![tasuke_models::CloudModelInfo {
+                    id: tasuke_models::acp::DEFAULT_MODEL_ID.into(),
+                    name: "Antigravity Default".into(),
+                    context: None,
+                }]
+            } else {
+                models.google_models.clone()
+            };
+            for m in list {
+                let r = CloudModelRef { provider: p, id: m.id.clone() };
+                let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
+                    button("In use").compact().selected(true).enabled(false).into()
+                } else {
+                    button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
+                };
+                blocks.push(
+                    row![
+                        space(26.0),
+                        text(m.name).size(12.5),
+                        text("Official Antigravity ACP").size(12.0).role(Role::Text3),
+                        spacer(),
+                        use_it,
+                    ]
+                    .spacing(10.0)
+                    .align(Align::Center)
+                    .width(Fill)
+                    .into(),
+                );
+            }
+        }
     }
     blocks.push(
         row![
             super::lead(icon(Icon::Info).size(13.0).role(Role::Text3)),
             text(
-                "Optional. With your own account, Tasuke can use a Claude or GPT model instead of one on this \
-                 computer: worth it when this computer is too small for a good one. While one is in use, what you \
-                 ask and what Tasuke sees while it works is sent to its company, which bills your account. Compare \
-                 all shows how each did, and times any of them here."
+                "Optional. With your own account, Tasuke can use Claude (API key), GPT (ChatGPT or API key), or \
+                 Google Gemini via the unmodified official Antigravity ACP CLI. While one is in use, what you ask \
+                 and what Tasuke sees while it works is sent to that provider."
             )
             .size(12.0)
             .role(Role::Text3)

@@ -234,6 +234,7 @@ fn inner(args: &[String]) -> Result<(), ToolsErr> {
             let list = match provider {
                 CloudProvider::OpenAi => &mut cfg.tools.openai.mcp_servers,
                 CloudProvider::Anthropic => &mut cfg.tools.anthropic.mcp_servers,
+                CloudProvider::Google => unreachable!("validated above"),
             };
             match action {
                 "add" => {

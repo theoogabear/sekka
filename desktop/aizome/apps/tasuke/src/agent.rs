@@ -229,6 +229,15 @@ impl ToolCall {
                 kind: Kind::Command,
                 ..d(Icon::SquareTerminal, "Running", "Ran", self.arg("command").unwrap_or("").to_owned(), true)
             },
+            "acp_tool" => {
+                let title = self.arg("title").unwrap_or("Antigravity action");
+                let detail = self.arg("detail").unwrap_or("");
+                let target = if detail.is_empty() { title.to_owned() } else { format!("{title}: {detail}") };
+                Described {
+                    kind: Kind::Other,
+                    ..d(Icon::Cloud, "Running (ACP)", "Ran (ACP)", target, !detail.is_empty())
+                }
+            }
             "run_as_root" => Described {
                 kind: Kind::RootCommand,
                 ..d(

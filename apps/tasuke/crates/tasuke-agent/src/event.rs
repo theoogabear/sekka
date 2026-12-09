@@ -293,6 +293,14 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         arguments: String,
     },
+    /// Tool call reported or permission-gated by an official ACP agent (e.g. Google Antigravity).
+    AcpTool {
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        kind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
     /// A call that can't run as written: an unknown tool, or arguments that
     /// don't fit its schema. The model is told why.
     Invalid {
@@ -342,6 +350,7 @@ impl ToolCall {
             ToolCall::AnthropicMemory { .. } => "memory",
             ToolCall::ComputerAction { .. } => "computer",
             ToolCall::McpApproval { .. } => "mcp_approval",
+            ToolCall::AcpTool { .. } => "acp_tool",
             ToolCall::Invalid { name, .. } => name,
         }
     }
@@ -410,6 +419,7 @@ impl ToolCall {
             ToolCall::McpApproval { server_label, tool_name, .. } => {
                 format!("Approve MCP tool {server_label}/{tool_name}")
             }
+            ToolCall::AcpTool { title, .. } => first_line(title),
             ToolCall::Invalid { name, .. } => format!("{name} (not understood)"),
         }
     }

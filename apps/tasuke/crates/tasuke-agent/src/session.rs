@@ -53,6 +53,11 @@ pub(crate) enum Record {
         project: Option<String>,
         at: Timestamp,
     },
+    /// Official ACP session ID (e.g. Google Antigravity) associated with this conversation.
+    AcpSession {
+        session_id: String,
+        at: Timestamp,
+    },
 }
 
 /// A transcript entry, for showing a conversation again.
@@ -206,6 +211,21 @@ impl Session {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Last official ACP session ID saved for this conversation, if any.
+    pub(crate) fn acp_session_id(&self) -> Option<String> {
+        let mut last = None;
+        if let Ok(records) = read_records(&self.path) {
+            for r in records {
+                if let Record::AcpSession { session_id, .. } = r
+                    && !session_id.is_empty()
+                {
+                    last = Some(session_id);
+                }
+            }
+        }
+        last
     }
 
     /// Where this conversation's screenshots go.

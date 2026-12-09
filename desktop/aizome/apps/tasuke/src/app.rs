@@ -221,6 +221,7 @@ impl ModelState {
             ModelState::Failed => "couldn't load",
             ModelState::Cloud(CloudProvider::Anthropic) => "in Anthropic's cloud",
             ModelState::Cloud(CloudProvider::OpenAi) => "in OpenAI's cloud",
+            ModelState::Cloud(CloudProvider::Google) => "via Google Antigravity (ACP)",
             ModelState::NoAccount(_) => "account not connected",
         }
     }
@@ -248,11 +249,23 @@ pub enum Account {
         plan_usage: bool,
         api_key_hint: Option<String>,
     },
+    /// Official ACP agent (Google Antigravity) owning its own sign-in.
+    Acp {
+        agent_name: String,
+        connected: bool,
+        binary_missing: bool,
+        error: Option<String>,
+    },
 }
 
 impl Account {
     pub fn connected(&self) -> bool {
-        matches!(self, Account::Connected { .. } | Account::Subscription { plan_usage: true, .. })
+        matches!(
+            self,
+            Account::Connected { .. }
+                | Account::Subscription { plan_usage: true, .. }
+                | Account::Acp { connected: true, .. }
+        )
     }
 
     pub fn has_api_key(&self) -> bool {
@@ -323,6 +336,8 @@ pub struct Models {
     pub accounts: Vec<(CloudProvider, Account)>,
     /// Live OpenAI models returned for the connected account (ChatGPT subscription or API key).
     pub openai_models: Vec<CloudModelInfo>,
+    /// Live Google models exposed by the signed-in official Antigravity ACP binary.
+    pub google_models: Vec<CloudModelInfo>,
     /// Speeds timed on this computer (`speeds.toml`).
     pub speeds: Speeds,
     pub timing: Option<Timing>,
@@ -386,6 +401,14 @@ impl Models {
             && let Some(m) = self.openai_models.iter().find(|m| m.id == r.id)
         {
             return m.name.clone();
+        }
+        if r.provider == CloudProvider::Google {
+            if let Some(m) = self.google_models.iter().find(|m| m.id == r.id) {
+                return m.name.clone();
+            }
+            if r.id == tasuke_models::acp::DEFAULT_MODEL_ID {
+                return "Antigravity Default".into();
+            }
         }
         r.id.clone()
     }
@@ -872,6 +895,10 @@ pub enum Msg {
     ConnectAuthUrl(String),
     /// Result of "Sign in with ChatGPT": account label + available models, or error.
     ConnectChatGptDone(Result<(String, Vec<CloudModelInfo>), String>),
+    /// Start official Google Antigravity ACP sign-in (`antigravity acp --login`).
+    ConnectGoogleAcp,
+    /// Result of official Google Antigravity ACP sign-in: agent name + models, or error.
+    ConnectGoogleAcpDone(Result<(String, Vec<CloudModelInfo>), String>),
     /// The provider's answer: the models the key can use, or why not.
     ConnectChecked(CloudProvider, Result<Vec<String>, String>),
     ConnectClose,
@@ -881,6 +908,8 @@ pub enum Msg {
     Accounts(Vec<(CloudProvider, Account)>),
     /// Live model list fetched for a connected OpenAI account.
     OpenAiModels(Vec<CloudModelInfo>),
+    /// Live model list fetched from a connected official Antigravity ACP server.
+    GoogleModels(Vec<CloudModelInfo>),
     /// Use a cloud model (connecting its account first if it isn't).
     UseCloud(CloudModelRef),
     // Memory.
@@ -1137,6 +1166,7 @@ impl Tasuke {
                 cloud: None,
                 accounts: Vec::new(),
                 openai_models: Vec::new(),
+                google_models: Vec::new(),
                 speeds: Speeds::default(),
                 timing: None,
                 timing_failed: None,
@@ -1213,6 +1243,15 @@ impl Tasuke {
         };
         t.models.set_account(CloudProvider::Anthropic, anthropic);
         t.models.set_account(CloudProvider::OpenAi, Account::Absent);
+        t.models.set_account(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity".into(),
+                connected: false,
+                binary_missing: false,
+                error: None,
+            },
+        );
         if matches!(name, "compare" | "compare-cloud") {
             for key in
                 ["gemma-4-31b", "anthropic/claude-sonnet-5-5"].into_iter().take(if name == "compare" { 1 } else { 2 })
@@ -1973,6 +2012,7 @@ impl Tasuke {
                     format!("Added Anthropic MCP server {label:?}.")
                 });
             }
+            CloudProvider::Google => {}
         }
         self.save_tools();
     }
@@ -2871,6 +2911,90 @@ impl Tasuke {
                     Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
                 }
             }
+            Msg::ConnectGoogleAcp => {
+                if self.connect.is_none() {
+                    self.open_connect(CloudProvider::Google, None, cx);
+                }
+                let Some(c) = self.connect.as_mut() else { return };
+                if matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser) {
+                    return;
+                }
+                c.provider = CloudProvider::Google;
+                c.step = ConnectStep::WaitingBrowser;
+                c.auth_url = None;
+                let cancel = Arc::new(AtomicBool::new(false));
+                c.oauth_cancel = Some(cancel.clone());
+                match &self.backend {
+                    Backend::Fixture => cx.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(400));
+                        Msg::ConnectGoogleAcpDone(Ok((
+                            "Antigravity ACP Server".into(),
+                            vec![CloudModelInfo {
+                                id: tasuke_models::acp::DEFAULT_MODEL_ID.into(),
+                                name: "Antigravity Default".into(),
+                                context: None,
+                            }],
+                        )))
+                    }),
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let stream = self.stream.clone();
+                        cx.spawn(move || {
+                            Msg::ConnectGoogleAcpDone(crate::live::connect_google_acp(cancel, stream))
+                        });
+                    }
+                }
+            }
+            Msg::ConnectGoogleAcpDone(result) => {
+                if let Some(c) = self.connect.as_mut() {
+                    c.auth_url = None;
+                }
+                if let Ok((agent_name, models)) = &result {
+                    self.models.set_account(
+                        CloudProvider::Google,
+                        Account::Acp {
+                            agent_name: agent_name.clone(),
+                            connected: true,
+                            binary_missing: false,
+                            error: None,
+                        },
+                    );
+                    self.models.google_models = models.clone();
+                    self.account_changed();
+                }
+                let Some(c) = self
+                    .connect
+                    .as_mut()
+                    .filter(|c| c.provider == CloudProvider::Google && c.step == ConnectStep::WaitingBrowser)
+                else {
+                    return;
+                };
+                c.oauth_cancel = None;
+                match result {
+                    Ok((_, models)) => {
+                        let names: Vec<String> = models.iter().take(6).map(|m| m.name.clone()).collect();
+                        let pick = c.then_use.clone().or_else(|| {
+                            let id = models
+                                .first()
+                                .map(|m| m.id.clone())
+                                .unwrap_or_else(|| tasuke_models::acp::DEFAULT_MODEL_ID.to_owned());
+                            Some(CloudModelRef { provider: CloudProvider::Google, id })
+                        });
+                        c.step = ConnectStep::Connected { models: names };
+                        if let Some(r) = pick
+                            && c.then_use.is_some()
+                        {
+                            self.use_cloud(r);
+                            if self.first_run.is_some() {
+                                self.first_run = None;
+                                let id = self.new_conversation_id();
+                                self.page = Page::Conversation(id);
+                            }
+                        }
+                    }
+                    Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
+                }
+            }
             Msg::ConnectChecked(p, result) => {
                 let hint = self.connect.as_ref().filter(|c| c.provider == p).and_then(|c| ApiKey::new(&c.key));
                 if result.is_ok() {
@@ -2941,6 +3065,8 @@ impl Tasuke {
                         if p == CloudProvider::OpenAi {
                             self.models.openai_models.clear();
                             self.voice.openai_api_key_ready = false;
+                        } else if p == CloudProvider::Google {
+                            self.models.google_models.clear();
                         }
                     }
                 }
@@ -2972,6 +3098,8 @@ impl Tasuke {
             Msg::Accounts(list) => {
                 let openai_connected =
                     list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.connected());
+                let google_connected =
+                    list.iter().any(|(p, a)| *p == CloudProvider::Google && a.connected());
                 self.voice.openai_api_key_ready =
                     list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.has_api_key());
                 for (p, a) in list {
@@ -2983,12 +3111,25 @@ impl Tasuke {
                 {
                     cx.spawn(|| Msg::OpenAiModels(crate::live::openai_models()));
                 }
-                let _ = openai_connected;
+                #[cfg(feature = "live")]
+                if google_connected && self.models.google_models.is_empty() && matches!(self.backend, Backend::Live(_))
+                {
+                    cx.spawn(|| Msg::GoogleModels(crate::live::google_models()));
+                }
+                let _ = (openai_connected, google_connected);
             }
             Msg::OpenAiModels(models) => {
                 self.models.openai_models = models;
                 if let Some(r) = self.models.cloud.clone()
                     && r.provider == CloudProvider::OpenAi
+                {
+                    self.chip.name = self.models.cloud_name(&r);
+                }
+            }
+            Msg::GoogleModels(models) => {
+                self.models.google_models = models;
+                if let Some(r) = self.models.cloud.clone()
+                    && r.provider == CloudProvider::Google
                 {
                     self.chip.name = self.models.cloud_name(&r);
                 }
@@ -4205,6 +4346,7 @@ impl Tasuke {
                         parse_csv_list(&self.tools_panel.anthropic_mcp_allowed),
                         "always".to_owned(),
                     ),
+                    CloudProvider::Google => return,
                 };
                 if label.is_empty() || url.is_empty() {
                     let who = if provider == CloudProvider::OpenAi { "OpenAI" } else { "Anthropic" };
@@ -4246,6 +4388,7 @@ impl Tasuke {
                     CloudProvider::Anthropic => {
                         self.tools_panel.config.anthropic.mcp_servers.retain(|s| s.label != label)
                     }
+                    CloudProvider::Google => {}
                 }
                 if !matches!(self.backend, Backend::Fixture) {
                     let lbl = label.clone();
