@@ -12,8 +12,9 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -125,6 +126,42 @@ pub fn stdio_args(gemini_dir: &Path) -> Vec<String> {
     ]
 }
 
+/// Terminate an ACP child process and its entire process group (spawned with
+/// `.process_group(0)`): send `SIGTERM` first so it can flush state, wait up
+/// to `grace` for both the child and its group to exit, then escalate to
+/// `SIGKILL` and reap the child.
+pub fn terminate_process_group(child: &mut Child, grace: Duration) {
+    let pgid = child.id() as libc::pid_t;
+    let mut reaped = false;
+    if pgid > 1 {
+        // SAFETY: `pgid` came from `Command::process_group(0)` on this unreaped child.
+        unsafe {
+            libc::kill(-pgid, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            if !reaped && matches!(child.try_wait(), Ok(Some(_))) {
+                reaped = true;
+            }
+            // SAFETY: signal 0 only checks whether any process remains in the group.
+            let group_gone = unsafe { libc::kill(-pgid, 0) } != 0;
+            if reaped && group_gone {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: as above.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    } else {
+        let _ = child.kill();
+    }
+    if !reaped {
+        let _ = child.wait();
+    }
+}
+
 /// Probe the installed Antigravity ACP binary: run `initialize` + `session/new`
 /// to check auth status and discover available models without reading any token files.
 pub fn probe(paths: &Paths) -> AcpStatus {
@@ -145,6 +182,7 @@ pub fn probe(paths: &Paths) -> AcpStatus {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
     {
         Ok(c) => c,
@@ -152,13 +190,11 @@ pub fn probe(paths: &Paths) -> AcpStatus {
     };
 
     let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_process_group(&mut child, Duration::from_millis(200));
         return AcpStatus::Error("missing stdin pipe".into());
     };
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_process_group(&mut child, Duration::from_millis(200));
         return AcpStatus::Error("missing stdout pipe".into());
     };
 
@@ -176,8 +212,8 @@ pub fn probe(paths: &Paths) -> AcpStatus {
         })
     );
     if let Err(e) = stdin.write_all(init_line.as_bytes()).and_then(|_| stdin.write_all(new_session_line.as_bytes())) {
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(stdin);
+        terminate_process_group(&mut child, Duration::from_millis(200));
         return AcpStatus::Error(format!("writing ACP handshake: {e}"));
     }
     let _ = stdin.flush();
@@ -250,8 +286,7 @@ pub fn probe(paths: &Paths) -> AcpStatus {
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    terminate_process_group(&mut child, Duration::from_millis(300));
     let _ = reader_thread.join();
 
     result.unwrap_or_else(|| {

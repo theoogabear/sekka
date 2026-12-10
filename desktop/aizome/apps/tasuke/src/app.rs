@@ -255,6 +255,9 @@ pub enum Account {
         connected: bool,
         binary_missing: bool,
         error: Option<String>,
+        /// Live models discovered by the same `acp::probe` that checked auth,
+        /// avoiding a second ACP subprocess launch on startup.
+        models: Vec<CloudModelInfo>,
     },
 }
 
@@ -908,8 +911,6 @@ pub enum Msg {
     Accounts(Vec<(CloudProvider, Account)>),
     /// Live model list fetched for a connected OpenAI account.
     OpenAiModels(Vec<CloudModelInfo>),
-    /// Live model list fetched from a connected official Antigravity ACP server.
-    GoogleModels(Vec<CloudModelInfo>),
     /// Use a cloud model (connecting its account first if it isn't).
     UseCloud(CloudModelRef),
     // Memory.
@@ -1250,6 +1251,7 @@ impl Tasuke {
                 connected: false,
                 binary_missing: false,
                 error: None,
+                models: Vec::new(),
             },
         );
         if matches!(name, "compare" | "compare-cloud") {
@@ -2957,6 +2959,7 @@ impl Tasuke {
                             connected: true,
                             binary_missing: false,
                             error: None,
+                            models: models.clone(),
                         },
                     );
                     self.models.google_models = models.clone();
@@ -3098,12 +3101,25 @@ impl Tasuke {
             Msg::Accounts(list) => {
                 let openai_connected =
                     list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.connected());
-                let google_connected =
-                    list.iter().any(|(p, a)| *p == CloudProvider::Google && a.connected());
                 self.voice.openai_api_key_ready =
                     list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.has_api_key());
+                let mut google_models_update: Option<Vec<CloudModelInfo>> = None;
                 for (p, a) in list {
+                    if p == CloudProvider::Google {
+                        google_models_update = match &a {
+                            Account::Acp { connected: true, models, .. } => Some(models.clone()),
+                            _ => Some(Vec::new()),
+                        };
+                    }
                     self.models.set_account(p, a);
+                }
+                if let Some(models) = google_models_update {
+                    self.models.google_models = models;
+                    if let Some(r) = self.models.cloud.clone()
+                        && r.provider == CloudProvider::Google
+                    {
+                        self.chip.name = self.models.cloud_name(&r);
+                    }
                 }
                 self.account_changed();
                 #[cfg(feature = "live")]
@@ -3111,25 +3127,12 @@ impl Tasuke {
                 {
                     cx.spawn(|| Msg::OpenAiModels(crate::live::openai_models()));
                 }
-                #[cfg(feature = "live")]
-                if google_connected && self.models.google_models.is_empty() && matches!(self.backend, Backend::Live(_))
-                {
-                    cx.spawn(|| Msg::GoogleModels(crate::live::google_models()));
-                }
-                let _ = (openai_connected, google_connected);
+                let _ = openai_connected;
             }
             Msg::OpenAiModels(models) => {
                 self.models.openai_models = models;
                 if let Some(r) = self.models.cloud.clone()
                     && r.provider == CloudProvider::OpenAi
-                {
-                    self.chip.name = self.models.cloud_name(&r);
-                }
-            }
-            Msg::GoogleModels(models) => {
-                self.models.google_models = models;
-                if let Some(r) = self.models.cloud.clone()
-                    && r.provider == CloudProvider::Google
                 {
                     self.chip.name = self.models.cloud_name(&r);
                 }
@@ -4467,5 +4470,33 @@ mod tests {
         assert!(t.conversation(first).unwrap().is_empty());
         assert_eq!(t.new_conversation_id(), first, "one empty conversation at a time");
         assert_eq!(t.recent().len(), 6, "empty ones aren't listed");
+    }
+
+    #[test]
+    fn accounts_message_populates_google_models_from_single_acp_probe() {
+        let mut h = aizome_kit::testing::Harness::with(
+            Tasuke::fixture("home").unwrap(),
+            aizome_kit::theme::Appearance::default(),
+            false,
+        );
+        assert!(h.program().models.google_models.is_empty());
+
+        let discovered = vec![
+            CloudModelInfo { id: "gemini-3-pro".into(), name: "Gemini 3 Pro".into(), context: None },
+            CloudModelInfo { id: "gemini-3-flash".into(), name: "Gemini 3 Flash".into(), context: None },
+        ];
+        h.send(Msg::Accounts(vec![(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity".into(),
+                connected: true,
+                binary_missing: false,
+                error: None,
+                models: discovered.clone(),
+            },
+        )]));
+
+        assert!(h.program().models.account(CloudProvider::Google).connected());
+        assert_eq!(h.program().models.google_models, discovered);
     }
 }

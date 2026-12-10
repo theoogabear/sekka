@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -27,6 +28,8 @@ use crate::session::{Record, Session, Writer};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const CANCEL_GRACE: Duration = Duration::from_millis(500);
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(400);
 
 struct AcpOut<'a> {
     ctl: &'a Control,
@@ -78,7 +81,7 @@ impl AcpOut<'_> {
 
 struct AcpProcess {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     rx: Receiver<Value>,
     reader: Option<std::thread::JoinHandle<()>>,
     next_id: u64,
@@ -91,6 +94,7 @@ impl AcpProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
             .map_err(|e| format!("starting {} acp: {e}", binary.display()))?;
         let stdin = child.stdin.take().ok_or_else(|| "missing stdin pipe".to_owned())?;
@@ -113,7 +117,7 @@ impl AcpProcess {
                 }
             })
             .map_err(|e| format!("spawning ACP reader thread: {e}"))?;
-        Ok(Self { child, stdin, rx, reader: Some(reader), next_id: 1 })
+        Ok(Self { child, stdin: Some(stdin), rx, reader: Some(reader), next_id: 1 })
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -123,9 +127,12 @@ impl AcpProcess {
     }
 
     fn write_json(&mut self, v: &Value) -> Result<(), String> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("ACP server stdin already closed".into());
+        };
         let line = format!("{v}\n");
-        self.stdin.write_all(line.as_bytes()).map_err(|e| format!("writing to ACP server: {e}"))?;
-        self.stdin.flush().map_err(|e| format!("flushing ACP server: {e}"))
+        stdin.write_all(line.as_bytes()).map_err(|e| format!("writing to ACP server: {e}"))?;
+        stdin.flush().map_err(|e| format!("flushing ACP server: {e}"))
     }
 
     fn call(&mut self, method: &str, params: Value, ctl: &Control, timeout: Duration) -> Result<Value, RpcError> {
@@ -169,8 +176,10 @@ impl AcpProcess {
     }
 
     fn shutdown(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Close stdin first so the ACP server sees EOF, then terminate the entire
+        // process group (SIGTERM -> grace -> SIGKILL) so no helper subprocesses survive.
+        drop(self.stdin.take());
+        acp_model::terminate_process_group(&mut self.child, SHUTDOWN_GRACE);
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
@@ -414,12 +423,12 @@ fn run_inner(
     // 5. Stream notifications, handle permission requests, and wait for prompt completion.
     let mut assistant_text = String::new();
     let mut announced_tools: HashSet<String> = HashSet::new();
-    let mut cancel_sent = false;
+    let mut cancel_deadline: Option<Instant> = None;
     let prompt_deadline = Instant::now() + options.request_timeout;
 
     let reason = loop {
-        if ctl.cancelled() && !cancel_sent {
-            cancel_sent = true;
+        if ctl.cancelled() && cancel_deadline.is_none() {
+            cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
             let _ = proc.write_json(&json!({
                 "jsonrpc": "2.0",
                 "method": "session/cancel",
@@ -433,13 +442,15 @@ fn run_inner(
         let msg = match proc.rx.recv_timeout(POLL_INTERVAL) {
             Ok(v) => v,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cancel_sent {
+                if let Some(until) = cancel_deadline
+                    && Instant::now() >= until
+                {
                     break FinishReason::Cancelled;
                 }
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if cancel_sent {
+                if cancel_deadline.is_some() {
                     break FinishReason::Cancelled;
                 }
                 out.send(Event::Error {
@@ -462,7 +473,7 @@ fn run_inner(
                 .or_else(|| msg.pointer("/result/stop_reason"))
                 .and_then(Value::as_str)
                 .unwrap_or("end_turn");
-            break if stop == "cancelled" || cancel_sent {
+            break if stop == "cancelled" || cancel_deadline.is_some() {
                 FinishReason::Cancelled
             } else {
                 FinishReason::Answered
@@ -488,8 +499,8 @@ fn run_inner(
                         &mut announced_tools,
                         out,
                     );
-                    if cancelled && !cancel_sent {
-                        cancel_sent = true;
+                    if cancelled && cancel_deadline.is_none() {
+                        cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
                         let _ = proc.write_json(&json!({
                             "jsonrpc": "2.0",
                             "method": "session/cancel",
@@ -508,6 +519,12 @@ fn run_inner(
 
 fn build_appended_context(options: &Options) -> String {
     let mut sections = Vec::new();
+    if !options.act {
+        sections.push(
+            "Act is off (read-only mode): only inspect, explain, and answer questions. Do not modify files or run state-changing commands."
+                .to_owned(),
+        );
+    }
     if let Ok(mem) = Memory::load(&options.data_dir) {
         if let Some(pid) = options.project.as_deref()
             && let Some(proj) = mem.project(pid)
@@ -640,6 +657,35 @@ fn handle_permission_request(
 
     let call_id = CallId::new(tid.clone());
     announced_tools.insert(tid);
+
+    if !options.act {
+        let reason = "Act is off, so Tasuke only looks and explains.";
+        let outcome = match reject_id {
+            Some(oid) => json!({ "outcome": "selected", "optionId": oid }),
+            None => json!({ "outcome": "cancelled" }),
+        };
+        let _ = proc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "outcome": outcome },
+        }));
+        out.send(Event::ToolCall {
+            id: call_id.clone(),
+            call: ToolCall::AcpTool { title, kind, detail },
+            needs: Approval::Refused { reason: reason.into() },
+        });
+        out.send(Event::ToolOutput {
+            id: call_id,
+            output: ToolOutput {
+                status: ToolStatus::Refused,
+                text: reason.into(),
+                exit_code: None,
+                truncated: false,
+                image: None,
+            },
+        });
+        return false;
+    }
 
     if options.auto_approve_commands
         && options.act
@@ -871,6 +917,152 @@ done
         // Verify ACP sessionId was persisted for subsequent turns.
         let reloaded = Session::load(&data_dir, session.id()).unwrap();
         assert_eq!(reloaded.acp_session_id().as_deref(), Some("acp-sess-42"));
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acp_turn_refuses_permission_when_act_is_off() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-agent-acp-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = make_mock_acp(&root);
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+
+        let data_dir = DataDir::new(root.join("data"));
+        let session = Session::create(&data_dir).unwrap();
+        let mut opts = Options::new("", "gemini-3-pro");
+        opts.data_dir = data_dir;
+        opts.act = false;
+        opts.auto_approve_commands = true;
+        opts.use_cloud(tasuke_models::CloudProvider::Google, "gemini-3-pro");
+
+        let handle = Agent::start(&session, "check files", opts);
+        let mut saw_ask = false;
+        let mut saw_refused_call = false;
+        let mut saw_refused_output = false;
+        let mut finished = None;
+
+        for ev in handle.events() {
+            match ev {
+                Event::ToolCall { needs, .. } => {
+                    if needs.asks() {
+                        saw_ask = true;
+                    }
+                    if matches!(needs, Approval::Refused { .. }) {
+                        saw_refused_call = true;
+                    }
+                }
+                Event::ToolOutput { output, .. } if output.status == ToolStatus::Refused => {
+                    saw_refused_output = true;
+                }
+                Event::TurnFinished { reason, .. } => finished = Some(reason),
+                Event::Error { text, .. } => panic!("unexpected ACP error: {text}"),
+                _ => {}
+            }
+        }
+        handle.join();
+
+        assert!(!saw_ask, "read-only mode (act=false) must never prompt to allow an action");
+        assert!(saw_refused_call, "expected Approval::Refused tool call event");
+        assert!(saw_refused_output, "expected ToolStatus::Refused tool output event");
+        assert_eq!(finished, Some(FinishReason::Answered));
+
+        let seen = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+        assert!(seen.contains(r#""optionId":"deny-1""#), "expected reject option sent to ACP: {seen}");
+        assert!(!seen.contains(r#""optionId":"allow-1""#), "must not send allow option: {seen}");
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acp_shutdown_kills_entire_process_group_on_cancel() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-agent-acp-pgid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let bin = root.join("mock-antigravity-hang");
+        let log = root.join("acp-seen.jsonl");
+        let child_pid_file = root.join("grandchild.pid");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Mock Antigravity","version":"1.0"}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp-sess-pgid"}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      sleep 30 </dev/null >/dev/null 2>&1 &
+      printf '%s\n' "$!" > "{pid_file}"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-pgid","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"Working"}}}}}}}}'
+      # Deliberately hang even after session/cancel so shutdown() must tear down the process group.
+      while IFS= read -r extra; do
+        printf '%s\n' "$extra" >> "{log}"
+      done
+      sleep 30
+      ;;
+  esac
+done
+"#,
+            log = log.display(),
+            pid_file = child_pid_file.display(),
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+
+        let data_dir = DataDir::new(root.join("data"));
+        let session = Session::create(&data_dir).unwrap();
+        let mut opts = Options::new("", "default");
+        opts.data_dir = data_dir;
+        opts.use_cloud(tasuke_models::CloudProvider::Google, "default");
+
+        let handle = Agent::start(&session, "run slow task", opts);
+        let mut finished = None;
+        for ev in handle.events() {
+            match ev {
+                Event::ReasoningDelta { .. } => {
+                    handle.cancel();
+                }
+                Event::TurnFinished { reason, .. } => finished = Some(reason),
+                _ => {}
+            }
+        }
+        handle.join();
+
+        assert_eq!(finished, Some(FinishReason::Cancelled));
+        let seen = fs::read_to_string(&log).unwrap();
+        assert!(seen.contains(r#""method":"session/cancel""#), "expected session/cancel sent: {seen}");
+
+        let grandchild_pid: libc::pid_t = fs::read_to_string(&child_pid_file).unwrap().trim().parse().unwrap();
+        // Give the OS a moment to finish reaping if SIGKILL just landed.
+        let mut dead = false;
+        for _ in 0..20 {
+            // SAFETY: signal 0 only tests whether the PID still exists.
+            if unsafe { libc::kill(grandchild_pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !dead {
+            // Clean up if the test fails so we don't leak `sleep 30`.
+            unsafe { libc::kill(grandchild_pid, libc::SIGKILL) };
+        }
+        assert!(dead, "grandchild process {grandchild_pid} survived ACP shutdown");
 
         // SAFETY: guarded by ENV_LOCK.
         unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };

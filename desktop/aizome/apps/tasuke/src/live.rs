@@ -679,29 +679,33 @@ pub fn accounts() -> Vec<(CloudProvider, Account)> {
         .map(|&p| {
             let a = if p == CloudProvider::Google {
                 match tasuke_models::acp::probe(&paths) {
-                    tasuke_models::AcpStatus::Ready { agent_name, .. } => Account::Acp {
+                    tasuke_models::AcpStatus::Ready { agent_name, models, .. } => Account::Acp {
                         agent_name,
                         connected: true,
                         binary_missing: false,
                         error: None,
+                        models,
                     },
                     tasuke_models::AcpStatus::NotSignedIn { agent_name, .. } => Account::Acp {
                         agent_name,
                         connected: false,
                         binary_missing: false,
                         error: None,
+                        models: Vec::new(),
                     },
                     tasuke_models::AcpStatus::BinaryMissing => Account::Acp {
                         agent_name: "Antigravity".into(),
                         connected: false,
                         binary_missing: true,
                         error: None,
+                        models: Vec::new(),
                     },
                     tasuke_models::AcpStatus::Error(e) => Account::Acp {
                         agent_name: "Antigravity".into(),
                         connected: false,
                         binary_missing: false,
                         error: Some(e),
+                        models: Vec::new(),
                     },
                 }
             } else if p == CloudProvider::OpenAi
@@ -744,15 +748,6 @@ pub fn connect_google_acp(
             Err("Antigravity CLI (`antigravity` or `agy`) wasn't found on PATH. Install Antigravity from Sekka's catalog first.".into())
         }
         tasuke_models::AcpStatus::Error(e) => Err(e),
-    }
-}
-
-/// Fetch live models exposed by the currently signed-in Antigravity ACP server.
-pub fn google_models() -> Vec<tasuke_models::CloudModelInfo> {
-    let paths = Paths::from_env();
-    match tasuke_models::acp::probe(&paths) {
-        tasuke_models::AcpStatus::Ready { models, .. } => models,
-        _ => Vec::new(),
     }
 }
 
