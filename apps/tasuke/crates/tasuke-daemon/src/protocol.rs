@@ -33,6 +33,8 @@ pub struct TurnOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_approve_commands: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<tasuke_models::PermissionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_control: Option<bool>,

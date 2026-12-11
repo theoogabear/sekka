@@ -34,7 +34,7 @@ pub use acp::AcpStatus;
 pub use catalog::{Architecture, Catalog, Coords, Entry, ExpertLayer, FileKind, ModelFile, Role, Scores, Tally};
 pub use chatgpt::{ChatGptAccount, ChatGptStatus, SignInError, SignInOptions, SignInResult, SignOutOutcome};
 pub use cloud::{ApiKey, CheckError, CloudAuth, CloudModelInfo, CloudModelRef, CloudProvider};
-pub use config::{Config, Paths};
+pub use config::{Config, Paths, PermissionMode};
 pub use download::{Download, DownloadError, DownloadEvent, DownloadHandle, DownloadOptions, Progress};
 pub use fit::{Fit, FitOptions, KvCacheType, MemoryBasis, ModelFit};
 pub use hardware::{Cpu, Gpu, GpuIndex, GpuMemory, GpuVendor, Hardware, Probe, Ram};

@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tasuke_models::{Paths, acp as acp_model};
+use tasuke_models::{Paths, PermissionMode, acp as acp_model};
 
 use crate::agent::Control;
 use crate::chat::Message;
@@ -88,9 +88,13 @@ struct AcpProcess {
 }
 
 impl AcpProcess {
-    fn spawn(binary: &std::path::Path, gemini_dir: &std::path::Path) -> Result<Self, String> {
+    fn spawn(
+        binary: &std::path::Path,
+        gemini_dir: &std::path::Path,
+        bypass_permissions: bool,
+    ) -> Result<Self, String> {
         let mut child = acp_model::command(binary)
-            .args(acp_model::stdio_args(gemini_dir))
+            .args(acp_model::stdio_args_for_mode(gemini_dir, bypass_permissions))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -243,7 +247,9 @@ fn run_inner(
         }
     };
 
-    let mut proc = match AcpProcess::spawn(&binary, &gemini_dir) {
+    let perm_mode = options.effective_permission_mode();
+    let bypass_permissions = options.act && perm_mode == PermissionMode::Bypass;
+    let mut proc = match AcpProcess::spawn(&binary, &gemini_dir, bypass_permissions) {
         Ok(p) => p,
         Err(e) => {
             out.send(Event::Error { text: e, retryable: true });
@@ -373,6 +379,24 @@ fn run_inner(
     }
 
     let acp_sid = acp_session_id.expect("acp_session_id set above");
+
+    // 2b. Align Antigravity's ACP execution mode with Tasuke's Act / PermissionMode.
+    let acp_mode_id = if !options.act {
+        "plan"
+    } else {
+        match perm_mode {
+            PermissionMode::Manual => "default",
+            PermissionMode::Auto | PermissionMode::Bypass => "auto",
+        }
+    };
+    let set_mode_params = json!({
+        "sessionId": acp_sid,
+        "modeId": acp_mode_id,
+    });
+    if let Err(RpcError::Cancelled) = proc.call("session/set_mode", set_mode_params, ctl, HANDSHAKE_TIMEOUT) {
+        proc.shutdown();
+        return (FinishReason::Cancelled, String::new());
+    }
 
     // 3. Optional model selection (only when user picked a specific model id).
     let model = options.model.trim();
@@ -509,7 +533,20 @@ fn run_inner(
                     }
                 }
             }
-            _ => {}
+            _ => {
+                // If the server sent a request (with an `id`), answer with JSON-RPC
+                // Method Not Found so it doesn't stall waiting for a response.
+                if let Some(req_id) = msg.get("id") {
+                    let _ = proc.write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Method not found: {method}"),
+                        }
+                    }));
+                }
+            }
         }
     };
 
@@ -641,18 +678,21 @@ fn handle_permission_request(
     let detail = summarize_raw_value(tc.get("rawInput").or_else(|| tc.get("raw_input")));
 
     let opts = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+    // Iterate `kinds` in preference order so `allow_once` always wins over `allow_always`
+    // (and `reject_once` over `reject_always`) regardless of server ordering.
     let find_opt = |kinds: &[&str]| -> Option<String> {
-        opts.iter().find_map(|o| {
-            let k = o.get("kind").and_then(Value::as_str).unwrap_or("");
-            if kinds.contains(&k) {
-                o.get("optionId").or_else(|| o.get("option_id")).and_then(Value::as_str).map(str::to_owned)
-            } else {
-                None
-            }
+        kinds.iter().find_map(|wanted| {
+            opts.iter().find_map(|o| {
+                let k = o.get("kind").and_then(Value::as_str).unwrap_or("");
+                if k == *wanted {
+                    o.get("optionId").or_else(|| o.get("option_id")).and_then(Value::as_str).map(str::to_owned)
+                } else {
+                    None
+                }
+            })
         })
     };
-    let allow_id = find_opt(&["allow_once", "allow_always"])
-        .or_else(|| opts.first().and_then(|o| o.get("optionId").or_else(|| o.get("option_id")).and_then(Value::as_str)).map(str::to_owned));
+    let allow_id = find_opt(&["allow_once", "allow_always"]);
     let reject_id = find_opt(&["reject_once", "reject_always"]);
 
     let call_id = CallId::new(tid.clone());
@@ -687,7 +727,7 @@ fn handle_permission_request(
         return false;
     }
 
-    if options.auto_approve_commands
+    if options.effective_permission_mode() == PermissionMode::Bypass
         && options.act
         && let Some(oid) = allow_id.clone()
     {
@@ -828,35 +868,41 @@ mod tests {
     fn make_mock_acp(dir: &std::path::Path) -> PathBuf {
         let bin = dir.join("mock-antigravity");
         let log = dir.join("acp-seen.jsonl");
+        let args_log = dir.join("acp-args.txt");
         let script = format!(
             r#"#!/bin/sh
+printf '%s\n' "$*" > "{args_log}"
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "{log}"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Mock Antigravity","version":"1.0"}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Mock Antigravity","version":"1.0"}}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp-sess-42"}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-sess-42"}}}}\n' "$id"
       ;;
-    *'"method":"session/set_model"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      # Extract the numeric id from the prompt request.
-      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"Thinking via ACP"}}}}}}}}'
-      printf '%s\n' '{{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{{"sessionId":"acp-sess-42","toolCall":{{"toolCallId":"tc-1","title":"List files","kind":"execute","rawInput":{{"command":"ls -la"}}}},"options":[{{"optionId":"allow-1","kind":"allow_once","name":"Allow"}},{{"optionId":"deny-1","kind":"reject_once","name":"Deny"}}]}} }}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":98,"method":"fs/unsupported_probe","params":{{}}}}'
+      IFS= read -r unknown_reply
+      printf '%s\n' "$unknown_reply" >> "{log}"
+      # Put allow_always BEFORE allow_once to verify Tasuke strictly prefers allow_once.
+      printf '%s\n' '{{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{{"sessionId":"acp-sess-42","toolCall":{{"toolCallId":"tc-1","title":"List files","kind":"execute","rawInput":{{"command":"ls -la"}}}},"options":[{{"optionId":"allow-always-1","kind":"allow_always","name":"Always"}},{{"optionId":"allow-1","kind":"allow_once","name":"Allow"}},{{"optionId":"deny-1","kind":"reject_once","name":"Deny"}}]}} }}'
       IFS= read -r perm_reply
       printf '%s\n' "$perm_reply" >> "{log}"
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed","rawOutput":"README.md"}}}}}}'
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Hello from Antigravity ACP!"}}}}}}}}'
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$pid"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
       ;;
   esac
 done
 "#,
             log = log.display(),
+            args_log = args_log.display(),
         );
         fs::write(&bin, script).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -909,10 +955,16 @@ done
         assert_eq!(saw_text, "Hello from Antigravity ACP!");
         assert_eq!(finished, Some(FinishReason::Answered));
 
-        // Verify honest clientInfo and permission decision reached the ACP server.
+        // Verify honest clientInfo, default mode, -32601 reply on unknown RPC, and allow_once preferred over allow_always.
         let seen = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
         assert!(seen.contains(r#""name":"tasuke""#), "{seen}");
-        assert!(seen.contains(r#""optionId":"allow-1""#), "{seen}");
+        assert!(seen.contains(r#""modeId":"default""#), "{seen}");
+        assert!(seen.contains(r#""code":-32601"#), "expected -32601 for unknown RPC: {seen}");
+        assert!(seen.contains(r#""optionId":"allow-1""#), "expected allow_once selected: {seen}");
+        assert!(!seen.contains(r#""optionId":"allow-always-1""#), "must not select allow_always when allow_once exists: {seen}");
+
+        let args = fs::read_to_string(root.join("acp-args.txt")).unwrap();
+        assert!(!args.contains("--dangerously-skip-permissions"), "manual mode must not pass bypass flag: {args}");
 
         // Verify ACP sessionId was persisted for subsequent turns.
         let reloaded = Session::load(&data_dir, session.id()).unwrap();
@@ -938,7 +990,7 @@ done
         let mut opts = Options::new("", "gemini-3-pro");
         opts.data_dir = data_dir;
         opts.act = false;
-        opts.auto_approve_commands = true;
+        opts.set_permission_mode(PermissionMode::Bypass);
         opts.use_cloud(tasuke_models::CloudProvider::Google, "gemini-3-pro");
 
         let handle = Agent::start(&session, "check files", opts);
@@ -973,8 +1025,77 @@ done
         assert_eq!(finished, Some(FinishReason::Answered));
 
         let seen = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+        assert!(seen.contains(r#""modeId":"plan""#), "act=false should request plan mode: {seen}");
         assert!(seen.contains(r#""optionId":"deny-1""#), "expected reject option sent to ACP: {seen}");
         assert!(!seen.contains(r#""optionId":"allow-1""#), "must not send allow option: {seen}");
+        let args = fs::read_to_string(root.join("acp-args.txt")).unwrap();
+        assert!(!args.contains("--dangerously-skip-permissions"), "act=false must never pass bypass flag: {args}");
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acp_permission_modes_set_mode_and_bypass_flag() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-agent-acp-modes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = make_mock_acp(&root);
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+
+        // 1. Auto mode: sends session/set_mode "auto", does NOT pass --dangerously-skip-permissions,
+        //    and still prompts if ACP escalates a permission request.
+        let data_dir = DataDir::new(root.join("data-auto"));
+        let session = Session::create(&data_dir).unwrap();
+        let mut opts = Options::new("", "default");
+        opts.data_dir = data_dir;
+        opts.set_permission_mode(PermissionMode::Auto);
+        opts.use_cloud(tasuke_models::CloudProvider::Google, "default");
+        let handle = Agent::start(&session, "edit file", opts);
+        let mut auto_asked = false;
+        for ev in handle.events() {
+            if let Event::ToolCall { id, needs, .. } = ev
+                && needs.asks()
+            {
+                auto_asked = true;
+                handle.decide(&id, Decision::Allow);
+            }
+        }
+        handle.join();
+        assert!(auto_asked, "Auto mode should prompt when ACP escalates an irreversible action");
+        let seen_auto = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+        let args_auto = fs::read_to_string(root.join("acp-args.txt")).unwrap();
+        assert!(seen_auto.contains(r#""modeId":"auto""#), "{seen_auto}");
+        assert!(!args_auto.contains("--dangerously-skip-permissions"), "{args_auto}");
+
+        // 2. Bypass mode: passes --dangerously-skip-permissions and auto-approves without prompting.
+        let _ = fs::remove_file(root.join("acp-seen.jsonl"));
+        let data_dir2 = DataDir::new(root.join("data-bypass"));
+        let session2 = Session::create(&data_dir2).unwrap();
+        let mut opts2 = Options::new("", "default");
+        opts2.data_dir = data_dir2;
+        opts2.set_permission_mode(PermissionMode::Bypass);
+        opts2.use_cloud(tasuke_models::CloudProvider::Google, "default");
+        let handle2 = Agent::start(&session2, "run everything", opts2);
+        let mut bypass_asked = false;
+        let mut finished = None;
+        for ev in handle2.events() {
+            match ev {
+                Event::ToolCall { needs, .. } if needs.asks() => bypass_asked = true,
+                Event::TurnFinished { reason, .. } => finished = Some(reason),
+                _ => {}
+            }
+        }
+        handle2.join();
+        assert!(!bypass_asked, "Bypass mode must not prompt for approval");
+        assert_eq!(finished, Some(FinishReason::Answered));
+        let args_bypass = fs::read_to_string(root.join("acp-args.txt")).unwrap();
+        let seen_bypass = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+        assert!(args_bypass.contains("--dangerously-skip-permissions"), "{args_bypass}");
+        assert!(seen_bypass.contains(r#""optionId":"allow-1""#), "{seen_bypass}");
 
         // SAFETY: guarded by ENV_LOCK.
         unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
@@ -995,12 +1116,16 @@ done
             r#"#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "{log}"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Mock Antigravity","version":"1.0"}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Mock Antigravity","version":"1.0"}}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp-sess-pgid"}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-sess-pgid"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       sleep 30 </dev/null >/dev/null 2>&1 &

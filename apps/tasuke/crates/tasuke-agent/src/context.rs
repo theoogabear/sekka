@@ -90,11 +90,23 @@ pub(crate) fn system_prompt_with_project(options: &Options, project_block: &str,
     if !options.act {
         s.push_str("\n\n");
         s.push_str(READ_ONLY);
-    } else if options.auto_approve_commands {
-        s.push_str(
-            "\n\nAutomatic command permission is on: non-refused commands run immediately without waiting for \
-             approval (hard safety refusals and root password checks still apply).",
-        );
+    } else {
+        match options.effective_permission_mode() {
+            tasuke_models::PermissionMode::Manual => {}
+            tasuke_models::PermissionMode::Auto => {
+                s.push_str(
+                    "\n\nAuto permission mode is on: file edits and non-refused commands run automatically without \
+                     waiting for approval (private reads, remote MCP calls, hard safety refusals, and root password \
+                     checks still apply).",
+                );
+            }
+            tasuke_models::PermissionMode::Bypass => {
+                s.push_str(
+                    "\n\nBypass permissions mode is on: user-level tool calls run immediately without approval \
+                     prompts (hard safety refusals and root password checks still apply).",
+                );
+            }
+        }
     }
     match options.provider {
         Some(tasuke_models::CloudProvider::OpenAi) if options.tools.openai.web_search => {
@@ -174,7 +186,15 @@ pub(crate) fn environment_block(options: &Options) -> String {
     lines.push(format!(
         "Act: {}.{} Desktop control: {}. Screen vision: {}. Clipboard: {}. Voice output: {}.",
         if options.act { "on" } else { "off" },
-        if options.act && options.auto_approve_commands { " Auto-approve commands: on." } else { "" },
+        if !options.act {
+            ""
+        } else {
+            match options.effective_permission_mode() {
+                tasuke_models::PermissionMode::Manual => "",
+                tasuke_models::PermissionMode::Auto => " Permissions: auto.",
+                tasuke_models::PermissionMode::Bypass => " Permissions: bypass.",
+            }
+        },
         if options.desktop_control { "on" } else { "off" },
         if options.screen_vision && options.vision { "on" } else { "off" },
         if options.clipboard { "on" } else { "off" },

@@ -8,7 +8,8 @@ use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 use tasuke_models::{
-    ANTHROPIC_TOOL_SPECS, CloudProvider, GENERIC_TOOL_SPECS, McpServerConfig, OPENAI_TOOL_SPECS, ToolSpec,
+    ANTHROPIC_TOOL_SPECS, CloudProvider, GENERIC_TOOL_SPECS, McpServerConfig, OPENAI_TOOL_SPECS, PermissionMode,
+    ToolSpec,
 };
 
 use super::WIDE;
@@ -100,32 +101,41 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
 }
 
 fn permissions_section(p: &ToolsPanel) -> Element<Msg> {
-    let mut auto_head: Vec<Element<Msg>> = vec![text("Auto-run commands").size(13.5).weight(600.0).into()];
-    if p.auto_approve_default {
-        auto_head.push(tag("Runs without asking", Role::Warning));
+    let mode = p.permission_mode_default;
+    let mut mode_head: Vec<Element<Msg>> = vec![text("Permissions").size(13.5).weight(600.0).into()];
+    match mode {
+        PermissionMode::Manual => {}
+        PermissionMode::Auto => mode_head.push(tag("Auto-runs safe actions", Role::Warning)),
+        PermissionMode::Bypass => mode_head.push(tag("Skips approval prompts", Role::Danger)),
     }
+    let mode_help = match mode {
+        PermissionMode::Manual => {
+            "Ask before commands (outside read-only inspection), file edits, and other changes. \
+             Applies to new conversations and push-to-talk turns; existing chats keep their own composer switch."
+        }
+        PermissionMode::Auto => {
+            "Approve file edits and safe user commands automatically in new conversations and push-to-talk turns; \
+             still asks before private reads, irreversible actions, and administrator prompts."
+        }
+        PermissionMode::Bypass => {
+            "Skip user-level approval prompts in new conversations and push-to-talk turns (passes \
+             --dangerously-skip-permissions to Antigravity ACP). Passive wake-word turns still ask, and \
+             administrator password prompts and hard safety refusals stay enforced."
+        }
+    };
+    let mode_picker: Element<Msg> = segmented(
+        ["Manual approve", "Auto", "Bypass permissions"],
+        Some(mode.index()),
+    )
+    .on_select(|i| Msg::ToolsSetDefaultPermissionMode(PermissionMode::from_index(i)))
+    .into();
     let body = column![
-        row![
-            column![
-                row_of(auto_head).spacing(8.0).align(Align::Center),
-                text(
-                    "Run safe user commands automatically in new conversations and push-to-talk turns without stopping \
-                     for a Run confirmation card. Passive wake-word turns still ask for approval, and administrator \
-                     password prompts always stay enforced."
-                )
-                .size(12.0)
-                .role(Role::Text3)
-                .wrap()
-                .line_height(1.35),
-            ]
-            .spacing(3.0)
-            .width(Fill),
-            toggle(p.auto_approve_default)
-                .on_toggle(Msg::ToolsSetDefaultAutoApprove)
-                .id("tools-auto-approve"),
+        column![
+            row_of(mode_head).spacing(8.0).align(Align::Center),
+            text(mode_help).size(12.0).role(Role::Text3).wrap().line_height(1.35),
+            row![mode_picker.id("tools-permission-mode"), spacer()].width(Fill),
         ]
-        .spacing(16.0)
-        .align(Align::Center)
+        .spacing(6.0)
         .width(Fill),
         divider().edge(Edge::Line),
         row![

@@ -19,7 +19,7 @@ use aizome_kit::WindowState;
 use aizome_kit::prelude::*;
 use tasuke_models::{
     ApiKey, Bytes, Catalog, CloudModelInfo, CloudModelRef, CloudProvider, Hardware, McpServerConfig, Measured, ModelId,
-    Preferences, Speeds, ToolsConfig, parse_csv_list,
+    PermissionMode, Preferences, Speeds, ToolsConfig, parse_csv_list,
 };
 
 use crate::agent::{Decision, Event, Level};
@@ -117,8 +117,10 @@ pub struct Conversation {
     /// The items and runs opened (by key).
     pub open: HashSet<u64>,
     pub act: bool,
-    /// Automatically approve non-refused commands without prompting (requires `act`).
+    /// Legacy flag kept in sync with `permission_mode != PermissionMode::Manual` (requires `act`).
     pub auto_approve: bool,
+    /// Per-conversation approval policy (`Manual`, `Auto`, or `Bypass`).
+    pub permission_mode: PermissionMode,
     pub screen_vision: bool,
     pub clipboard: bool,
     pub desktop: bool,
@@ -142,11 +144,12 @@ impl Conversation {
         id: ConvId,
         at: Millis,
         act: bool,
-        auto_approve: bool,
+        permission_mode: PermissionMode,
         screen_vision: bool,
         clipboard: bool,
         desktop: bool,
     ) -> Conversation {
+        let effective_mode = if act { permission_mode } else { PermissionMode::Manual };
         Conversation {
             id,
             title: String::new(),
@@ -157,7 +160,8 @@ impl Conversation {
             sent: 0,
             open: HashSet::new(),
             act,
-            auto_approve: act && auto_approve,
+            auto_approve: effective_mode != PermissionMode::Manual,
+            permission_mode: effective_mode,
             screen_vision,
             clipboard,
             desktop,
@@ -783,6 +787,7 @@ pub enum ToolsField {
 #[derive(Clone, Debug, Default)]
 pub struct ToolsPanel {
     pub auto_approve_default: bool,
+    pub permission_mode_default: PermissionMode,
     pub clipboard_default: bool,
     pub confirm_reset: bool,
     pub config: ToolsConfig,
@@ -804,9 +809,10 @@ pub struct ToolsPanel {
 }
 
 impl ToolsPanel {
-    pub fn from_config(auto_approve: bool, clipboard: bool, config: ToolsConfig) -> ToolsPanel {
+    pub fn from_config(permission_mode: PermissionMode, clipboard: bool, config: ToolsConfig) -> ToolsPanel {
         let mut p = ToolsPanel {
-            auto_approve_default: auto_approve,
+            auto_approve_default: permission_mode != PermissionMode::Manual,
+            permission_mode_default: permission_mode,
             clipboard_default: clipboard,
             config,
             ..ToolsPanel::default()
@@ -840,7 +846,7 @@ pub enum Msg {
     Read(ConvId, Reading),
     Act(ConvId, bool),
     AutoApprove(ConvId, bool),
-    /// Unified command mode switch: 0 = Look only, 1 = Ask first, 2 = Auto-run.
+    /// Unified command mode switch: 0 = Look only, 1 = Manual approve, 2 = Auto, 3 = Bypass permissions.
     CommandMode(ConvId, u8),
     ScreenVision(ConvId, bool),
     Clipboard(ConvId, bool),
@@ -1011,6 +1017,7 @@ pub enum Msg {
     VoiceOpenKeyboardSettings,
     // Tools & Settings page.
     ToolsSetDefaultAutoApprove(bool),
+    ToolsSetDefaultPermissionMode(PermissionMode),
     ToolsSetDefaultClipboard(bool),
     ToolsToggleGeneric(&'static str, bool),
     ToolsToggleOpenAi(&'static str, bool),
@@ -1214,7 +1221,7 @@ impl Tasuke {
             memory_draft: String::new(),
             memory_draft_project: None,
             voice: VoicePanel::default(),
-            tools_panel: ToolsPanel::from_config(false, false, ToolsConfig::default()),
+            tools_panel: ToolsPanel::from_config(PermissionMode::Manual, false, ToolsConfig::default()),
             chip: Chip { name: String::new(), state: ModelState::Missing },
             speed: None,
             first_run: None,
@@ -1342,7 +1349,7 @@ impl Tasuke {
             _ => {}
         }
         for c in all {
-            let id = t.add_conversation(c.at, c.act, false, false, false, c.desktop);
+            let id = t.add_conversation(c.at, c.act, PermissionMode::Manual, false, false, c.desktop);
             let conv = t.conversation_mut(id).expect("just added");
             conv.title = c.title.to_owned();
             conv.transcript.user(c.text, c.at);
@@ -1550,14 +1557,14 @@ impl Tasuke {
         &mut self,
         at: Millis,
         act: bool,
-        auto_approve: bool,
+        permission_mode: PermissionMode,
         screen_vision: bool,
         clipboard: bool,
         desktop: bool,
     ) -> ConvId {
         self.next_id += 1;
         let id = ConvId(self.next_id);
-        self.conversations.push(Conversation::new(id, at, act, auto_approve, screen_vision, clipboard, desktop));
+        self.conversations.push(Conversation::new(id, at, act, permission_mode, screen_vision, clipboard, desktop));
         id
     }
 
@@ -1585,14 +1592,15 @@ impl Tasuke {
         }
         let default_vision = !self.backend.is_fixture();
         let default_clipboard = self.tools_panel.clipboard_default;
-        let default_auto = self.tools_panel.auto_approve_default;
+        let default_mode = self.tools_panel.permission_mode_default;
+        let default_auto = default_mode != PermissionMode::Manual;
         let (act, screen_vision, desktop) = self
             .recent()
             .first()
             .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
             .unwrap_or((true, default_vision, false));
         let now = self.now();
-        let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
+        let id = self.add_conversation(now, act, default_mode, screen_vision, default_clipboard, desktop);
         if let Some(c) = self.conversation_mut(id) {
             c.project = default_project;
         }
@@ -1933,7 +1941,7 @@ impl Tasuke {
         if let Backend::Live(env) = &self.backend
             && let Err(e) = crate::live::save_tools(
                 env,
-                self.tools_panel.auto_approve_default,
+                self.tools_panel.permission_mode_default,
                 self.tools_panel.clipboard_default,
                 &self.tools_panel.config,
             )
@@ -2630,12 +2638,14 @@ impl Tasuke {
                     c.act = on;
                     if !on {
                         c.auto_approve = false;
+                        c.permission_mode = PermissionMode::Manual;
                     }
                 }
             }
             Msg::AutoApprove(id, on) => {
                 if let Some(c) = self.conversation_mut(id) {
                     c.auto_approve = on;
+                    c.permission_mode = if on { PermissionMode::Auto } else { PermissionMode::Manual };
                     if on {
                         c.act = true;
                     }
@@ -2647,14 +2657,22 @@ impl Tasuke {
                         0 => {
                             c.act = false;
                             c.auto_approve = false;
+                            c.permission_mode = PermissionMode::Manual;
                         }
                         2 => {
                             c.act = true;
                             c.auto_approve = true;
+                            c.permission_mode = PermissionMode::Auto;
+                        }
+                        3 => {
+                            c.act = true;
+                            c.auto_approve = true;
+                            c.permission_mode = PermissionMode::Bypass;
                         }
                         _ => {
                             c.act = true;
                             c.auto_approve = false;
+                            c.permission_mode = PermissionMode::Manual;
                         }
                     }
                 }
@@ -3654,14 +3672,15 @@ impl Tasuke {
                 let set_rev = self.last_project_rev;
                 let default_vision = !self.backend.is_fixture();
                 let default_clipboard = self.tools_panel.clipboard_default;
-                let default_auto = self.tools_panel.auto_approve_default;
+                let default_mode = self.tools_panel.permission_mode_default;
+                let default_auto = default_mode != PermissionMode::Manual;
                 let (act, screen_vision, desktop) = self
                     .recent()
                     .first()
                     .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
                     .unwrap_or((true, default_vision, false));
                 let now = self.now();
-                let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
+                let id = self.add_conversation(now, act, default_mode, screen_vision, default_clipboard, desktop);
                 if let Some(c) = self.conversation_mut(id) {
                     c.project = Some(project_id);
                     c.project_set_rev = Some(set_rev);
@@ -4248,12 +4267,33 @@ impl Tasuke {
                 },
             },
             Msg::ToolsSetDefaultAutoApprove(on) => {
+                let mode = if on { PermissionMode::Auto } else { PermissionMode::Manual };
+                self.tools_panel.permission_mode_default = mode;
                 self.tools_panel.auto_approve_default = on;
                 self.tools_panel.notice = Some(if on {
-                    "Auto-approve enabled for new conversations and voice turns (existing chats keep their own switches)."
+                    "Auto permissions enabled for new conversations and push-to-talk turns (existing chats keep their own switches)."
                         .into()
                 } else {
-                    "Auto-approve disabled for new conversations and voice turns.".into()
+                    "Manual approve set for new conversations and push-to-talk turns.".into()
+                });
+                self.save_tools();
+            }
+            Msg::ToolsSetDefaultPermissionMode(mode) => {
+                self.tools_panel.permission_mode_default = mode;
+                self.tools_panel.auto_approve_default = mode != PermissionMode::Manual;
+                self.tools_panel.notice = Some(match mode {
+                    PermissionMode::Manual => {
+                        "Manual approve set for new conversations and push-to-talk turns (existing chats keep their own switches)."
+                            .into()
+                    }
+                    PermissionMode::Auto => {
+                        "Auto permissions enabled for new conversations and push-to-talk turns (existing chats keep their own switches)."
+                            .into()
+                    }
+                    PermissionMode::Bypass => {
+                        "Bypass permissions enabled for new conversations and push-to-talk turns (passive wake-word and admin password prompts still apply)."
+                            .into()
+                    }
                 });
                 self.save_tools();
             }
@@ -4421,6 +4461,7 @@ impl Tasuke {
             Msg::ToolsConfirmReset => {
                 self.tools_panel.config.reset_defaults_keeping_mcp();
                 self.tools_panel.auto_approve_default = false;
+                self.tools_panel.permission_mode_default = PermissionMode::Manual;
                 self.tools_panel.confirm_reset = false;
                 self.tools_panel.sync_text_fields();
                 self.tools_panel.notice =

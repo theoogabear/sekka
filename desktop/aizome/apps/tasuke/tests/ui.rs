@@ -210,16 +210,23 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     assert!(h.program().conversation(second).unwrap().clipboard);
     assert!(!h.program().tools_panel.clipboard_default);
     assert!(h.texts(w).iter().any(|t| t == "Clipboard"), "{:?}", h.texts(w));
-    // Unified CommandMode switch updates both act and auto_approve cleanly.
+    // Unified CommandMode switch updates act, auto_approve, and permission_mode cleanly.
     h.send(Msg::CommandMode(second, 0));
     assert!(!h.program().conversation(second).unwrap().act);
     assert!(!h.program().conversation(second).unwrap().auto_approve);
+    assert_eq!(h.program().conversation(second).unwrap().permission_mode, tasuke_models::PermissionMode::Manual);
     h.send(Msg::CommandMode(second, 2));
     assert!(h.program().conversation(second).unwrap().act);
     assert!(h.program().conversation(second).unwrap().auto_approve);
+    assert_eq!(h.program().conversation(second).unwrap().permission_mode, tasuke_models::PermissionMode::Auto);
+    h.send(Msg::CommandMode(second, 3));
+    assert!(h.program().conversation(second).unwrap().act);
+    assert!(h.program().conversation(second).unwrap().auto_approve);
+    assert_eq!(h.program().conversation(second).unwrap().permission_mode, tasuke_models::PermissionMode::Bypass);
     h.send(Msg::CommandMode(second, 1));
     assert!(h.program().conversation(second).unwrap().act);
     assert!(!h.program().conversation(second).unwrap().auto_approve);
+    assert_eq!(h.program().conversation(second).unwrap().permission_mode, tasuke_models::PermissionMode::Manual);
     // Voice & HUD page shows the pinned target and clears target on New Voice Chat.
     h.send(Msg::Show(Page::Voice));
     assert!(h.texts(w).iter().any(|t| t.starts_with("Voice target:")), "{:?}", h.texts(w));
@@ -288,7 +295,14 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
 
     h.send(Msg::Show(Page::Tools));
     assert!(h.texts(w).iter().any(|t| t == "Tools & Permissions"), "{:?}", h.texts(w));
-    assert!(h.texts(w).iter().any(|t| t == "Auto-run commands"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Permissions"), "{:?}", h.texts(w));
+    assert!(h.find_id(w, "tools-permission-mode").is_some(), "expected permission mode segmented control");
+    h.send(Msg::ToolsSetDefaultPermissionMode(tasuke_models::PermissionMode::Bypass));
+    assert_eq!(h.program().tools_panel.permission_mode_default, tasuke_models::PermissionMode::Bypass);
+    assert!(h.program().tools_panel.auto_approve_default);
+    h.send(Msg::ToolsSetDefaultPermissionMode(tasuke_models::PermissionMode::Manual));
+    assert_eq!(h.program().tools_panel.permission_mode_default, tasuke_models::PermissionMode::Manual);
+    assert!(!h.program().tools_panel.auto_approve_default);
     h.send(Msg::ToolsToggleGeneric("memory_sql", false));
     h.send(Msg::ToolsToggleOpenAi("code_interpreter", true));
     h.send(Msg::ToolsToggleAnthropic("code_execution", true));

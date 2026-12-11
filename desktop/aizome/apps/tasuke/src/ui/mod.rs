@@ -159,8 +159,14 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     }
     let mut tools_nav =
         sidebar_item(Icon::SlidersHorizontal, "Tools", app.page == Page::Tools).on_press(Msg::Show(Page::Tools));
-    if app.tools_panel.auto_approve_default {
-        tools_nav = tools_nav.detail("auto");
+    match app.tools_panel.permission_mode_default {
+        tasuke_models::PermissionMode::Manual => {}
+        tasuke_models::PermissionMode::Auto => {
+            tools_nav = tools_nav.detail("auto");
+        }
+        tasuke_models::PermissionMode::Bypass => {
+            tools_nav = tools_nav.detail("bypass");
+        }
     }
     column![
         brand(app),

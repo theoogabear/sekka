@@ -36,9 +36,10 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
     let timeout = json!({"type": "integer", "description": "Seconds before it is stopped (default 60, at most 300)."});
     if shell_tools {
         if g.run_command {
+            let mode = o.effective_permission_mode();
             t.push(function(
                 "run_command",
-                if o.act && o.auto_approve_commands {
+                if o.act && mode != tasuke_models::PermissionMode::Manual {
                     "Run a bash command as the user and get its exit status and output (stdout and stderr, cut when long). \
                      No terminal and no input: use non-interactive flags (--no-pager). Automatic command permission is on: \
                      non-refused commands run at once."
@@ -754,6 +755,9 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
     let g = &o.tools.generic;
     let act_off = || Approval::Refused { reason: "Act is off, so Tasuke only looks and explains.".into() };
     let tool_off = |label: &str| Approval::Refused { reason: format!("{label} is disabled in Tasuke Tools settings.") };
+    let mode = o.effective_permission_mode();
+    let auto_edits = o.act && mode != tasuke_models::PermissionMode::Manual;
+    let bypass = o.act && mode == tasuke_models::PermissionMode::Bypass;
     match call {
         ToolCall::RunCommand { command, .. } => {
             let allow_native = match o.provider {
@@ -766,7 +770,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             }
             match policy::classify_command(command, &home) {
                 Approval::Ask { .. } if !o.act => act_off(),
-                Approval::Ask { .. } if o.auto_approve_commands => Approval::None,
+                Approval::Ask { .. } if auto_edits => Approval::None,
                 a => a,
             }
         }
@@ -788,13 +792,18 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             if !g.read_file {
                 return tool_off("Read files");
             }
-            policy::classify_read(path, &home)
+            match policy::classify_read(path, &home) {
+                Approval::Ask { .. } if bypass => Approval::None,
+                a => a,
+            }
         }
         ToolCall::WriteFile { path, .. } => {
             if !g.write_file {
                 tool_off("Write files")
             } else if !o.act {
                 act_off()
+            } else if auto_edits {
+                Approval::None
             } else if path.exists() {
                 Approval::Ask { reason: "It changes a file.".into() }
             } else {
@@ -806,6 +815,8 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
                 tool_off("Edit files")
             } else if !o.act {
                 act_off()
+            } else if auto_edits {
+                Approval::None
             } else if path.exists() {
                 Approval::Ask { reason: "It changes a file.".into() }
             } else {
@@ -815,6 +826,8 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
         ToolCall::ApplyPatch { operation, path, .. } => {
             if !o.act {
                 act_off()
+            } else if auto_edits {
+                Approval::None
             } else if operation == "delete_file" {
                 Approval::Ask { reason: format!("It deletes {}.", path.display()) }
             } else if path.exists() {
@@ -825,9 +838,14 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
         }
         ToolCall::TextEditor { command, path, .. } => {
             if command == "view" {
-                policy::classify_read(path, &home)
+                match policy::classify_read(path, &home) {
+                    Approval::Ask { .. } if bypass => Approval::None,
+                    a => a,
+                }
             } else if !o.act {
                 act_off()
+            } else if auto_edits {
+                Approval::None
             } else if path.exists() {
                 Approval::Ask { reason: format!("It edits {}.", path.display()) }
             } else {
@@ -835,12 +853,24 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             }
         }
         ToolCall::AnthropicMemory { .. } => Approval::None,
-        ToolCall::McpApproval { server_label, tool_name, .. } => Approval::Ask {
-            reason: format!("Remote MCP server {server_label:?} wants to run {tool_name:?}."),
-        },
-        ToolCall::AcpTool { title, .. } => Approval::Ask {
-            reason: format!("Antigravity requested permission for {title:?}."),
-        },
+        ToolCall::McpApproval { server_label, tool_name, .. } => {
+            if bypass {
+                Approval::None
+            } else {
+                Approval::Ask {
+                    reason: format!("Remote MCP server {server_label:?} wants to run {tool_name:?}."),
+                }
+            }
+        }
+        ToolCall::AcpTool { title, .. } => {
+            if bypass {
+                Approval::None
+            } else {
+                Approval::Ask {
+                    reason: format!("Antigravity requested permission for {title:?}."),
+                }
+            }
+        }
         ToolCall::SystemUsage => {
             if g.system_usage { Approval::None } else { tool_off("System usage") }
         }
@@ -878,7 +908,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
                 Approval::Refused { reason: "Desktop control is off.".into() }
             } else if !o.act {
                 act_off()
-            } else if desktop_asked {
+            } else if desktop_asked || bypass {
                 Approval::None
             } else {
                 Approval::Ask { reason: "Tasuke will use your mouse and keyboard for this request.".into() }
@@ -1930,6 +1960,63 @@ mod tests {
             Approval::Refused { .. }
         ));
         assert!(matches!(approval(&var_cmd, &o, false), Approval::Refused { .. }));
+    }
+
+    #[test]
+    fn permission_modes_distinguish_manual_auto_and_bypass() {
+        use tasuke_models::PermissionMode;
+        let mut o = opts();
+        let write = ToolCall::WriteFile {
+            path: std::path::PathBuf::from("/tmp/tasuke-perm-test.txt"),
+            content: "hi".into(),
+            diff: String::new(),
+        };
+        let priv_read = ToolCall::ReadFile {
+            path: crate::options::home_dir().join(".ssh/id_ed25519"),
+            offset: None,
+            limit: None,
+        };
+        let mcp = ToolCall::McpApproval {
+            server_label: "docs".into(),
+            tool_name: "search".into(),
+            arguments: "{}".into(),
+        };
+        let root = ToolCall::RunAsRoot {
+            command: "systemctl restart foo".into(),
+            purpose: "Restart foo".into(),
+            timeout_seconds: 60,
+        };
+        let dangerous = ToolCall::RunCommand {
+            command: "rm -rf ~".into(),
+            purpose: "Wipe home".into(),
+            timeout_seconds: 60,
+        };
+
+        // Manual: asks for edits, private reads, MCP, and root.
+        o.set_permission_mode(PermissionMode::Manual);
+        assert!(matches!(approval(&write, &o, false), Approval::Ask { .. }));
+        assert!(matches!(approval(&priv_read, &o, false), Approval::Ask { .. }));
+        assert!(matches!(approval(&mcp, &o, false), Approval::Ask { .. }));
+
+        // Auto: approves edits, still asks for private reads, MCP, and root.
+        o.set_permission_mode(PermissionMode::Auto);
+        assert_eq!(approval(&write, &o, false), Approval::None);
+        assert!(matches!(approval(&priv_read, &o, false), Approval::Ask { .. }));
+        assert!(matches!(approval(&mcp, &o, false), Approval::Ask { .. }));
+        assert!(matches!(approval(&root, &o, false), Approval::AskRoot { .. }));
+        assert!(matches!(approval(&dangerous, &o, false), Approval::Refused { .. }));
+
+        // Bypass: skips user-level prompts, while root and hard refusals remain enforced.
+        o.set_permission_mode(PermissionMode::Bypass);
+        assert_eq!(approval(&write, &o, false), Approval::None);
+        assert_eq!(approval(&priv_read, &o, false), Approval::None);
+        assert_eq!(approval(&mcp, &o, false), Approval::None);
+        assert!(matches!(approval(&root, &o, false), Approval::AskRoot { .. }));
+        assert!(matches!(approval(&dangerous, &o, false), Approval::Refused { .. }));
+
+        // Look-only (act=false) still refuses edits even if permission_mode is Bypass.
+        o.act = false;
+        assert!(matches!(approval(&write, &o, false), Approval::Refused { .. }));
     }
 
     #[test]

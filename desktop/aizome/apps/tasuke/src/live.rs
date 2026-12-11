@@ -213,7 +213,7 @@ pub fn load(t: &mut Tasuke) {
     }
     t.voice = load_voice_panel(&env.paths, &config);
     t.tools_panel = crate::app::ToolsPanel::from_config(
-        config.agent.auto_approve_commands,
+        config.agent.effective_permission_mode(),
         config.agent.clipboard,
         config.tools.clone(),
     );
@@ -394,16 +394,18 @@ fn read(data: &agent::DataDir) -> Loaded {
 
 /// The conversations and notes read: into the sidebar and Memory.
 pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
-    let (act, auto_approve, screen_vision, clipboard, desktop) = t
+    let (act, permission_mode, screen_vision, clipboard, desktop) = t
         .recent()
         .first()
-        .map(|c| (c.act, c.auto_approve, c.screen_vision, c.clipboard, c.desktop))
+        .map(|c| (c.act, c.permission_mode, c.screen_vision, c.clipboard, c.desktop))
         .unwrap_or_else(|| {
-            let Backend::Live(env) = &t.backend else { return (true, false, true, false, false) };
+            let Backend::Live(env) = &t.backend else {
+                return (true, tasuke_models::PermissionMode::Manual, true, false, false);
+            };
             let c = env.config();
             (
                 c.agent.act,
-                c.agent.auto_approve_commands,
+                c.agent.effective_permission_mode(),
                 true,
                 c.agent.clipboard,
                 c.agent.desktop_control,
@@ -415,7 +417,7 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
         if t.conversations.iter().any(|c| c.session.as_ref().is_some_and(|held| held.id() == s.id())) {
             continue;
         }
-        let id = t.add_conversation(millis(s.updated()), act, auto_approve, screen_vision, clipboard, desktop);
+        let id = t.add_conversation(millis(s.updated()), act, permission_mode, screen_vision, clipboard, desktop);
         if let Some(c) = t.conversation_mut(id) {
             c.title = s.title().to_owned();
             c.project = s.project().map(str::to_owned);
@@ -502,7 +504,7 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
     let id = t.add_conversation(
         millis(session.updated()),
         c.agent.act,
-        c.agent.auto_approve_commands,
+        c.agent.effective_permission_mode(),
         true,
         c.agent.clipboard,
         c.agent.desktop_control,
@@ -892,7 +894,7 @@ pub fn start(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
     let Some(session) = &c.session else { return };
     let mut options = agent::Options::from_config();
     options.act = c.act;
-    options.auto_approve_commands = c.auto_approve;
+    options.set_permission_mode(c.permission_mode);
     options.tools = tools_cfg;
     options.desktop_control = c.desktop;
     options.screen_vision = c.screen_vision;
@@ -1357,13 +1359,19 @@ pub fn save_voice(env: &Env, panel: &VoicePanel) -> Result<(), String> {
     Ok(())
 }
 
-/// Persist `[agent].auto_approve_commands`, `[agent].clipboard`, and `[tools]`
-/// to `config.toml` and notify `tasuke-daemon` to reload live.
-pub fn save_tools(env: &Env, auto_approve: bool, clipboard: bool, tools: &tasuke_models::ToolsConfig) -> Result<(), String> {
+/// Persist `[agent].permission_mode` (and legacy `auto_approve_commands`),
+/// `[agent].clipboard`, and `[tools]` to `config.toml` and notify `tasuke-daemon`
+/// to reload live.
+pub fn save_tools(
+    env: &Env,
+    permission_mode: tasuke_models::PermissionMode,
+    clipboard: bool,
+    tools: &tasuke_models::ToolsConfig,
+) -> Result<(), String> {
     let mut cfg = env.load_config_checked()?;
-    cfg.agent.auto_approve_commands = auto_approve;
+    cfg.agent.set_permission_mode(permission_mode);
     cfg.agent.clipboard = clipboard;
-    if auto_approve {
+    if permission_mode != tasuke_models::PermissionMode::Manual {
         cfg.agent.act = true;
     }
     cfg.tools = tools.clone();
@@ -1863,7 +1871,8 @@ mod tests {
             server: tasuke_models::Server::new(&paths, &Config::default()),
             paths: paths.clone(),
         };
-        let err = save_tools(&env, true, false, &tasuke_models::ToolsConfig::default()).unwrap_err();
+        let err = save_tools(&env, tasuke_models::PermissionMode::Auto, false, &tasuke_models::ToolsConfig::default())
+            .unwrap_err();
         assert!(err.contains("Refusing to overwrite malformed"), "{err}");
         assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), broken);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1928,10 +1937,10 @@ mod tests {
         load(&mut fresh);
         let Page::Conversation(fresh_blank) = fresh.page else { panic!() };
         assert_eq!(fresh.conversation(fresh_blank).unwrap().project, None);
-        let old_cid = fresh.add_conversation(1_000, true, false, true, false, false);
+        let old_cid = fresh.add_conversation(1_000, true, tasuke_models::PermissionMode::Manual, true, false, false);
         fresh.conversation_mut(old_cid).unwrap().transcript.user("old", 1_000);
         fresh.conversation_mut(old_cid).unwrap().project = Some("sekka-os".into());
-        let new_cid = fresh.add_conversation(2_000, true, false, true, false, false);
+        let new_cid = fresh.add_conversation(2_000, true, tasuke_models::PermissionMode::Manual, true, false, false);
         fresh.conversation_mut(new_cid).unwrap().transcript.user("new", 2_000);
         fresh.conversation_mut(new_cid).unwrap().project = Some("other".into());
         fresh.projects = app.projects.clone();

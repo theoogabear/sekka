@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tasuke_models::{CloudProvider, ToolsConfig};
+use tasuke_models::{CloudProvider, PermissionMode, ToolsConfig};
 
 use crate::ids::{StepBudget, Tokens};
 use crate::provider::Wire;
@@ -165,10 +165,10 @@ pub struct Options {
     /// When off, Tasuke only inspects and explains: state-changing tools
     /// are not offered to the model at all.
     pub act: bool,
-    /// When true (and `act` is on), non-refused user shell commands run
-    /// automatically without pausing for an approval card. Hard safety
-    /// refusals (`policy::refused`) and root password auth always stay active.
+    /// Legacy flag kept in sync with `permission_mode != PermissionMode::Manual`.
     pub auto_approve_commands: bool,
+    /// Approval policy for agent tool calls (`Manual`, `Auto`, or `Bypass`).
+    pub permission_mode: PermissionMode,
     /// Which generic and backend-specific (OpenAI / Anthropic) tools are
     /// exposed to the agent.
     pub tools: ToolsConfig,
@@ -260,6 +260,7 @@ impl Options {
         Options {
             act: true,
             auto_approve_commands: false,
+            permission_mode: PermissionMode::Manual,
             tools: ToolsConfig::default(),
             desktop_control: false,
             screen_vision: false,
@@ -318,8 +319,10 @@ impl Options {
         if let Some(act) = config.agent.act {
             o.act = act;
         }
-        if let Some(auto) = config.agent.auto_approve_commands {
-            o.auto_approve_commands = auto;
+        if let Some(mode) = config.agent.permission_mode {
+            o.set_permission_mode(mode);
+        } else if let Some(auto) = config.agent.auto_approve_commands {
+            o.set_permission_mode(if auto { PermissionMode::Auto } else { PermissionMode::Manual });
         }
         o.tools = config.tools;
         if let Some(d) = config.agent.desktop_control {
@@ -339,6 +342,24 @@ impl Options {
         }
         o.skills = Skills::discover();
         o
+    }
+
+    /// Effective permission mode, honoring legacy callers/tests that only set
+    /// `auto_approve_commands = true` directly.
+    pub fn effective_permission_mode(&self) -> PermissionMode {
+        if self.permission_mode != PermissionMode::Manual {
+            self.permission_mode
+        } else if self.auto_approve_commands {
+            PermissionMode::Auto
+        } else {
+            PermissionMode::Manual
+        }
+    }
+
+    /// Set `permission_mode` and keep legacy `auto_approve_commands` in sync.
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.permission_mode = mode;
+        self.auto_approve_commands = mode != PermissionMode::Manual;
     }
 
     /// Run a cloud model through the person's own account, its key from the
@@ -456,6 +477,7 @@ pub struct ServerConfig {
 pub struct AgentConfig {
     pub act: Option<bool>,
     pub auto_approve_commands: Option<bool>,
+    pub permission_mode: Option<PermissionMode>,
     pub desktop_control: Option<bool>,
     pub screen_vision: Option<bool>,
     pub clipboard: Option<bool>,

@@ -76,10 +76,14 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         );
         return sheet(parts);
     }
-    let command_note = if app.tools_panel.auto_approve_default {
-        "Commands still run on this computer (Auto-run is on in Tools; administrator actions and safety limits still ask)."
-    } else {
-        "Commands still run here, and still wait for your Run."
+    let command_note = match app.tools_panel.permission_mode_default {
+        tasuke_models::PermissionMode::Manual => "Commands still run here, and still wait for your Run.",
+        tasuke_models::PermissionMode::Auto => {
+            "Commands still run on this computer (Auto is on in Tools; irreversible actions, administrator actions, and safety limits still ask)."
+        }
+        tasuke_models::PermissionMode::Bypass => {
+            "Commands still run on this computer (Bypass permissions is on in Tools; administrator actions and hard safety limits still apply)."
+        }
     };
     if p == CloudProvider::Google {
         parts.push(

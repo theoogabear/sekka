@@ -166,12 +166,20 @@ fn home(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         })
         .collect();
     let greeting = format!("{}.", app.clock().greeting());
-    let intro = if c.auto_approve {
-        "Ask about your computer, or ask me to do something. Auto-run is on: I'll run safe commands automatically, while administrator actions and safety limits still ask."
-    } else if !c.act {
+    let intro = if !c.act {
         "Ask about your computer. Look only is on, so I'll only look around and explain without changing anything."
     } else {
-        "Ask about your computer, or ask me to do something. I look around freely, and change nothing until you say Run."
+        match c.permission_mode {
+            tasuke_models::PermissionMode::Manual => {
+                "Ask about your computer, or ask me to do something. I look around freely, and change nothing until you say Run."
+            }
+            tasuke_models::PermissionMode::Auto => {
+                "Ask about your computer, or ask me to do something. Auto is on: I'll handle edits and safe commands automatically, while irreversible and administrator actions still ask."
+            }
+            tasuke_models::PermissionMode::Bypass => {
+                "Ask about your computer, or ask me to do something. Bypass permissions is on: user-level actions run without asking, while administrator prompts and hard safety limits still apply."
+            }
+        }
     };
     let show_model_problem = app.chip.name.is_empty()
         || matches!(
@@ -457,9 +465,17 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     } else {
         button("Send").icon(Icon::ArrowUp).primary().enabled(has_text).on_press(Msg::Send(id)).into()
     };
-    let cmd_mode = if !c.act { 0 } else if c.auto_approve { 2 } else { 1 };
-    let mode_switch =
-        segmented(["Look only", "Ask first", "Auto-run"], Some(cmd_mode)).on_select(move |i| Msg::CommandMode(id, i as u8));
+    let cmd_mode = if !c.act {
+        0
+    } else {
+        match c.permission_mode {
+            tasuke_models::PermissionMode::Manual => 1,
+            tasuke_models::PermissionMode::Auto => 2,
+            tasuke_models::PermissionMode::Bypass => 3,
+        }
+    };
+    let mode_switch = segmented(["Look only", "Manual", "Auto", "Bypass"], Some(cmd_mode))
+        .on_select(move |i| Msg::CommandMode(id, i as u8));
     let screen_chip = tooltip(
         button("Screen")
             .icon(Icon::ScreenShare)

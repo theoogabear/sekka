@@ -147,14 +147,24 @@ pub fn command(binary: &Path) -> Command {
 
 /// Standard arguments for spawning the unmodified `antigravity acp --stdio` server.
 pub fn stdio_args(gemini_dir: &Path) -> Vec<String> {
-    vec![
+    stdio_args_for_mode(gemini_dir, false)
+}
+
+/// Arguments for spawning `antigravity acp --stdio`, optionally enabling
+/// `--dangerously-skip-permissions` when the user selected Bypass permissions.
+pub fn stdio_args_for_mode(gemini_dir: &Path, bypass_permissions: bool) -> Vec<String> {
+    let mut args = vec![
         "acp".into(),
         "--stdio".into(),
         "--gemini-dir".into(),
         gemini_dir.display().to_string(),
         "--app-data-dir".into(),
         APP_DATA_DIR_NAME.into(),
-    ]
+    ];
+    if bypass_permissions {
+        args.push("--dangerously-skip-permissions".into());
+    }
+    args
 }
 
 /// Terminate an ACP child process and its entire process group (spawned with

@@ -317,8 +317,14 @@ impl Inner {
         if let Some(a) = overrides.act {
             o.act = a;
         }
-        if let Some(auto) = overrides.auto_approve_commands {
-            o.auto_approve_commands = auto;
+        if let Some(mode) = overrides.permission_mode {
+            o.set_permission_mode(mode);
+        } else if let Some(auto) = overrides.auto_approve_commands {
+            o.set_permission_mode(if auto {
+                tasuke_models::PermissionMode::Auto
+            } else {
+                tasuke_models::PermissionMode::Manual
+            });
         }
         if let Some(tools) = &overrides.tools {
             o.tools = tools.clone();
@@ -1213,7 +1219,11 @@ fn dispatch_wake_utterance(s: &Arc<Inner>, text: String, frame_id: Option<u64>) 
     }
     // Passive wake-word triggers must NEVER auto-run commands without explicit
     // user approval, so ambient audio (games, videos, calls) cannot trigger mutations.
-    let wake_overrides = TurnOverrides { auto_approve_commands: Some(false), ..TurnOverrides::default() };
+    let wake_overrides = TurnOverrides {
+        auto_approve_commands: Some(false),
+        permission_mode: Some(tasuke_models::PermissionMode::Manual),
+        ..TurnOverrides::default()
+    };
     if let Err(e) = start_turn_inner(s, None, text, TurnSource::Voice, wake_overrides, frame_id) {
         log::warn!("tasuke wake turn failed: {e}");
         s.set_voice_state(VoiceState::Idle, Some(e));
@@ -1338,9 +1348,10 @@ fn voice_start_with_mode(inner: &Arc<Inner>, auto_stop_on_silence: bool) -> Resu
         match reply {
             Ok(cap) => {
                 if let Some(text) = cap.text.filter(|t| !t.trim().is_empty()) {
-                    // Always-listening wake-word turns never auto-approve commands.
+                    // Always-listening wake-word turns never auto-approve or bypass permissions.
                     let overrides = TurnOverrides {
                         auto_approve_commands: is_wake.then_some(false),
+                        permission_mode: is_wake.then_some(tasuke_models::PermissionMode::Manual),
                         ..TurnOverrides::default()
                     };
                     if let Err(e) =
