@@ -41,8 +41,7 @@ fn compare_details_in_night_and_day() {
     }
 }
 
-/// Models with a Claude account connected and its model in use, scrolled to
-/// the accounts.
+/// The Cloud tab with a Claude account connected and its model in use.
 #[test]
 fn cloud_accounts_in_night_and_day() {
     for (theme, theme_name) in THEMES {
@@ -50,8 +49,7 @@ fn cloud_accounts_in_night_and_day() {
         let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
         let w = h.window();
         h.send(tasuke_window::app::Msg::Show(tasuke_window::app::Page::Models));
-        h.scroll(w, aizome_kit::layout::Point::new(1166.0, 400.0), aizome_kit::layout::Vec2::new(0.0, 8000.0));
-        h.settle(Duration::from_millis(500), |_| false);
+        h.send(tasuke_window::app::Msg::BrowseModels(None));
         assert_golden(&mut h, w, format!("tests/snapshots/models-accounts-{theme_name}.png"), 1.0);
     }
 }

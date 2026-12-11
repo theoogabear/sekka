@@ -1029,3 +1029,76 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
     let blank4 = current(&h);
     assert_eq!(h.program().conversation(blank4).unwrap().project, None);
 }
+
+#[test]
+fn model_tabs_stay_reachable_and_browsing_does_not_switch_models() {
+    use aizome_kit::layout::{Point, Vec2};
+    use tasuke_models::Role;
+
+    let mut h = harness("models-32gb");
+    let w = h.window();
+    let in_use = h.program().models.in_use.clone();
+    let tabs = h.find_id(w, "model-tabs").unwrap();
+    assert_eq!(h.texts(w).iter().filter(|t| *t == "Qwen4 35B-A3B").count(), 1);
+    assert!(h.find(w, "Compare all").is_some());
+    assert!(h.find(w, "NVIDIA GeForce RTX 5090").is_none());
+    assert!(h.click_text(w, "This computer"));
+    assert!(h.find(w, "NVIDIA GeForce RTX 5090").is_some());
+    assert!(h.click_text(w, "This computer"));
+
+    h.scroll(w, Point::new(800.0, 400.0), Vec2::new(0.0, 4000.0));
+    h.settle(Duration::from_millis(250), |_| false);
+    assert!(h.find(w, "This computer").is_none());
+    assert_eq!(h.find_id(w, "model-tabs"), Some(tabs));
+    assert!(h.find(w, "Origins").is_some());
+    h.click(w, Point::new(tabs.x1 - 15.0, tabs.center().y));
+    assert_eq!(h.program().models.browse_role, None);
+    assert!(h.find(w, "Connect…").is_some());
+    assert!(!h.texts(w).iter().any(|t| t == "Recommended"));
+    h.send(Msg::BrowseModels(Some(Role::Desktop)));
+    assert!(h.find(w, "This computer").is_some());
+    assert!(h.texts(w).iter().any(|t| t.contains("desktop tasks")));
+    h.send(Msg::BrowseModels(Some(Role::Fast)));
+    assert!(h.find(w, "gpt-oss 20B").is_some());
+    assert_eq!(h.program().models.in_use, in_use);
+}
+
+#[test]
+fn alternatives_expand_inline_and_keep_their_install_actions() {
+    let mut h = harness("models-32gb");
+    let w = h.window();
+    let has_details = |h: &Harness<Tasuke>| h.texts(w).iter().any(|t| t.starts_with("By OpenAI ·"));
+    assert!(!has_details(&h));
+    assert!(h.click_text(w, "gpt-oss 20B"));
+    assert!(has_details(&h));
+    assert!(h.click_text(w, "gpt-oss 20B"));
+    assert!(!has_details(&h));
+    assert!(h.click_text(w, "Use"));
+    assert_eq!(h.program().models.in_use.as_ref().unwrap().as_str(), "gpt-oss-20b");
+    assert!(has_details(&h));
+    assert_eq!(h.texts(w).iter().filter(|t| *t == "gpt-oss 20B").count(), 1);
+}
+
+#[test]
+fn origin_filter_and_cloud_keep_an_ongoing_download_accessible() {
+    use aizome_kit::sidestep_ui::{Key, Modifiers, NamedKey};
+
+    let mut h = harness("models-32gb");
+    let w = h.window();
+    let download = h.texts(w).into_iter().find(|t| t.starts_with("Download · ")).unwrap();
+    assert!(h.click_text(w, &download));
+    assert!(h.click_text(w, "Origins"));
+    let (popup, _) = h.popups(w)[0];
+    assert!(h.texts_in(popup).iter().any(|s| s == "China"));
+    // Check the first origin, China, in the popup's own coordinates.
+    h.click_popup(popup, aizome_kit::layout::Point::new(22.0, 53.0));
+    h.popup_keyboard(popup, Key::Named(NamedKey::Escape), Modifiers::NONE);
+    assert!(!h.program().models.show_origins);
+    assert!(h.find(w, "Origins · 1 hidden").is_some());
+    assert!(!h.texts(w).iter().any(|t| t == "Qwen4 35B-A3B"));
+    assert!(h.click_text(w, "Pause"));
+    h.send(Msg::BrowseModels(None));
+    assert!(h.click_text(w, "Resume"));
+    assert!(h.click_text(w, "Cancel"));
+    assert!(h.program().models.download.is_none());
+}

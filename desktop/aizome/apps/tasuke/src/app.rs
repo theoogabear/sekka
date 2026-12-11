@@ -374,6 +374,11 @@ pub struct Models {
     pub idle_minutes: u32,
     /// Something went wrong with the last action (a download, a removal).
     pub problem: Option<String>,
+    /// The role being browsed, or None for Cloud. Independent of the model in use.
+    pub browse_role: Option<tasuke_models::Role>,
+    pub show_hardware: bool,
+    pub show_origins: bool,
+    pub expanded_model: Option<ModelId>,
     /// How the Compare page is sorted and filtered, and its selection.
     pub compare: crate::compare::View,
 }
@@ -913,6 +918,10 @@ pub enum Msg {
     Tick,
     // Models.
     Hardware(Box<Hardware>),
+    BrowseModels(Option<tasuke_models::Role>),
+    ShowHardware(bool),
+    ShowOrigins(bool),
+    ToggleModel(ModelId),
     HideOrigin(String, bool),
     Download(ModelId),
     Pause,
@@ -1229,6 +1238,10 @@ impl Tasuke {
                 server: String::new(),
                 idle_minutes: 10,
                 problem: None,
+                browse_role: Some(tasuke_models::Role::Assistant),
+                show_hardware: false,
+                show_origins: false,
+                expanded_model: None,
                 compare: crate::compare::View::default(),
             },
             expanded_model_notes: HashSet::new(),
@@ -2589,6 +2602,7 @@ impl Tasuke {
     fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         match msg {
             Msg::Show(page) => {
+                self.models.show_origins = false;
                 self.project_picker = None;
                 if page != Page::Voice {
                     self.voice.recording_shortcut = None;
@@ -2982,7 +2996,18 @@ impl Tasuke {
                     self.first_run = Some(FirstRun::Recommend);
                 }
             }
+            Msg::BrowseModels(role) => {
+                self.models.browse_role = role;
+                self.models.show_origins = false;
+                self.models.expanded_model = None;
+            }
+            Msg::ShowHardware(show) => self.models.show_hardware = show,
+            Msg::ShowOrigins(show) => self.models.show_origins = show,
+            Msg::ToggleModel(id) => {
+                self.models.expanded_model = (self.models.expanded_model.as_ref() != Some(&id)).then_some(id);
+            }
             Msg::HideOrigin(origin, hide) => {
+                self.models.expanded_model = None;
                 let list = &mut self.models.prefs.exclude_lineage;
                 list.retain(|o| !o.eq_ignore_ascii_case(&origin));
                 if hide {

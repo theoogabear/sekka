@@ -133,7 +133,7 @@ pub fn view(app: &Tasuke, step: &FirstRun) -> Element<Msg> {
                             .into(),
                         bar::verdict(&fb),
                         bar::bar(&fb, 12.0),
-                        bar::legend(&fb),
+                        bar::legend(&fb, Length::Shrink),
                         memory,
                         text(score).size(12.5).role(Role::Text2).wrap().line_height(1.4).into(),
                     ];

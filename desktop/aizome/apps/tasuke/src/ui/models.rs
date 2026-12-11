@@ -1,39 +1,57 @@
-//! The Models page: this computer, then for each role the recommended
-//! model and the others that fit, each with its fit bar, who made it, its
-//! licence, how it did in Sekka's evaluations and what to know about it;
-//! and the origins a person can hide.
+//! Browse one local role at a time or manage cloud accounts. Keep the
+//! model in use and navigation above the scrolling results.
 
 use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
-use tasuke_models::{Bytes, CloudModelRef, CloudProvider, ModelId};
+use tasuke_models::{Bytes, CloudModelRef, CloudProvider, ModelId, Role as ModelRole};
 
 use super::{WIDE, bar};
 use crate::app::{Account, Msg, Page, Tasuke};
-use crate::models::{self, Card, Device, DeviceKind, Install, Section, size};
+use crate::models::{self, Card, Device, DeviceKind, Install, Section, Verdict, size};
 
-pub fn view(app: &Tasuke) -> Element<Msg> {
-    let header = row![
-        column![
-            text("Models").size(22.0).weight(700.0),
-            text(
-                "These run on this computer. Sekka measured each of them doing Tasuke's work, and what fits \
-                 is worked out from this computer's memory. Cloud accounts, below, are optional."
-            )
-            .size(13.0)
-            .role(Role::Text2)
-            .wrap()
-            .line_height(1.4),
-        ]
-        .spacing(4.0)
-        .width(Fill),
+fn header(app: &Tasuke) -> Element<Msg> {
+    let m = &app.models;
+    let current = if m.in_use.is_some() || m.cloud.is_some() {
+        format!("In use · {} · {}", app.chip.name, app.chip.state.words())
+    } else {
+        "Choose a model to use".to_owned()
+    };
+    let title = row![
+        text("Models").size(22.0).weight(700.0),
+        text(current).size(12.5).role(Role::Text2).wrap().width(Fill),
         button("Compare all").icon(Icon::ChartBar).on_press(Msg::Show(Page::Compare)),
     ]
     .spacing(16.0)
-    .align(Align::Start);
-    let mut parts: Vec<Element<Msg>> = vec![header.into()];
-    if let Some(p) = &app.models.problem {
+    .align(Align::Center);
+
+    let tabs = ModelRole::ALL.map(Some).into_iter().chain([None]);
+    let selected = tabs.clone().position(|r| r == m.browse_role);
+    let labels = tabs.map(|role| role.map_or("Cloud", |r| models::role_title(r).0));
+    let picker =
+        segmented(labels, selected).on_select(|i| Msg::BrowseModels(ModelRole::ALL.get(i).copied())).id("model-tabs");
+    let mut controls = row![picker].spacing(10.0).align(Align::Center).width(Fill);
+    if m.browse_role.is_some() {
+        let hidden = &m.prefs.exclude_lineage;
+        let label = match hidden.len() {
+            0 => "Origins".to_owned(),
+            n => format!("Origins · {n} hidden"),
+        };
+        let filter = button(label).compact().selected(!hidden.is_empty()).on_press(Msg::ShowOrigins(!m.show_origins));
+        controls = controls.push(popover(filter, origins(app), m.show_origins).on_dismiss(Msg::ShowOrigins(false)));
+    }
+    container(column![title, controls].spacing(12.0).max_width(WIDE))
+        .align_x(Align::Center)
+        .padding([18.0, 24.0, 12.0, 24.0])
+        .width(Fill)
+        .into()
+}
+
+pub fn view(app: &Tasuke) -> Element<Msg> {
+    let m = &app.models;
+    let mut parts: Vec<Element<Msg>> = Vec::new();
+    if let Some(p) = &m.problem {
         parts.push(
             container(
                 row![icon(Icon::CircleAlert).size(15.0).role(Role::Danger), text(p.clone()).wrap().line_height(1.4)]
@@ -46,36 +64,73 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             .into(),
         );
     }
-    match &app.models.hardware {
-        None => parts.push(
+    let section = m
+        .browse_role
+        .zip(m.hardware.as_ref())
+        .map(|(role, hw)| models::section(role, hw, &m.catalog, &m.prefs, &m.installs_now(), m.in_use.as_ref()));
+    // Keep the controls reachable even when a filter or a tab hides the download's card.
+    if let Some(d) = &m.download
+        && !section.as_ref().is_some_and(|s| s.cards.iter().any(|c| c.id == d.id))
+    {
+        let name = m.catalog.get(&d.id).map_or(d.id.as_str(), |e| e.name.as_str());
+        parts.push(
+            column![
+                row![
+                    text(format!("Downloading {name}")).width(Fill).wrap(),
+                    install_actions(&d.id, &m.install(&d.id), false, d.progress.total)
+                ]
+                .align(Align::Center),
+                download_progress(&d.progress),
+            ]
+            .spacing(6.0)
+            .width(Fill)
+            .into(),
+        );
+    }
+    match (m.browse_role, &m.hardware, &section) {
+        (None, _, _) => parts.push(accounts(app)),
+        (_, Some(hw), Some(s)) => {
+            let toggle = button("This computer")
+                .icon(if m.show_hardware { Icon::ChevronDown } else { Icon::ChevronRight })
+                .plain()
+                .compact()
+                .on_press(Msg::ShowHardware(!m.show_hardware));
+            let mut summary = models::machine_summary(hw);
+            if let Some(state) = m.server.split(" · ").next().filter(|s| !s.is_empty()) {
+                summary.push_str(&format!(" · Server {}", state.to_lowercase()));
+            }
+            parts.push(
+                container(
+                    row![toggle, text(summary).size(12.5).role(Role::Text2).wrap().width(Fill)]
+                        .spacing(8.0)
+                        .align(Align::Center),
+                )
+                .padding([5.0, 8.0])
+                .fill(Tone::Chrome)
+                .border(Edge::Line)
+                .width(Fill)
+                .into(),
+            );
+            if m.show_hardware {
+                parts.push(machine_details(app, hw));
+            }
+            parts.push(local_models(app, s));
+        }
+        _ => parts.push(
             column![text("Looking at this computer…").role(Role::Text2), progress_indeterminate().width(240.0)]
                 .spacing(8.0)
                 .into(),
         ),
-        Some(hw) => {
-            parts.push(machine(app, hw));
-            let sections = models::sections(
-                hw,
-                &app.models.catalog,
-                &app.models.prefs,
-                &app.models.installs_now(),
-                app.models.in_use.as_ref(),
-            );
-            for s in &sections {
-                parts.push(section(app, s));
-            }
-            parts.push(accounts(app));
-            parts.push(origins(app));
-        }
     }
-    scroll(
-        container(column_of(parts).spacing(22.0).max_width(WIDE))
+    let results = scroll(
+        container(column_of(parts).spacing(10.0).max_width(WIDE))
             .align_x(Align::Center)
-            .padding([24.0, 32.0, 32.0, 32.0])
+            .padding([0.0, 24.0, 24.0, 24.0])
             .width(Fill),
     )
-    .key("models")
-    .into()
+    .key(section.as_ref().map_or("cloud", |s| s.title))
+    .height(Fill);
+    column![header(app), results].width(Fill).height(Fill).into()
 }
 
 fn device_line(d: &Device) -> Element<Msg> {
@@ -103,9 +158,12 @@ pub(crate) fn tag(words: &str, role: Role) -> Element<Msg> {
 
 /// This computer: each GPU, memory, processor; what a model may use.
 pub(crate) fn machine(app: &Tasuke, hw: &tasuke_models::Hardware) -> Element<Msg> {
+    column![aizome_kit::caption("This computer"), machine_details(app, hw)].width(Fill).into()
+}
+
+fn machine_details(app: &Tasuke, hw: &tasuke_models::Hardware) -> Element<Msg> {
     let lines: Vec<Element<Msg>> = models::devices(hw).iter().map(device_line).collect();
     let mut body = column![
-        aizome_kit::caption("This computer"),
         container(
             column![
                 column_of(lines).spacing(8.0),
@@ -131,7 +189,7 @@ pub(crate) fn machine(app: &Tasuke, hw: &tasuke_models::Hardware) -> Element<Msg
             container(
                 row![
                     icon(Icon::Server).size(13.0).role(Role::Text3),
-                    text(app.models.server.clone()).size(12.0).role(Role::Text3)
+                    text(app.models.server.clone()).size(12.0).role(Role::Text3).wrap()
                 ]
                 .spacing(8.0),
             )
@@ -141,35 +199,55 @@ pub(crate) fn machine(app: &Tasuke, hw: &tasuke_models::Hardware) -> Element<Msg
     body.width(Fill).into()
 }
 
-fn section(app: &Tasuke, s: &Section) -> Element<Msg> {
-    let mut parts: Vec<Element<Msg>> = vec![
-        column![
-            text(s.title).size(16.0).weight(700.0),
-            text(s.about).size(12.5).role(Role::Text2).wrap().line_height(1.4)
-        ]
-        .spacing(2.0)
-        .into(),
-    ];
+fn local_models(app: &Tasuke, s: &Section) -> Element<Msg> {
+    let mut parts: Vec<Element<Msg>> = vec![text(s.about).size(12.5).role(Role::Text2).wrap().into()];
     if s.cards.is_empty() {
-        parts.push(text("Nothing in the catalog fits this computer for this.").size(12.5).role(Role::Text3).into());
+        let message = if app.models.prefs.exclude_lineage.is_empty() {
+            "No model fits this computer for this role."
+        } else {
+            "No models match. Try showing more origins."
+        };
+        parts.push(text(message).size(13.0).role(Role::Text2).into());
     } else {
         let lead = s.cards.iter().take_while(|c| c.curated).count().max(1);
         let (recommended, rest) = s.cards.split_at(lead);
         for c in recommended {
             parts.push(card(app, c, true));
         }
-        if !rest.is_empty() {
-            parts.push(aizome_kit::caption(format!("Also fits · {}", rest.len())));
-            for c in rest {
+        let mut alternatives = Vec::new();
+        for c in rest {
+            if c.in_use || matches!(c.install, Install::Downloading(_)) {
                 parts.push(card(app, c, false));
+            } else {
+                alternatives.push(alternative(app, c));
             }
         }
+        if !alternatives.is_empty() {
+            parts.push(
+                column![
+                    aizome_kit::caption(format!("Also fits · {}", alternatives.len())),
+                    column_of(alternatives).spacing(4.0).width(Fill),
+                ]
+                .width(Fill)
+                .into(),
+            );
+        }
     }
-    column_of(parts).spacing(10.0).width(Fill).key(s.title).into()
+    column_of(parts).spacing(10.0).width(Fill).into()
 }
 
-fn fact(glyph: Icon, words: String) -> Element<Msg> {
-    row![icon(glyph).size(13.0).role(Role::Text3), text(words).size(12.0).role(Role::Text2)].spacing(6.0).into()
+fn download_progress(p: &models::Progress) -> Element<Msg> {
+    column![progress(p.fraction()).width(Fill), text(p.words()).size(12.0).role(Role::Text2)]
+        .spacing(5.0)
+        .width(Fill)
+        .into()
+}
+
+fn fact(glyph: Icon, words: String, width: Length) -> Element<Msg> {
+    row![icon(glyph).size(13.0).role(Role::Text3), text(words).size(12.0).role(Role::Text2).wrap().width(Fill)]
+        .spacing(6.0)
+        .width(width)
+        .into()
 }
 
 /// What can be done with it, by how its download stands.
@@ -199,36 +277,89 @@ pub(crate) fn install_actions(id: &ModelId, install: &Install, in_use: bool, dow
             };
             row![toggle, button("Cancel").on_press(Msg::CancelDownload)].spacing(6.0).into()
         }
-        Install::Installed if in_use => {
-            row![
-                button("In use").compact().selected(true).enabled(false),
-                button("Remove").compact().on_press(Msg::Remove(id)),
-            ]
-            .spacing(6.0)
-            .align(Align::Center)
-            .into()
-        }
-        Install::Installed => {
-            row![
-                button("Use").primary().compact().on_press(Msg::Use(id.clone())),
-                button("Remove").compact().on_press(Msg::Remove(id)),
-            ]
-            .spacing(6.0)
-            .align(Align::Center)
-            .into()
-        }
+        Install::Installed if in_use => row![
+            button("In use").compact().selected(true).enabled(false),
+            button("Remove").compact().on_press(Msg::Remove(id)),
+        ]
+        .spacing(6.0)
+        .align(Align::Center)
+        .into(),
+        Install::Installed => row![
+            button("Use").primary().compact().on_press(Msg::Use(id.clone())),
+            button("Remove").compact().on_press(Msg::Remove(id)),
+        ]
+        .spacing(6.0)
+        .align(Align::Center)
+        .into(),
     }
+}
+
+fn speed(app: &Tasuke, c: &Card) -> Option<String> {
+    match app.models.speeds.get(c.id.as_str()) {
+        Some(m) => Some(format!("{:.0} tokens/s, timed here", m.decode)),
+        None => c.speed.map(|s| format!("about {s:.0} tokens/s here")),
+    }
+}
+
+/// Keep the action separate from the disclosure so downloading never toggles the row.
+fn alternative(app: &Tasuke, c: &Card) -> Element<Msg> {
+    let open = app.models.expanded_model.as_ref() == Some(&c.id);
+    let toggle = Msg::ToggleModel(c.id.clone());
+    let mut line = row![text(c.name.clone()).size(13.0).weight(650.0).wrap()].spacing(8.0).align(Align::Center);
+    if c.vision {
+        line = line.push(tag("Sees images", Role::Text2));
+    }
+    if !c.incidents.is_empty() {
+        line = line.push(tooltip(icon(Icon::TriangleAlert).size(14.0).role(Role::Warning), c.incidents.join("\n")));
+    }
+    if let Some(note) = &c.licence_note {
+        line = line.push(tooltip(icon(Icon::Info).size(14.0).role(Role::Text2), note.clone()));
+    }
+    let subline = if open { provenance(c) } else { summary_facts(app, c) };
+    let summary = mouse_area(column![line, text(subline).size(12.0).role(Role::Text2).wrap()].spacing(2.0).width(Fill))
+        .width(Fill)
+        .on_press(toggle.clone())
+        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer);
+    let arrow = icon_button(if open { Icon::ChevronDown } else { Icon::ChevronRight })
+        .compact()
+        .plain()
+        .on_press(toggle)
+        .tooltip(format!("Details for {}", c.name));
+    let mut body = column![row![arrow, summary, actions(c)].spacing(8.0).align(Align::Center).width(Fill)]
+        .spacing(10.0)
+        .width(Fill);
+    if open {
+        body = body.push(details(app, c));
+    }
+    container(body).padding([6.0, 12.0, 6.0, 6.0]).border(Edge::Line).width(Fill).key(c.id.0.clone()).into()
+}
+
+fn summary_facts(app: &Tasuke, c: &Card) -> String {
+    let fit = match c.bar.verdict {
+        Verdict::Fits => format!("Fits in {}", size(c.bar.used())),
+        Verdict::Tight => format!("Tight fit · {}", size(c.bar.used())),
+        Verdict::Split => format!("{} on GPU + {} RAM", size(c.bar.used()), size(c.bar.in_ram.unwrap_or_default())),
+        Verdict::Processor => format!("CPU · {}", size(c.bar.used())),
+        Verdict::TooLarge => "Too large".into(),
+    };
+    let mut facts = format!("{fit} · {}", c.score_words);
+    if let Some(rate) = speed(app, c) {
+        facts.push_str(&format!(" · {rate}"));
+    }
+    facts
+}
+
+fn provenance(c: &Card) -> String {
+    let licence = if c.licence_note.is_some() { "licence (see notes)" } else { "licence" };
+    format!("By {} · {} · {} · {} {licence}", c.maker, c.lineage, c.origin, c.licence)
 }
 
 /// A model: name and tags, maker, lineage and licence; the fit bar;
 /// score, speed and size; why it's recommended; what to know.
-fn card(app: &Tasuke, c: &Card, first: bool) -> Element<Msg> {
-    let mut tags = row![text(c.name.clone()).size(16.0).weight(700.0)].spacing(8.0);
-    if first {
+fn card(app: &Tasuke, c: &Card, recommended: bool) -> Element<Msg> {
+    let mut tags = row![text(c.name.clone()).size(16.0).weight(700.0).wrap().width(Fill)].spacing(8.0);
+    if recommended {
         tags = tags.push(tag("Recommended", Role::Accent));
-    }
-    if c.curated && !first {
-        tags = tags.push(tag("Sekka's pick", Role::Text2));
     }
     if !c.evaluated {
         tags = tags.push(tag("Not evaluated yet", Role::Warning));
@@ -236,26 +367,32 @@ fn card(app: &Tasuke, c: &Card, first: bool) -> Element<Msg> {
     if c.vision {
         tags = tags.push(tag("Sees images", Role::Text2));
     }
-    let licence = match &c.licence_note {
-        Some(_) => format!("{} licence (see notes)", c.licence),
-        None => format!("{} licence", c.licence),
-    };
-    let who = format!("By {} · {} · {} · {}", c.maker, c.lineage, c.origin, licence);
     let head = row![
-        column![tags, text(who).size(12.0).role(Role::Text3).wrap().line_height(1.4)].spacing(4.0).width(Fill),
+        column![tags, text(provenance(c)).size(12.0).role(Role::Text3).wrap().line_height(1.4)]
+            .spacing(4.0)
+            .width(Fill),
         actions(c),
     ]
     .spacing(12.0)
     .align(Align::Start);
     let mut parts: Vec<Element<Msg>> = vec![head.into()];
     if let Install::Downloading(p) = &c.install {
-        parts.push(
-            column![progress(p.fraction()).width(Fill), text(p.words()).size(12.0).role(Role::Text2)]
-                .spacing(5.0)
-                .into(),
-        );
+        parts.push(download_progress(p));
     }
-    let mut fit = column![bar::verdict(&c.bar), bar::bar(&c.bar, 12.0), bar::legend(&c.bar)].spacing(7.0).width(Fill);
+    parts.push(details(app, c));
+    container(column_of(parts).spacing(10.0).width(Fill))
+        .padding([12.0, 16.0])
+        .fill(Tone::Chrome)
+        .border(if recommended { Edge::Line2 } else { Edge::Line })
+        .width(Fill)
+        .key(c.id.0.clone())
+        .into()
+}
+
+fn details(app: &Tasuke, c: &Card) -> Element<Msg> {
+    let mut parts: Vec<Element<Msg>> = Vec::new();
+    let mut fit =
+        column![bar::verdict(&c.bar), bar::bar(&c.bar, 12.0), bar::legend(&c.bar, Fill)].spacing(7.0).width(Fill);
     if let Some(memory) = bar::in_memory(&c.bar) {
         fit = fit.push(container(memory).padding([4.0, 0.0, 0.0, 0.0]).width(Fill));
     }
@@ -264,13 +401,15 @@ fn card(app: &Tasuke, c: &Card, first: bool) -> Element<Msg> {
         Some((_, date)) if !date.is_empty() => format!("{} · measured {date}", c.score_words),
         _ => c.score_words.clone(),
     };
-    let mut facts = row![fact(Icon::ListChecks, score)].spacing(18.0);
-    match (app.models.speeds.get(c.id.as_str()), c.speed) {
-        (Some(m), _) => facts = facts.push(fact(Icon::Gauge, format!("{:.0} tokens/s, timed here", m.decode))),
-        (None, Some(s)) => facts = facts.push(fact(Icon::Gauge, format!("about {s:.0} tokens/s here"))),
-        (None, None) => {}
+    let mut facts = row![fact(Icon::ListChecks, score, Length::fill_portion::<4>())].spacing(18.0);
+    if let Some(rate) = speed(app, c) {
+        facts = facts.push(fact(Icon::Gauge, rate, Length::fill_portion::<3>()));
     }
-    facts = facts.push(fact(Icon::HardDriveDownload, format!("{} · {}", size(c.download), c.quant)));
+    facts = facts.push(fact(
+        Icon::HardDriveDownload,
+        format!("{} · {}", size(c.download), c.quant),
+        Length::fill_portion::<3>(),
+    ));
     parts.push(facts.into());
     if let Some(why) = &c.why {
         parts.push(text(why.clone()).size(12.5).role(Role::Text2).wrap().line_height(1.4).into());
@@ -318,19 +457,15 @@ fn card(app: &Tasuke, c: &Card, first: bool) -> Element<Msg> {
                     .into()
                 })
                 .collect();
-            parts.push(container(column_of(extra).spacing(4.0).width(Fill)).padding([0.0, 0.0, 0.0, 12.0]).width(Fill).into());
+            parts.push(
+                container(column_of(extra).spacing(4.0).width(Fill)).padding([0.0, 0.0, 0.0, 12.0]).width(Fill).into(),
+            );
         }
     }
     if let Some(m) = &c.measured {
-        parts.push(text(format!("Measured at {m}.")).size(11.0).role(Role::Text3).into());
+        parts.push(text(format!("Measured at {m}.")).size(11.0).role(Role::Text3).wrap().into());
     }
-    container(column_of(parts).spacing(10.0).width(Fill))
-        .padding([14.0, 16.0])
-        .fill(Tone::Chrome)
-        .border(if first { Edge::Line2 } else { Edge::Line })
-        .width(Fill)
-        .key(c.id.0.clone())
-        .into()
+    column_of(parts).spacing(8.0).width(Fill).into()
 }
 
 /// Claude and OpenAI accounts: each connected or not, and its models to use.
@@ -377,9 +512,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             Account::Subscription { plan_usage: true, api_key_hint, .. } => {
                 let mut btns: Vec<Element<Msg>> = Vec::new();
                 if api_key_hint.is_none() {
-                    btns.push(
-                        button("API key…").icon(Icon::KeyRound).compact().on_press(Msg::Connect(p, None)).into(),
-                    );
+                    btns.push(button("API key…").icon(Icon::KeyRound).compact().on_press(Msg::Connect(p, None)).into());
                 } else {
                     btns.push(
                         button("Remove API key")
@@ -405,9 +538,8 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                 row_of(btns).spacing(6.0).into()
             }
             Account::Subscription { plan_usage: false, api_key_hint, .. } => {
-                let mut btns: Vec<Element<Msg>> = vec![
-                    button("Enable plan usage").primary().compact().on_press(Msg::ConnectChatGpt(true)).into(),
-                ];
+                let mut btns: Vec<Element<Msg>> =
+                    vec![button("Enable plan usage").primary().compact().on_press(Msg::ConnectChatGpt(true)).into()];
                 if api_key_hint.is_some() {
                     btns.push(button("Remove API key").compact().on_press(Msg::RemoveApiKey(p)).into());
                 }
@@ -564,23 +696,15 @@ fn origins(app: &Tasuke) -> Element<Msg> {
         .collect();
     column![
         aizome_kit::caption("Hide models made in"),
-        container(
-            column![
-                aizome_kit::widgets::layout::row(boxes).spacing(18.0),
-                text("A model counts as made where its maker is, and where the models it was built from were made.")
-                    .size(12.0)
-                    .role(Role::Text3)
-                    .wrap()
-                    .line_height(1.4),
-            ]
-            .spacing(8.0)
-            .width(Fill)
-        )
-        .padding([12.0, 14.0])
-        .fill(Tone::Chrome)
-        .border(Edge::Line)
-        .width(Fill),
+        column_of(boxes).spacing(8.0),
+        text("Includes the origins of any models they were built from.")
+            .size(12.0)
+            .role(Role::Text3)
+            .wrap()
+            .line_height(1.4)
     ]
-    .width(Fill)
+    .spacing(8.0)
+    .width(192.0)
+    .padding([4.0, 12.0, 12.0, 12.0])
     .into()
 }
