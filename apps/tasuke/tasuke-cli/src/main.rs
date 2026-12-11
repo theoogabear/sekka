@@ -14,6 +14,7 @@ mod ask;
 mod bench;
 mod checkup;
 mod daemon;
+mod mcp_serve;
 mod memory;
 mod models;
 mod projects;
@@ -47,6 +48,7 @@ usage: tasuke COMMAND [options]
   server exec                          become the model server (the unit runs this)
   daemon start|stop|restart|run|status|watch
                                        manage or inspect the background agent daemon
+  mcp-serve [options]                  serve Tasuke-unique tools over stdio MCP for wrapper harnesses
   sessions [list] [--json]             list saved conversations (with IDs and projects)
   hud [open|close|status]              open, close, or check the click-through Jarvis HUD
   voice start|stop|toggle|interrupt|speak|chime|session|config|engines|status
@@ -78,6 +80,7 @@ fn main() -> ExitCode {
         "ask" => ask::run(rest),
         "checkup" => checkup::run(rest),
         "daemon" => daemon::run_daemon(rest),
+        "mcp-serve" => mcp_serve::run(rest),
         "sessions" | "session" => daemon::run_sessions(rest),
         "hud" => daemon::run_hud(rest),
         "voice" => daemon::run_voice(rest),

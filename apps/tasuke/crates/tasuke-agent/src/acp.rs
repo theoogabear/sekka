@@ -21,6 +21,7 @@ use tasuke_models::{Paths, PermissionMode, acp as acp_model};
 use crate::agent::Control;
 use crate::chat::Message;
 use crate::event::{Approval, Decision, Event, FinishReason, Level, ToolCall, ToolOutput, ToolStatus, Usage};
+use crate::harness::WrapperSpec;
 use crate::ids::{CallId, Timestamp, TurnNumber};
 use crate::memory::Memory;
 use crate::options::{Options, home_dir};
@@ -88,19 +89,15 @@ struct AcpProcess {
 }
 
 impl AcpProcess {
-    fn spawn(
-        binary: &std::path::Path,
-        gemini_dir: &std::path::Path,
-        bypass_permissions: bool,
-    ) -> Result<Self, String> {
-        let mut child = acp_model::command(binary)
-            .args(acp_model::stdio_args_for_mode(gemini_dir, bypass_permissions))
+    fn spawn(spec: WrapperSpec, paths: &Paths, bypass_permissions: bool) -> Result<Self, String> {
+        let mut cmd = spec.build_command(paths, bypass_permissions)?;
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .map_err(|e| format!("starting {} acp: {e}", binary.display()))?;
+            .map_err(|e| format!("starting {} ACP server: {e}", spec.display_name))?;
         let stdin = child.stdin.take().ok_or_else(|| "missing stdin pipe".to_owned())?;
         let stdout = child.stdout.take().ok_or_else(|| "missing stdout pipe".to_owned())?;
         let (tx, rx) = mpsc::channel::<Value>();
@@ -196,8 +193,8 @@ enum RpcError {
     Server { code: i64, message: String },
 }
 
-/// Run one user turn through the official unmodified Antigravity ACP binary.
-pub(crate) fn run(session: &Session, text: &str, options: Options, ctl: &Control) {
+/// Run one user turn through an external ACP wrapper harness described by [`WrapperSpec`].
+pub(crate) fn run(spec: WrapperSpec, session: &Session, text: &str, options: Options, ctl: &Control) {
     let (_history, last) = session.history().unwrap_or_else(|_| (Vec::new(), TurnNumber(0)));
     let turn = last.next();
     let writer = match Writer::open(session) {
@@ -211,7 +208,7 @@ pub(crate) fn run(session: &Session, text: &str, options: Options, ctl: &Control
     out.record(&Record::User { turn, text: text.to_owned(), at: Timestamp::now() });
     out.send(Event::TurnStarted { turn });
 
-    let (reason, assistant_text) = run_inner(session, text, &options, ctl, &mut out);
+    let (reason, assistant_text) = run_inner(spec, session, text, &options, ctl, &mut out);
     if !assistant_text.trim().is_empty() {
         out.record(&Record::Message { message: Message::user(text.to_owned()) });
         out.record(&Record::Message { message: Message::assistant(assistant_text) });
@@ -220,36 +217,30 @@ pub(crate) fn run(session: &Session, text: &str, options: Options, ctl: &Control
 }
 
 fn run_inner(
+    spec: WrapperSpec,
     session: &Session,
     text: &str,
     options: &Options,
     ctl: &Control,
     out: &mut AcpOut<'_>,
 ) -> (FinishReason, String) {
-    let Some(binary) = acp_model::find_binary() else {
+    if spec.find_binary().is_none() {
         out.send(Event::Error {
-            text: "Antigravity CLI (`antigravity` or `agy`) wasn't found on PATH. Install Antigravity from Sekka's catalog, then sign in with `tasuke account login google`.".into(),
+            text: spec.install_hint.into(),
             retryable: false,
         });
         return (FinishReason::Failed, String::new());
-    };
+    }
 
     let paths = Paths {
         config_dir: Paths::from_env().config_dir,
         data_dir: options.data_dir.path().to_path_buf(),
         runtime_dir: Paths::from_env().runtime_dir,
     };
-    let gemini_dir = match acp_model::ensure_gemini_dir(&paths) {
-        Ok(d) => d,
-        Err(e) => {
-            out.send(Event::Error { text: format!("preparing Antigravity data directory: {e}"), retryable: false });
-            return (FinishReason::Failed, String::new());
-        }
-    };
 
     let perm_mode = options.effective_permission_mode();
-    let bypass_permissions = options.act && perm_mode == PermissionMode::Bypass;
-    let mut proc = match AcpProcess::spawn(&binary, &gemini_dir, bypass_permissions) {
+    let bypass_permissions = spec.should_pass_bypass_flag(options.act, perm_mode);
+    let mut proc = match AcpProcess::spawn(spec, &paths, bypass_permissions) {
         Ok(p) => p,
         Err(e) => {
             out.send(Event::Error { text: e, retryable: true });
@@ -303,13 +294,18 @@ fn run_inner(
         .filter(|d| d.is_dir())
         .unwrap_or_else(home_dir);
     let cwd_str = cwd.display().to_string();
+    let mcp_servers: Vec<Value> = if spec.capabilities.stdio_mcp_servers {
+        crate::mcp_bridge::acp_mcp_server_entry(options).into_iter().collect()
+    } else {
+        Vec::new()
+    };
 
     let mut acp_session_id = None;
     if let Some(existing_id) = session.acp_session_id() {
         let load_params = json!({
             "sessionId": existing_id,
             "cwd": cwd_str,
-            "mcpServers": [],
+            "mcpServers": mcp_servers,
         });
         match proc.call("session/load", load_params, ctl, HANDSHAKE_TIMEOUT) {
             Ok(_) => acp_session_id = Some(existing_id),
@@ -324,12 +320,12 @@ fn run_inner(
     }
 
     if acp_session_id.is_none() {
-        let append_context = build_appended_context(options);
+        let append_context = build_appended_context(options, !mcp_servers.is_empty());
         let mut new_params = json!({
             "cwd": cwd_str,
-            "mcpServers": [],
+            "mcpServers": mcp_servers,
         });
-        if !append_context.is_empty() {
+        if spec.capabilities.system_prompt_append && !append_context.is_empty() {
             new_params["_meta"] = json!({
                 "antigravity": {
                     "systemPrompt": {
@@ -380,27 +376,22 @@ fn run_inner(
 
     let acp_sid = acp_session_id.expect("acp_session_id set above");
 
-    // 2b. Align Antigravity's ACP execution mode with Tasuke's Act / PermissionMode.
-    let acp_mode_id = if !options.act {
-        "plan"
-    } else {
-        match perm_mode {
-            PermissionMode::Manual => "default",
-            PermissionMode::Auto | PermissionMode::Bypass => "auto",
+    // 2b. Align the wrapped agent's ACP execution mode with Tasuke's Act / PermissionMode.
+    if spec.capabilities.session_modes {
+        let acp_mode_id = spec.acp_mode_id(options.act, perm_mode);
+        let set_mode_params = json!({
+            "sessionId": acp_sid,
+            "modeId": acp_mode_id,
+        });
+        if let Err(RpcError::Cancelled) = proc.call("session/set_mode", set_mode_params, ctl, HANDSHAKE_TIMEOUT) {
+            proc.shutdown();
+            return (FinishReason::Cancelled, String::new());
         }
-    };
-    let set_mode_params = json!({
-        "sessionId": acp_sid,
-        "modeId": acp_mode_id,
-    });
-    if let Err(RpcError::Cancelled) = proc.call("session/set_mode", set_mode_params, ctl, HANDSHAKE_TIMEOUT) {
-        proc.shutdown();
-        return (FinishReason::Cancelled, String::new());
     }
 
     // 3. Optional model selection (only when user picked a specific model id).
     let model = options.model.trim();
-    if !model.is_empty() && model != acp_model::DEFAULT_MODEL_ID {
+    if !model.is_empty() && model != spec.default_model_slug {
         let set_params = json!({
             "sessionId": acp_sid,
             "modelId": model,
@@ -554,11 +545,17 @@ fn run_inner(
     (reason, assistant_text)
 }
 
-fn build_appended_context(options: &Options) -> String {
+fn build_appended_context(options: &Options, mcp_attached: bool) -> String {
     let mut sections = Vec::new();
     if !options.act {
         sections.push(
             "Act is off (read-only mode): only inspect, explain, and answer questions. Do not modify files or run state-changing commands."
+                .to_owned(),
+        );
+    }
+    if mcp_attached {
+        sections.push(
+            "Tasuke's local MCP server (`tasuke`) is attached for Tasuke memory, Sekka skills, conversation search, and system usage."
                 .to_owned(),
         );
     }
@@ -916,8 +913,14 @@ done
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let bin = make_mock_acp(&root);
+        let fake_tasuke = root.join("tasuke");
+        fs::write(&fake_tasuke, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_tasuke, fs::Permissions::from_mode(0o755)).unwrap();
         // SAFETY: guarded by ENV_LOCK.
-        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+        unsafe {
+            std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin);
+            std::env::set_var("TASUKE_MCP_BIN", &fake_tasuke);
+        }
 
         let data_dir = DataDir::new(root.join("data"));
         let session = Session::create(&data_dir).unwrap();
@@ -958,6 +961,7 @@ done
         // Verify honest clientInfo, default mode, -32601 reply on unknown RPC, and allow_once preferred over allow_always.
         let seen = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
         assert!(seen.contains(r#""name":"tasuke""#), "{seen}");
+        assert!(seen.contains(r#""mcp-serve""#), "expected local tasuke MCP server attached in session/new: {seen}");
         assert!(seen.contains(r#""modeId":"default""#), "{seen}");
         assert!(seen.contains(r#""code":-32601"#), "expected -32601 for unknown RPC: {seen}");
         assert!(seen.contains(r#""optionId":"allow-1""#), "expected allow_once selected: {seen}");
@@ -971,7 +975,10 @@ done
         assert_eq!(reloaded.acp_session_id().as_deref(), Some("acp-sess-42"));
 
         // SAFETY: guarded by ENV_LOCK.
-        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        unsafe {
+            std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
+            std::env::remove_var("TASUKE_MCP_BIN");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -982,8 +989,14 @@ done
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let bin = make_mock_acp(&root);
+        let fake_tasuke = root.join("tasuke");
+        fs::write(&fake_tasuke, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_tasuke, fs::Permissions::from_mode(0o755)).unwrap();
         // SAFETY: guarded by ENV_LOCK.
-        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+        unsafe {
+            std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin);
+            std::env::set_var("TASUKE_MCP_BIN", &fake_tasuke);
+        }
 
         let data_dir = DataDir::new(root.join("data"));
         let session = Session::create(&data_dir).unwrap();
@@ -1032,7 +1045,10 @@ done
         assert!(!args.contains("--dangerously-skip-permissions"), "act=false must never pass bypass flag: {args}");
 
         // SAFETY: guarded by ENV_LOCK.
-        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        unsafe {
+            std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
+            std::env::remove_var("TASUKE_MCP_BIN");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1043,8 +1059,14 @@ done
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let bin = make_mock_acp(&root);
+        let fake_tasuke = root.join("tasuke");
+        fs::write(&fake_tasuke, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_tasuke, fs::Permissions::from_mode(0o755)).unwrap();
         // SAFETY: guarded by ENV_LOCK.
-        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+        unsafe {
+            std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin);
+            std::env::set_var("TASUKE_MCP_BIN", &fake_tasuke);
+        }
 
         // 1. Auto mode: sends session/set_mode "auto", does NOT pass --dangerously-skip-permissions,
         //    and still prompts if ACP escalates a permission request.
@@ -1098,7 +1120,10 @@ done
         assert!(seen_bypass.contains(r#""optionId":"allow-1""#), "{seen_bypass}");
 
         // SAFETY: guarded by ENV_LOCK.
-        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        unsafe {
+            std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
+            std::env::remove_var("TASUKE_MCP_BIN");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1190,7 +1215,10 @@ done
         assert!(dead, "grandchild process {grandchild_pid} survived ACP shutdown");
 
         // SAFETY: guarded by ENV_LOCK.
-        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        unsafe {
+            std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
+            std::env::remove_var("TASUKE_MCP_BIN");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

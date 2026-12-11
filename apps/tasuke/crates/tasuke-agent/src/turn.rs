@@ -122,11 +122,10 @@ pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Con
         }
         let _ = mem.touch_project(pid);
     }
-    // Official ACP providers (e.g. Google Antigravity) run entirely inside
-    // their own unmodified ACP binary so Tasuke's HTTP loop never touches
-    // Google OAuth tokens or endpoints.
-    if options.wire() == crate::provider::Wire::Acp {
-        crate::acp::run(session, text, options, ctl);
+    // External wrapper harnesses (e.g. Google Antigravity over ACP) own their
+    // own unmodified CLI, credentials, and tool loop, so Tasuke's HTTP harness
+    // never runs `resolve_key()` or `Loop::new(...)` for them.
+    if crate::harness::dispatch_if_wrapper(session, text, &options, ctl) {
         return;
     }
     // A cloud key is looked up here, on the turn's thread: a locked keyring may
