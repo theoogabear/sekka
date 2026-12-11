@@ -660,7 +660,8 @@ pub fn login_with_url_callback(
     }
 }
 
-/// Sign out of Tasuke's isolated Antigravity ACP session and remove its local data dir.
+/// Sign out of Antigravity ACP and remove Tasuke's local `--gemini-dir` session data.
+/// On the desktop, this also clears Antigravity's shared keyring sign-in.
 pub fn logout(paths: &Paths) -> io::Result<()> {
     if let Some(binary) = find_binary() {
         let gemini_dir = paths.antigravity_gemini_dir();

@@ -370,7 +370,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
         let control: Element<Msg> = match account {
             Account::Acp { connected: true, .. } => button("Sign out")
                 .on_press(Msg::Disconnect(p))
-                .tooltip("Sign out of Tasuke's isolated Antigravity ACP session")
+                .tooltip("Sign out of Antigravity ACP (also signs out Antigravity's shared desktop keyring login)")
                 .into(),
             Account::Connected { from_env: false, .. } => button("Disconnect").on_press(Msg::Disconnect(p)).into(),
             Account::Connected { from_env: true, .. } => space(0.0),

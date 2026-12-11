@@ -30,14 +30,15 @@ usage: tasuke COMMAND [options]
   download ID                          download a model (progress on stderr)
   remove ID                            delete a downloaded model
   use ID                               make it Tasuke's model
-  use anthropic/ID | openai/ID         use a cloud model through your own account
-  account [list] [--json]              the Claude and OpenAI accounts connected
-  account login [openai] [--new]       sign in with your ChatGPT subscription (OAuth)
+  use anthropic/ID | openai/ID | google/ID
+                                       use a cloud model through your own account
+  account [list] [--json]              the Claude, OpenAI and Google accounts connected
+  account login openai|google [--new]  sign in with ChatGPT (OAuth) or Google Antigravity (ACP)
   account add anthropic|openai         connect one: paste an API key, checked and
                                        kept in the desktop's keyring
-  account remove anthropic|openai [--subscription|--key]
+  account remove anthropic|openai|google [--subscription|--key]
                                        disconnect an account (or only ChatGPT / API key)
-  bench [ID|anthropic/ID|openai/ID] [--json]
+  bench [ID|anthropic/ID|openai/ID|google/ID] [--json]
                                        time a model here (default: Tasuke's own)
   server start [--foreground]          start the model server (the user unit
                                        tasuke-llm.service, or here and now)
