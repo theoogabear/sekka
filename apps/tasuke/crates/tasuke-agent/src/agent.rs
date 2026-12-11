@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::event::{Decision, Event};
 use crate::ids::CallId;
@@ -159,15 +159,24 @@ impl Control {
 
     /// Wait for the person's decision on `id`; `None` when cancelled.
     pub(crate) fn wait_decision(&self, id: &CallId) -> Option<Decision> {
+        self.wait_decision_until(id, None)
+    }
+
+    /// Cancellation and expiry take priority even if an answer is already queued.
+    pub(crate) fn wait_decision_until(&self, id: &CallId, deadline: Option<Instant>) -> Option<Decision> {
         let mut d = self.shared.decisions.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            let mut wait = Duration::from_millis(500);
+            if let Some(until) = deadline {
+                wait = wait.min(until.saturating_duration_since(Instant::now()));
+            }
+            if self.cancelled() || wait.is_zero() {
+                return None;
+            }
             if let Some(decision) = d.remove(id) {
                 return Some(decision);
             }
-            if self.cancelled() {
-                return None;
-            }
-            d = self.shared.decided.wait_timeout(d, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+            d = self.shared.decided.wait_timeout(d, wait).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -195,6 +204,27 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         handle.decide(&id, Decision::Allow);
         assert_eq!(waiter.join().unwrap(), Some(Decision::Allow));
+    }
+
+    #[test]
+    fn expired_wait_rejects_a_queued_approval() {
+        let (ctl, handle) = Control::for_test();
+        let id = CallId::new("c1");
+        let deadline = Instant::now();
+        handle.decide(&id, Decision::Allow);
+        assert_eq!(ctl.wait_decision_until(&id, Some(deadline)), None);
+        assert!(!ctl.cancelled());
+    }
+
+    #[test]
+    fn unanswered_wait_wakes_at_deadline_before_the_poll_interval() {
+        let (ctl, _handle) = Control::for_test();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(30);
+        assert_eq!(ctl.wait_decision_until(&CallId::new("c1"), Some(deadline)), None);
+        assert!(Instant::now() >= deadline);
+        assert!(start.elapsed() < Duration::from_millis(450));
+        assert!(!ctl.cancelled());
     }
 
     #[test]

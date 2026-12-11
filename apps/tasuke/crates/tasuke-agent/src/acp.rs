@@ -439,31 +439,45 @@ fn run_inner(
     let mut assistant_text = String::new();
     let mut announced_tools: HashSet<String> = HashSet::new();
     let mut cancel_deadline: Option<Instant> = None;
-    let prompt_deadline = Instant::now() + options.request_timeout;
+    let mut idle_deadline = Instant::now().checked_add(options.request_timeout);
+    let wall_deadline = options.time_limit.and_then(|limit| Instant::now().checked_add(limit));
 
     let reason = loop {
         if ctl.cancelled() && cancel_deadline.is_none() {
             cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
-            let _ = proc.write_json(&json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": acp_sid },
-            }));
+            send_session_cancel(&mut proc, &acp_sid);
         }
-        if Instant::now() > prompt_deadline {
-            out.send(Event::Error { text: "Antigravity ACP turn timed out".into(), retryable: true });
+        if let Some(until) = cancel_deadline
+            && Instant::now() >= until
+        {
+            break FinishReason::Cancelled;
+        }
+        if cancel_deadline.is_none()
+            && let Some(timeout) = check_turn_timeout(Instant::now(), idle_deadline, wall_deadline)
+        {
+            send_session_cancel(&mut proc, &acp_sid);
+            match timeout {
+                TurnTimeout::Idle => {
+                    out.send(Event::Error {
+                        text: "Antigravity ACP turn timed out (no activity)".into(),
+                        retryable: true,
+                    });
+                }
+                TurnTimeout::WallClock => {
+                    out.send(Event::Notice {
+                        level: Level::Warning,
+                        text: "Stopped at this request's time limit.".into(),
+                    });
+                }
+            }
             break FinishReason::TimeLimit;
         }
         let msg = match proc.rx.recv_timeout(POLL_INTERVAL) {
-            Ok(v) => v,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(until) = cancel_deadline
-                    && Instant::now() >= until
-                {
-                    break FinishReason::Cancelled;
-                }
-                continue;
+            Ok(v) => {
+                idle_deadline = Instant::now().checked_add(options.request_timeout);
+                v
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if cancel_deadline.is_some() {
                     break FinishReason::Cancelled;
@@ -505,23 +519,18 @@ fn run_inner(
             }
             "session/request_permission" => {
                 if let Some(req_id) = msg.get("id").cloned() {
-                    let cancelled = handle_permission_request(
+                    handle_permission_request(
                         req_id,
                         msg.get("params").unwrap_or(&Value::Null),
                         options,
-                        ctl,
+                        wall_deadline,
                         &mut proc,
                         &mut announced_tools,
                         out,
                     );
-                    if cancelled && cancel_deadline.is_none() {
-                        cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
-                        let _ = proc.write_json(&json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/cancel",
-                            "params": { "sessionId": acp_sid },
-                        }));
-                    }
+                    // Reset idle deadline after permission handling so time spent waiting
+                    // for a user decision does not count as server inactivity.
+                    idle_deadline = Instant::now().checked_add(options.request_timeout);
                 }
             }
             _ => {
@@ -543,6 +552,38 @@ fn run_inner(
 
     proc.shutdown();
     (reason, assistant_text)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnTimeout {
+    Idle,
+    WallClock,
+}
+
+fn check_turn_timeout(
+    now: Instant,
+    idle_deadline: Option<Instant>,
+    wall_deadline: Option<Instant>,
+) -> Option<TurnTimeout> {
+    if let Some(wall) = wall_deadline
+        && now >= wall
+    {
+        return Some(TurnTimeout::WallClock);
+    }
+    if let Some(idle) = idle_deadline
+        && now >= idle
+    {
+        return Some(TurnTimeout::Idle);
+    }
+    None
+}
+
+fn send_session_cancel(proc: &mut AcpProcess, session_id: &str) {
+    let _ = proc.write_json(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": { "sessionId": session_id },
+    }));
 }
 
 fn build_appended_context(options: &Options, mcp_attached: bool) -> String {
@@ -658,11 +699,11 @@ fn handle_permission_request(
     req_id: Value,
     params: &Value,
     options: &Options,
-    ctl: &Control,
+    wall_deadline: Option<Instant>,
     proc: &mut AcpProcess,
     announced_tools: &mut HashSet<String>,
     out: &mut AcpOut<'_>,
-) -> bool {
+) {
     let tc = params.get("toolCall").or_else(|| params.get("tool_call")).unwrap_or(&Value::Null);
     let tid = tc
         .get("toolCallId")
@@ -721,48 +762,39 @@ fn handle_permission_request(
                 image: None,
             },
         });
-        return false;
+        return;
     }
 
-    if options.effective_permission_mode() == PermissionMode::Bypass
-        && options.act
-        && let Some(oid) = allow_id.clone()
-    {
-        out.send(Event::ToolCall {
-            id: call_id.clone(),
-            call: ToolCall::AcpTool { title, kind, detail },
-            needs: Approval::None,
-        });
-        out.send(Event::ToolStarted { id: call_id });
-        let _ = proc.write_json(&json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": { "outcome": { "outcome": "selected", "optionId": oid } },
-        }));
-        return false;
-    }
-
+    let bypass = options.effective_permission_mode() == PermissionMode::Bypass && allow_id.is_some();
     out.send(Event::ToolCall {
         id: call_id.clone(),
         call: ToolCall::AcpTool { title, kind, detail },
-        needs: Approval::Ask { reason: "Antigravity requested permission to run this action.".into() },
+        needs: if bypass {
+            Approval::None
+        } else {
+            Approval::Ask { reason: "Antigravity requested permission to run this action.".into() }
+        },
     });
 
-    match ctl.wait_decision(&call_id) {
-        Some(Decision::Allow) => {
-            let outcome = match allow_id {
-                Some(oid) => json!({ "outcome": "selected", "optionId": oid }),
-                None => json!({ "outcome": "cancelled" }),
-            };
+    let decision = if bypass {
+        Some(Decision::Allow)
+    } else {
+        out.ctl.wait_decision_until(&call_id, wall_deadline)
+    };
+    // Sending the card or waking up can cross the deadline, even in bypass mode.
+    // Leave the loop to distinguish a time limit from explicit cancellation.
+    match (decision, allow_id) {
+        (Some(Decision::Allow), Some(oid))
+            if !out.ctl.cancelled() && wall_deadline.is_none_or(|until| Instant::now() < until) =>
+        {
             let _ = proc.write_json(&json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": { "outcome": outcome },
+                "result": { "outcome": { "outcome": "selected", "optionId": oid } },
             }));
             out.send(Event::ToolStarted { id: call_id });
-            false
         }
-        Some(Decision::Deny { note }) => {
+        (Some(Decision::Deny { note }), _) => {
             let outcome = match reject_id {
                 Some(oid) => json!({ "outcome": "selected", "optionId": oid }),
                 None => json!({ "outcome": "cancelled" }),
@@ -782,15 +814,13 @@ fn handle_permission_request(
                     image: None,
                 },
             });
-            false
         }
-        None => {
+        _ => {
             let _ = proc.write_json(&json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": { "outcome": { "outcome": "cancelled" } },
             }));
-            true
         }
     }
 }
@@ -887,10 +917,19 @@ while IFS= read -r line; do
       printf '%s\n' '{{"jsonrpc":"2.0","id":98,"method":"fs/unsupported_probe","params":{{}}}}'
       IFS= read -r unknown_reply
       printf '%s\n' "$unknown_reply" >> "{log}"
+      # Drain the final permission reply and session/cancel even if shutdown sends TERM.
+      trap '' TERM
       # Put allow_always BEFORE allow_once to verify Tasuke strictly prefers allow_once.
       printf '%s\n' '{{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{{"sessionId":"acp-sess-42","toolCall":{{"toolCallId":"tc-1","title":"List files","kind":"execute","rawInput":{{"command":"ls -la"}}}},"options":[{{"optionId":"allow-always-1","kind":"allow_always","name":"Always"}},{{"optionId":"allow-1","kind":"allow_once","name":"Allow"}},{{"optionId":"deny-1","kind":"reject_once","name":"Deny"}}]}} }}'
       IFS= read -r perm_reply
       printf '%s\n' "$perm_reply" >> "{log}"
+      case "$perm_reply" in
+        *'"outcome":"cancelled"'*)
+          IFS= read -r cancel
+          printf '%s\n' "$cancel" >> "{log}"
+          exit 0
+          ;;
+      esac
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed","rawOutput":"README.md"}}}}}}'
       printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-42","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Hello from Antigravity ACP!"}}}}}}}}'
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
@@ -927,6 +966,7 @@ done
         let mut opts = Options::new("", "gemini-3-pro");
         opts.data_dir = data_dir.clone();
         opts.use_cloud(tasuke_models::CloudProvider::Google, "gemini-3-pro");
+        opts.request_timeout = Duration::from_millis(300);
 
         let handle = Agent::start(&session, "check files", opts);
         let mut saw_thought = false;
@@ -942,6 +982,8 @@ done
                 Event::ToolCall { id, call: ToolCall::AcpTool { title, .. }, needs } if needs.asks() => {
                     assert_eq!(title, "List files");
                     saw_perm_ask = true;
+                    // With no wall limit the idle timer must restart after a slow approval.
+                    std::thread::sleep(Duration::from_millis(350));
                     handle.decide(&id, Decision::Allow);
                 }
                 Event::ToolOutput { output, .. } if output.text.contains("README.md") => saw_output = true,
@@ -979,6 +1021,65 @@ done
             std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
             std::env::remove_var("TASUKE_MCP_BIN");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acp_permission_wait_distinguishes_time_limit_from_user_cancel() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-agent-acp-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = make_mock_acp(&root);
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+
+        for expected in [FinishReason::TimeLimit, FinishReason::Cancelled] {
+            let data_dir = DataDir::new(root.join("data"));
+            let session = Session::create(&data_dir).unwrap();
+            let mut opts = Options::new("", "default");
+            opts.data_dir = data_dir;
+            opts.use_cloud(tasuke_models::CloudProvider::Google, "default");
+            opts.time_limit = Some(Duration::from_millis(300));
+            let handle = Agent::start(&session, "check files", opts);
+            let mut asked = false;
+            let mut warned = false;
+            loop {
+                let Ok(event) = handle.events().recv_timeout(Duration::from_secs(5)) else {
+                    handle.cancel();
+                    handle.join();
+                    panic!("turn did not finish");
+                };
+                match event {
+                    Event::ToolCall { needs, .. } if needs.asks() => {
+                        asked = true;
+                        if expected == FinishReason::Cancelled {
+                            handle.cancel();
+                        }
+                    }
+                    Event::ToolStarted { .. } => panic!("unapproved tool started"),
+                    Event::Notice { level: Level::Warning, text } if text.contains("time limit") => warned = true,
+                    Event::Error { text, .. } => panic!("unexpected ACP error: {text}"),
+                    Event::TurnFinished { reason, .. } => {
+                        assert_eq!(reason, expected);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            handle.join();
+            assert!(asked);
+            assert_eq!(warned, expected == FinishReason::TimeLimit);
+            let seen = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+            let mut lines = seen.lines().rev();
+            let cancel: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            let reply: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+            assert_eq!(reply["id"], 99);
+            assert_eq!(reply["result"]["outcome"], json!({"outcome": "cancelled"}));
+            assert_eq!(cancel["method"], "session/cancel");
+        }
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
         let _ = fs::remove_dir_all(&root);
     }
 
