@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -89,7 +89,7 @@ struct AcpProcess {
 
 impl AcpProcess {
     fn spawn(binary: &std::path::Path, gemini_dir: &std::path::Path) -> Result<Self, String> {
-        let mut child = Command::new(binary)
+        let mut child = acp_model::command(binary)
             .args(acp_model::stdio_args(gemini_dir))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -7,7 +7,10 @@
 //! - Tasuke never reads, extracts, stores, or proxies Google OAuth tokens.
 //! - Authentication is owned entirely by the unmodified `antigravity` / `agy`
 //!   CLI (ACP `authenticate` for browser sign-in, `acp --login` for interactive
-//!   terminal sign-in) inside an isolated `--gemini-dir` under Tasuke's data dir.
+//!   terminal sign-in), which also chooses where the sign-in is kept: the desktop
+//!   keyring, or a file under `--gemini-dir` in an SSH session (see [`command`]).
+//!   Tasuke's own `--gemini-dir` separates Antigravity's settings, logs and
+//!   conversations, but not a sign-in in the keyring.
 //! - Never spoofs another client's `clientInfo.name` (e.g. `zed`, `xcode`, `t3code`).
 
 use std::fs;
@@ -118,6 +121,30 @@ pub fn initialize_request(id: u64) -> Value {
     })
 }
 
+/// What marks an SSH session to Antigravity (any one of them does).
+const SSH_SESSION_VARS: [&str; 3] = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
+
+/// The Antigravity command, with the environment every Tasuke process must
+/// start it in.
+///
+/// Antigravity keeps its sign-in in the desktop keyring, except when it sees
+/// an SSH variable: then it uses a file under `--gemini-dir`, and neither place
+/// looks in the other. A shell on the desktop can inherit such a variable (T3
+/// Code sets `SSH_CONNECTION` for its Antigravity agents), and there `tasuke
+/// account list` would say "not signed in" to an account the window and the
+/// agent service are using. On this computer's own desktop the variables are
+/// dropped, so all of Tasuke sees one sign-in. A real SSH login has no
+/// `WAYLAND_DISPLAY` and is left alone: it may have no keyring to unlock.
+pub fn command(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        for var in SSH_SESSION_VARS {
+            cmd.env_remove(var);
+        }
+    }
+    cmd
+}
+
 /// Standard arguments for spawning the unmodified `antigravity acp --stdio` server.
 pub fn stdio_args(gemini_dir: &Path) -> Vec<String> {
     vec![
@@ -181,7 +208,7 @@ pub fn probe(paths: &Paths) -> AcpStatus {
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| PathBuf::from("/tmp"));
 
-    let mut child = match Command::new(&binary)
+    let mut child = match command(&binary)
         .args(stdio_args(&gemini_dir))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -361,7 +388,7 @@ pub fn login_interactive(paths: &Paths) -> Result<AcpStatus, String> {
             .to_owned()
     })?;
     let gemini_dir = ensure_gemini_dir(paths).map_err(|e| format!("preparing Antigravity data dir: {e}"))?;
-    let status = Command::new(&binary)
+    let status = command(&binary)
         .args([
             "acp",
             "--login",
@@ -418,8 +445,8 @@ fn select_oauth_method_id(init_result: &Value) -> String {
 /// uses `https://antigravity.google/oauth-callback` and waits for an
 /// authorization code on stdin), ACP `authenticate` starts Antigravity's own
 /// local loopback callback server, opens the user's browser via `xdg-open`,
-/// exchanges the code inside Antigravity, and saves credentials in Tasuke's
-/// isolated `--gemini-dir` profile.
+/// exchanges the code inside Antigravity, and saves its own credentials. The
+/// browser isn't opened when Antigravity already has a sign-in it can use.
 pub fn login_with_url_callback(
     paths: &Paths,
     cancel: &std::sync::atomic::AtomicBool,
@@ -432,7 +459,7 @@ pub fn login_with_url_callback(
             .to_owned()
     })?;
     let gemini_dir = ensure_gemini_dir(paths).map_err(|e| format!("preparing Antigravity data dir: {e}"))?;
-    let mut child = Command::new(&binary)
+    let mut child = command(&binary)
         .args(stdio_args(&gemini_dir))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -638,7 +665,7 @@ pub fn logout(paths: &Paths) -> io::Result<()> {
     if let Some(binary) = find_binary() {
         let gemini_dir = paths.antigravity_gemini_dir();
         if gemini_dir.exists()
-            && let Ok(mut child) = Command::new(&binary)
+            && let Ok(mut child) = command(&binary)
                 .args(stdio_args(&gemini_dir))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -839,6 +866,74 @@ done
 
         // SAFETY: guarded by ENV_LOCK.
         unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Antigravity keeps its sign-in in the keyring, but in a file when it sees
+    /// an SSH variable. A desktop shell that inherited one must still find the
+    /// sign-in the window made; a real SSH login is left to Antigravity.
+    #[test]
+    fn an_inherited_ssh_variable_does_not_hide_the_desktop_sign_in() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-acp-ssh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = Paths::under(&root);
+        let bin = root.join("fake-antigravity-ssh");
+        // Signed in through the keyring only, as `agy` 1.5.14 is after the window's sign-in.
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"}]}}'
+      ;;
+    *'"method":"authenticate"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+      ;;
+    *'"method":"session/new"'*)
+      if [ -n "$SSH_CONNECTION$SSH_CLIENT$SSH_TTY" ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+      else
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}]}}}'
+      fi
+      ;;
+  esac
+done
+"#;
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let vars = ["TASUKE_ANTIGRAVITY_BIN", "WAYLAND_DISPLAY", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
+        let before = vars.map(|v| (v, std::env::var_os(v)));
+        let mut on_desktop = Vec::new();
+        // SAFETY (all of these): guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin);
+            std::env::set_var("WAYLAND_DISPLAY", "wayland-test");
+        }
+        for var in SSH_SESSION_VARS {
+            unsafe {
+                SSH_SESSION_VARS.iter().for_each(|v| std::env::remove_var(v));
+                std::env::set_var(var, "1.2.3.4 5 6.7.8.9 22");
+            }
+            on_desktop.push((var, probe(&paths)));
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let login = login_with_url_callback(&paths, &cancel, |_| {});
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+        let over_ssh = probe(&paths);
+        for (v, old) in before {
+            match old {
+                Some(old) => unsafe { std::env::set_var(v, old) },
+                None => unsafe { std::env::remove_var(v) },
+            }
+        }
+
+        for (var, status) in on_desktop {
+            assert!(status.is_ready(), "with {var} on the desktop: {status:?}");
+        }
+        assert!(matches!(login, Ok(AcpStatus::Ready { .. })), "{login:?}");
+        assert!(matches!(over_ssh, AcpStatus::NotSignedIn { .. }), "a real SSH login: {over_ssh:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

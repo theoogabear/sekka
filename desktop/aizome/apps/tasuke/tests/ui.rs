@@ -821,6 +821,79 @@ fn round2_review_daemon_disconnect_picker_memory_and_voice_invariants() {
     assert!(h.program().tools_panel.clipboard_default);
 }
 
+/// First run's way to a cloud account, with the sheet turned to Google: once
+/// signed in, its model is Tasuke's and first run is over, so Done leads
+/// to a conversation.
+#[test]
+fn first_run_ends_when_google_is_connected() {
+    use tasuke_models::{CloudModelInfo, CloudModelRef, CloudProvider};
+    use tasuke_window::app::ModelState;
+
+    let mut h = harness("first-run");
+    let w = h.window();
+    assert!(h.click_text(w, "Use a cloud account…"));
+    h.send(Msg::ConnectProvider(CloudProvider::Google));
+    let sheet = h.program().connect.as_ref().unwrap().sheet;
+    assert!(h.find_id(sheet, "connect-google-acp").is_some());
+    h.send(Msg::ConnectGoogleAcp);
+    h.send(Msg::ConnectGoogleAcpDone(Ok((
+        "Antigravity ACP Server".into(),
+        vec![
+            CloudModelInfo { id: "gemini-4-neon-high".into(), name: "Gemini 4 Neon (High)".into(), context: None },
+            CloudModelInfo { id: "gemini-4-carbon-high".into(), name: "Gemini 4 Carbon (High)".into(), context: None },
+        ],
+    ))));
+    let neon = CloudModelRef { provider: CloudProvider::Google, id: "gemini-4-neon-high".into() };
+    assert_eq!(h.program().models.cloud.as_ref(), Some(&neon));
+    assert_eq!(h.program().chip.name, "Gemini 4 Neon (High)");
+    assert_eq!(h.program().chip.state, ModelState::Cloud(CloudProvider::Google));
+    assert!(
+        h.texts(sheet).iter().any(|t| t.starts_with("Tasuke now uses Gemini 4 Neon (High).")),
+        "the sheet says so: {:?}",
+        h.texts(sheet)
+    );
+    h.send(Msg::ConnectClose);
+    assert!(h.program().connect.is_none());
+    assert!(h.program().first_run.is_none(), "first run is over");
+    current(&h);
+    assert!(!h.texts(w).iter().any(|t| t == "Choose another…"), "{:?}", h.texts(w));
+}
+
+/// Looking at Google's side of the sheet doesn't lose that first run is to
+/// use what gets connected.
+#[test]
+fn first_run_still_uses_a_model_after_a_look_at_google() {
+    use tasuke_models::CloudProvider;
+
+    let mut h = harness("first-run");
+    let w = h.window();
+    assert!(h.click_text(w, "Use a cloud account…"));
+    for p in [CloudProvider::Google, CloudProvider::OpenAi, CloudProvider::Google, CloudProvider::Anthropic] {
+        h.send(Msg::ConnectProvider(p));
+        let then_use = h.program().connect.as_ref().unwrap().then_use.clone();
+        assert_eq!(then_use.map(|r| r.provider), Some(p));
+    }
+}
+
+/// Connected from Models, Google's models are listed and the model in use stays.
+#[test]
+fn google_connected_from_models_keeps_the_model_in_use() {
+    use tasuke_models::{CloudModelInfo, CloudProvider};
+
+    let mut h = harness("home");
+    let before = h.program().models.in_use.clone();
+    assert!(before.is_some());
+    h.send(Msg::Connect(CloudProvider::Google, None));
+    h.send(Msg::ConnectGoogleAcp);
+    h.send(Msg::ConnectGoogleAcpDone(Ok((
+        "Antigravity ACP Server".into(),
+        vec![CloudModelInfo { id: "gemini-4-neon-high".into(), name: "Gemini 4 Neon (High)".into(), context: None }],
+    ))));
+    assert!(h.program().models.account(CloudProvider::Google).connected());
+    assert_eq!(h.program().models.in_use, before);
+    assert_eq!(h.program().models.cloud, None);
+}
+
 #[test]
 fn new_conversation_defaults_to_last_used_or_interacted_project() {
     use tasuke_window::app::{ProjectItem, ProjectPathItem};

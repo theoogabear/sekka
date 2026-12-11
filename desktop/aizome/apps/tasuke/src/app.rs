@@ -417,7 +417,9 @@ impl Models {
     }
 
     /// The provider's model that did best in Sekka's evaluations; of equals,
-    /// the catalog's first.
+    /// the catalog's first. The catalog has none of Google's, whose models
+    /// Antigravity lists once it's signed in: its first, or until then its own
+    /// choice.
     pub fn best_cloud(&self, p: CloudProvider) -> Option<CloudModelRef> {
         self.catalog
             .cloud
@@ -430,6 +432,15 @@ impl Models {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|c| CloudModelRef { provider: p, id: c.id.clone() })
+            .or_else(|| {
+                (p == CloudProvider::Google).then(|| CloudModelRef {
+                    provider: p,
+                    id: self
+                        .google_models
+                        .first()
+                        .map_or_else(|| tasuke_models::acp::DEFAULT_MODEL_ID.to_owned(), |m| m.id.clone()),
+                })
+            })
     }
 }
 
@@ -2976,17 +2987,16 @@ impl Tasuke {
                 match result {
                     Ok((_, models)) => {
                         let names: Vec<String> = models.iter().take(6).map(|m| m.name.clone()).collect();
-                        let pick = c.then_use.clone().or_else(|| {
-                            let id = models
-                                .first()
-                                .map(|m| m.id.clone())
-                                .unwrap_or_else(|| tasuke_models::acp::DEFAULT_MODEL_ID.to_owned());
-                            Some(CloudModelRef { provider: CloudProvider::Google, id })
-                        });
                         c.step = ConnectStep::Connected { models: names };
-                        if let Some(r) = pick
-                            && c.then_use.is_some()
-                        {
+                        // What was to be used, or if it was only Antigravity's own choice
+                        // (its models weren't known yet), the first it lists now.
+                        if let Some(r) = c.then_use.as_mut() {
+                            if let Some(first) = models.first()
+                                && !models.iter().any(|m| m.id == r.id)
+                            {
+                                r.id = first.id.clone();
+                            }
+                            let r = r.clone();
                             self.use_cloud(r);
                             if self.first_run.is_some() {
                                 self.first_run = None;
