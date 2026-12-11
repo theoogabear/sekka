@@ -898,7 +898,7 @@ pub enum Msg {
     ConnectAuthUrl(String),
     /// Result of "Sign in with ChatGPT": account label + available models, or error.
     ConnectChatGptDone(Result<(String, Vec<CloudModelInfo>), String>),
-    /// Start official Google Antigravity ACP sign-in (`antigravity acp --login`).
+    /// Start official Google Antigravity ACP sign-in (`authenticate` over ACP stdio).
     ConnectGoogleAcp,
     /// Result of official Google Antigravity ACP sign-in: agent name + models, or error.
     ConnectGoogleAcpDone(Result<(String, Vec<CloudModelInfo>), String>),

@@ -728,7 +728,7 @@ pub fn accounts() -> Vec<(CloudProvider, Account)> {
         .collect()
 }
 
-/// Complete official Google Antigravity ACP sign-in (`antigravity acp --login`)
+/// Complete official Google Antigravity ACP sign-in (`authenticate` over ACP stdio)
 /// and return the models exposed to `clientInfo.name = "tasuke"`.
 pub fn connect_google_acp(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,

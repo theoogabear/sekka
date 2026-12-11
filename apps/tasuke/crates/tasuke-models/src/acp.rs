@@ -5,8 +5,9 @@
 //!
 //! Compliance boundaries:
 //! - Tasuke never reads, extracts, stores, or proxies Google OAuth tokens.
-//! - Authentication is owned entirely by the unmodified `antigravity acp --login`
-//!   command inside an isolated `--gemini-dir` under Tasuke's data directory.
+//! - Authentication is owned entirely by the unmodified `antigravity` / `agy`
+//!   CLI (ACP `authenticate` for browser sign-in, `acp --login` for interactive
+//!   terminal sign-in) inside an isolated `--gemini-dir` under Tasuke's data dir.
 //! - Never spoofs another client's `clientInfo.name` (e.g. `zed`, `xcode`, `t3code`).
 
 use std::fs;
@@ -33,8 +34,11 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_DATA_DIR_NAME: &str = "tasuke-antigravity";
 /// Default model slug used when a user selects `google/default` (Antigravity's own default).
 pub const DEFAULT_MODEL_ID: &str = "default";
+/// ACP `authenticate` method ID for personal Google browser OAuth.
+pub const OAUTH_PERSONAL_METHOD_ID: &str = "oauth-personal";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Result of probing the official Antigravity ACP server on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,14 +215,14 @@ pub fn probe(paths: &Paths) -> AcpStatus {
             }
         })
     );
-    if let Err(e) = stdin.write_all(init_line.as_bytes()).and_then(|_| stdin.write_all(new_session_line.as_bytes())) {
+    // Keep stdin open until `session/new` replies: closing stdin on Antigravity
+    // ACP cancels the server's request context, which aborts silent keyring
+    // sign-in and causes `session/new` to falsely report `Authentication required`.
+    if let Err(e) = stdin.write_all(init_line.as_bytes()).and_then(|()| stdin.flush()) {
         drop(stdin);
         terminate_process_group(&mut child, Duration::from_millis(200));
-        return AcpStatus::Error(format!("writing ACP handshake: {e}"));
+        return AcpStatus::Error(format!("writing ACP initialize: {e}"));
     }
-    let _ = stdin.flush();
-    // Close stdin after sending the two probe requests so the server exits cleanly after answering.
-    drop(stdin);
 
     let (tx, rx) = mpsc::channel::<Value>();
     let reader_thread = std::thread::spawn(move || {
@@ -261,6 +265,9 @@ pub fn probe(paths: &Paths) -> AcpStatus {
                     {
                         agent_name = n.to_owned();
                     }
+                    if let Err(e) = stdin.write_all(new_session_line.as_bytes()).and_then(|()| stdin.flush()) {
+                        result = Some(AcpStatus::Error(format!("writing ACP session/new: {e}")));
+                    }
                 }
             }
             Some(2) => {
@@ -286,6 +293,7 @@ pub fn probe(paths: &Paths) -> AcpStatus {
         }
     }
 
+    drop(stdin);
     terminate_process_group(&mut child, Duration::from_millis(300));
     let _ = reader_thread.join();
 
@@ -370,8 +378,48 @@ pub fn login_interactive(paths: &Paths) -> Result<AcpStatus, String> {
     Ok(probe(paths))
 }
 
-/// Launch `antigravity acp --login` non-interactively for the GUI, surfacing any
-/// Google sign-in URL printed by the binary so the user can open/copy it.
+/// Wait briefly for an ACP auth child to exit after its stdin is closed, then
+/// terminate only that process (never its process group, because `xdg-open` may
+/// have launched the user's web browser in the same group).
+fn stop_auth_child(child: &mut Child, grace: Duration) {
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Choose the personal Google OAuth method ID advertised by `initialize`,
+/// falling back to [`OAUTH_PERSONAL_METHOD_ID`].
+fn select_oauth_method_id(init_result: &Value) -> String {
+    if let Some(methods) = init_result.get("authMethods").and_then(Value::as_array) {
+        if methods.iter().any(|m| m.get("id").and_then(Value::as_str) == Some(OAUTH_PERSONAL_METHOD_ID)) {
+            return OAUTH_PERSONAL_METHOD_ID.to_owned();
+        }
+        if let Some(id) = methods
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .find(|id| id.starts_with("oauth"))
+        {
+            return id.to_owned();
+        }
+    }
+    OAUTH_PERSONAL_METHOD_ID.to_owned()
+}
+
+/// Complete Google browser sign-in for the GUI over the official ACP stdio
+/// `authenticate` (`oauth-personal`) flow.
+///
+/// Unlike `antigravity acp --login` (which is interactive terminal auth that
+/// uses `https://antigravity.google/oauth-callback` and waits for an
+/// authorization code on stdin), ACP `authenticate` starts Antigravity's own
+/// local loopback callback server, opens the user's browser via `xdg-open`,
+/// exchanges the code inside Antigravity, and saves credentials in Tasuke's
+/// isolated `--gemini-dir` profile.
 pub fn login_with_url_callback(
     paths: &Paths,
     cancel: &std::sync::atomic::AtomicBool,
@@ -385,41 +433,67 @@ pub fn login_with_url_callback(
     })?;
     let gemini_dir = ensure_gemini_dir(paths).map_err(|e| format!("preparing Antigravity data dir: {e}"))?;
     let mut child = Command::new(&binary)
-        .args([
-            "acp",
-            "--login",
-            "--gemini-dir",
-            &gemini_dir.display().to_string(),
-            "--app-data-dir",
-            APP_DATA_DIR_NAME,
-        ])
-        .stdin(Stdio::null())
+        .args(stdio_args(&gemini_dir))
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("running `{} acp --login`: {e}", binary.display()))?;
+        .map_err(|e| format!("starting `{} acp --stdio`: {e}", binary.display()))?;
 
-    let (tx, rx) = mpsc::channel::<String>();
-    let pipe_lines = |stream: Box<dyn io::Read + Send>, tx: mpsc::Sender<String>| {
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            stop_auth_child(&mut child, Duration::from_millis(200));
+            return Err("missing stdin pipe for Antigravity ACP sign-in".into());
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            drop(stdin);
+            stop_auth_child(&mut child, Duration::from_millis(200));
+            return Err("missing stdout pipe for Antigravity ACP sign-in".into());
+        }
+    };
+    let stderr = child.stderr.take();
+
+    let (tx_rpc, rx_rpc) = mpsc::channel::<Value>();
+    let (tx_err, rx_err) = mpsc::channel::<String>();
+
+    let tx_err_from_out = tx_err.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if tx_rpc.send(v).is_err() {
+                    break;
+                }
+            } else {
+                let _ = tx_err_from_out.send(line);
+            }
+        }
+    });
+    if let Some(stderr) = stderr {
         std::thread::spawn(move || {
-            for line in BufReader::new(stream).lines() {
+            for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
+                if tx_err.send(line).is_err() {
                     break;
                 }
             }
-        })
-    };
-    let t_out = child.stdout.take().map(|s| pipe_lines(Box::new(s), tx.clone()));
-    let t_err = child.stderr.take().map(|s| pipe_lines(Box::new(s), tx.clone()));
-    drop(tx);
+        });
+    } else {
+        drop(tx_err);
+    }
 
     let mut seen_url = false;
     let mut last_lines: Vec<String> = Vec::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(300);
-
-    loop {
-        while let Ok(line) = rx.try_recv() {
+    let mut drain_stderr = |rx_err: &mpsc::Receiver<String>| {
+        while let Ok(line) = rx_err.try_recv() {
             if !seen_url
                 && let Some(url) = extract_https_url(&line)
             {
@@ -434,34 +508,128 @@ pub fn login_with_url_callback(
                 last_lines.push(trimmed.to_owned());
             }
         }
+    };
+
+    let init_line = format!("{}\n", initialize_request(1));
+    if let Err(e) = stdin.write_all(init_line.as_bytes()).and_then(|()| stdin.flush()) {
+        drop(stdin);
+        stop_auth_child(&mut child, Duration::from_millis(300));
+        return Err(format!("writing ACP initialize: {e}"));
+    }
+
+    let init_deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    let method_id = loop {
+        drain_stderr(&rx_err);
         if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(stdin);
+            stop_auth_child(&mut child, Duration::from_secs(1));
             return Err("Sign-in cancelled.".into());
         }
-        if let Some(status) = child.try_wait().map_err(|e| format!("waiting on login: {e}"))? {
-            if let Some(t) = t_out {
-                let _ = t.join();
+        if std::time::Instant::now() > init_deadline {
+            drop(stdin);
+            stop_auth_child(&mut child, Duration::from_secs(1));
+            return Err("Antigravity ACP server did not respond to initialize.".into());
+        }
+        match rx_rpc.recv_timeout(Duration::from_millis(100)) {
+            Ok(msg) if msg.get("id").and_then(Value::as_u64) == Some(1) => {
+                if let Some(err) = msg.get("error") {
+                    let m = err.get("message").and_then(Value::as_str).unwrap_or("initialize failed");
+                    drop(stdin);
+                    stop_auth_child(&mut child, Duration::from_secs(1));
+                    return Err(format!("Antigravity sign-in failed: {m}"));
+                }
+                let result = msg.get("result").unwrap_or(&Value::Null);
+                break select_oauth_method_id(result);
             }
-            if let Some(t) = t_err {
-                let _ = t.join();
-            }
-            if !status.success() {
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                drop(stdin);
+                stop_auth_child(&mut child, Duration::from_millis(300));
+                drain_stderr(&rx_err);
                 let tail = last_lines.join(" · ");
                 return Err(if tail.is_empty() {
-                    format!("Antigravity login exited with status {}", status.code().unwrap_or(1))
+                    "Antigravity ACP server exited before initialize completed.".into()
                 } else {
-                    format!("Antigravity login failed: {tail}")
+                    format!("Antigravity sign-in failed: {tail}")
                 });
             }
-            return Ok(probe(paths));
+        }
+    };
+
+    let auth_line = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "authenticate",
+            "params": {
+                "methodId": method_id,
+            }
+        })
+    );
+    if let Err(e) = stdin.write_all(auth_line.as_bytes()).and_then(|()| stdin.flush()) {
+        drop(stdin);
+        stop_auth_child(&mut child, Duration::from_millis(300));
+        return Err(format!("writing ACP authenticate: {e}"));
+    }
+
+    let deadline = std::time::Instant::now() + AUTH_TIMEOUT;
+    loop {
+        drain_stderr(&rx_err);
+        if cancel.load(Ordering::SeqCst) {
+            // Closing stdin tells Antigravity to cancel the pending browser sign-in cleanly.
+            drop(stdin);
+            stop_auth_child(&mut child, Duration::from_secs(1));
+            return Err("Sign-in cancelled.".into());
         }
         if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(stdin);
+            stop_auth_child(&mut child, Duration::from_secs(1));
             return Err("Timed out waiting for Google sign-in to complete.".into());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        match rx_rpc.recv_timeout(Duration::from_millis(100)) {
+            Ok(msg) if msg.get("id").and_then(Value::as_u64) == Some(2) => {
+                drop(stdin);
+                stop_auth_child(&mut child, Duration::from_secs(1));
+                if let Some(err) = msg.get("error") {
+                    let m = err.get("message").and_then(Value::as_str).unwrap_or("authentication failed");
+                    let low = m.to_ascii_lowercase();
+                    if low.contains("no browser is available") || low.contains("couldn't open a web browser") {
+                        return Err(format!(
+                            "{m} You can also run `tasuke account login google` in a terminal to sign in with an authorization code."
+                        ));
+                    }
+                    return Err(format!("Antigravity sign-in failed: {m}"));
+                }
+                return Ok(probe(paths));
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(status) = child.try_wait().map_err(|e| format!("waiting on sign-in: {e}"))? {
+                    drop(stdin);
+                    drain_stderr(&rx_err);
+                    let tail = last_lines.join(" · ");
+                    return Err(if tail.is_empty() {
+                        format!(
+                            "Antigravity sign-in exited unexpectedly with status {}",
+                            status.code().unwrap_or(1)
+                        )
+                    } else {
+                        format!("Antigravity sign-in failed: {tail}")
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                drop(stdin);
+                stop_auth_child(&mut child, Duration::from_millis(300));
+                drain_stderr(&rx_err);
+                let tail = last_lines.join(" · ");
+                return Err(if tail.is_empty() {
+                    "Antigravity ACP server exited before sign-in finished.".into()
+                } else {
+                    format!("Antigravity sign-in failed: {tail}")
+                });
+            }
+        }
     }
 }
 
@@ -473,18 +641,49 @@ pub fn logout(paths: &Paths) -> io::Result<()> {
             && let Ok(mut child) = Command::new(&binary)
                 .args(stdio_args(&gemini_dir))
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .process_group(0)
                 .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
+            if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) {
+                let (tx, rx) = mpsc::channel::<Value>();
+                let reader = std::thread::spawn(move || {
+                    for line in BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        if let Ok(v) = serde_json::from_str::<Value>(line.trim())
+                            && tx.send(v).is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
                 let _ = writeln!(stdin, "{}", initialize_request(1));
-                let _ = writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "logout", "params": {}}));
                 let _ = stdin.flush();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut sent_logout = false;
+                while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+                    let Ok(msg) = rx.recv_timeout(rem) else { break };
+                    match msg.get("id").and_then(Value::as_u64) {
+                        Some(1) if !sent_logout => {
+                            sent_logout = true;
+                            let _ = writeln!(
+                                stdin,
+                                "{}",
+                                json!({"jsonrpc": "2.0", "id": 2, "method": "logout", "params": {}})
+                            );
+                            let _ = stdin.flush();
+                        }
+                        Some(2) => break,
+                        _ => {}
+                    }
+                }
+                drop(stdin);
+                terminate_process_group(&mut child, Duration::from_millis(300));
+                let _ = reader.join();
+            } else {
+                terminate_process_group(&mut child, Duration::from_millis(300));
             }
-            std::thread::sleep(Duration::from_millis(300));
-            let _ = child.kill();
-            let _ = child.wait();
         }
     }
     let dir = paths.data_dir.join("antigravity");
@@ -592,10 +791,198 @@ done
     }
 
     #[test]
+    fn probe_keeps_stdin_open_until_session_new_completes() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-acp-stdin-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = Paths::under(&root);
+        let bin = root.join("fake-antigravity-stdin-check");
+        // Mimics real `agy acp --stdio`: if stdin closes while `session/new` is
+        // in flight, context cancellation aborts silent auth and returns -32000.
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Fake Antigravity ACP","version":"1.0.0"}}}'
+      ;;
+    *'"method":"session/new"'*)
+      # Non-blocking read of 1 byte with a short timeout: returns 0 (EOF) if
+      # stdin is already closed, or >128 (timeout) if stdin is still open.
+      if IFS= read -r -t 0.15 _extra; then
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+      else
+        rc=$?
+        if [ "$rc" -gt 128 ]; then
+          printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-open","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}]}}}'
+        else
+          printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required (stdin closed early)"}}'
+        fi
+      fi
+      ;;
+  esac
+done
+"#;
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+
+        let status = probe(&paths);
+        match status {
+            AcpStatus::Ready { models, current_model, .. } => {
+                assert_eq!(current_model.as_deref(), Some("gemini-4-neon-high"));
+                assert_eq!(models.len(), 1);
+            }
+            other => panic!("expected Ready when stdin stays open, got {other:?}"),
+        }
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn extract_url_finds_google_oauth_link() {
         assert_eq!(
             extract_https_url("Open https://accounts.google.com/o/oauth2/auth?foo=1 to sign in.").as_deref(),
             Some("https://accounts.google.com/o/oauth2/auth?foo=1")
         );
+    }
+
+    #[test]
+    fn login_uses_acp_authenticate_oauth_personal_and_probes_ready() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-acp-login-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = Paths::under(&root);
+        let log = root.join("login-requests.jsonl");
+        let authed_marker = root.join("authed");
+        let bin = root.join("fake-antigravity-auth");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Fake Antigravity ACP","version":"1.0.0"}},"authMethods":[{{"id":"oauth-personal","name":"Log in with Google"}},{{"id":"gemini-api-key","name":"API key"}}]}} }}'
+      ;;
+    *'"method":"authenticate"'*)
+      touch "{marker}"
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      if [ -f "{marker}" ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-1","models":{{"currentModelId":"gemini-3-pro","availableModels":[{{"modelId":"gemini-3-pro","name":"Gemini 3 Pro"}}]}}}}}}'
+      else
+        printf '%s\n' '{{"jsonrpc":"2.0","id":2,"error":{{"code":-32000,"message":"Authentication required"}}}}'
+      fi
+      ;;
+  esac
+done
+"#,
+            log = log.display(),
+            marker = authed_marker.display(),
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let status = login_with_url_callback(&paths, &cancel, |_| {}).expect("login should succeed");
+        match status {
+            AcpStatus::Ready { agent_name, models, .. } => {
+                assert_eq!(agent_name, "Fake Antigravity ACP");
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0].id, "gemini-3-pro");
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        let seen = fs::read_to_string(&log).unwrap();
+        assert!(seen.contains(r#""method":"authenticate""#), "{seen}");
+        assert!(seen.contains(r#""methodId":"oauth-personal""#), "{seen}");
+        assert!(seen.contains(r#""name":"tasuke""#), "{seen}");
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn login_surfaces_no_browser_error_with_cli_hint() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-acp-login-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = Paths::under(&root);
+        let bin = root.join("fake-antigravity-nobrowser");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"}]}}'
+      ;;
+    *'"method":"authenticate"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"No browser is available here."}}'
+      ;;
+  esac
+done
+"#;
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let err = login_with_url_callback(&paths, &cancel, |_| {}).unwrap_err();
+        assert!(err.contains("No browser is available"), "{err}");
+        assert!(err.contains("tasuke account login google"), "{err}");
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn login_cancels_cleanly_while_waiting_for_browser() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-acp-login-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let paths = Paths::under(&root);
+        let bin = root.join("fake-antigravity-hang");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"}]}}'
+      ;;
+    *'"method":"authenticate"'*)
+      # Wait until stdin closes (like real agy waiting on browser callback).
+      cat >/dev/null
+      ;;
+  esac
+done
+"#;
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin) };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            cancel_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let err = login_with_url_callback(&paths, &cancel, |_| {}).unwrap_err();
+        assert_eq!(err, "Sign-in cancelled.");
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
     }
 }

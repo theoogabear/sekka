@@ -129,8 +129,8 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
             let mut rows: Vec<Element<Msg>> = vec![
                 text("Official Antigravity ACP sign-in").size(13.0).weight(600.0).into(),
                 text(
-                    "Spawns `antigravity acp --login` in an isolated Tasuke profile. Requires the official \
-                     `antigravity` / `agy` CLI installed from Sekka's catalog."
+                    "Opens your browser via the official `antigravity` / `agy` ACP server in an isolated \
+                     Tasuke profile. Requires the official CLI installed from Sekka's catalog."
                 )
                 .size(12.0)
                 .role(Role::Text2)
