@@ -69,6 +69,10 @@ pub struct Live {
 }
 
 impl Live {
+    pub fn set_command_mode(&self, act: bool, mode: tasuke_models::PermissionMode) {
+        self.handle.control().set_command_mode(act, mode);
+    }
+
     /// The events that arrived, in the window's terms.
     pub fn drain(&self) -> Vec<Event> {
         let mut out = Vec::new();

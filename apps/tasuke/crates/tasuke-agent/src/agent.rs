@@ -42,6 +42,7 @@ type Waker = Box<dyn Fn() + Send + 'static>;
 pub(crate) struct Shared {
     cancelled: AtomicBool,
     finished: AtomicBool,
+    command_mode: Mutex<Option<(bool, tasuke_models::PermissionMode)>>,
     decisions: Mutex<HashMap<CallId, Decision>>,
     decided: Condvar,
     waker: Mutex<Option<Waker>>,
@@ -56,6 +57,11 @@ pub struct TurnControl {
 }
 
 impl TurnControl {
+    /// Update future tool checks only. Never answer an outstanding approval card.
+    pub fn set_command_mode(&self, act: bool, mode: tasuke_models::PermissionMode) {
+        *self.shared.command_mode.lock().unwrap_or_else(|e| e.into_inner()) = Some((act, mode));
+    }
+
     pub fn decide(&self, id: &CallId, decision: Decision) {
         self.shared.decisions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), decision);
         self.shared.decided.notify_all();
@@ -138,6 +144,17 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    pub(crate) fn refresh_mode(&self, options: &mut std::borrow::Cow<'_, Options>) {
+        let current = *self.shared.command_mode.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((act, mode)) = current
+            && (act, mode) != (options.act, options.effective_permission_mode())
+        {
+            let o = options.to_mut();
+            o.act = act;
+            o.set_permission_mode(mode);
+        }
+    }
+
     pub(crate) fn send(&self, event: Event) {
         let _ = self.tx.send(event);
         self.wake();
@@ -192,6 +209,27 @@ impl Control {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn tightening_permissions_is_immediate_and_turn_local() {
+        use tasuke_models::PermissionMode;
+        let (ctl, handle) = Control::for_test();
+        let mut initial = Options::new("http://localhost", "fake");
+        initial.act = true;
+        initial.set_permission_mode(PermissionMode::Bypass);
+        let mut live = std::borrow::Cow::Borrowed(&initial);
+        handle.control().set_command_mode(true, PermissionMode::Manual);
+        ctl.refresh_mode(&mut live);
+        assert_eq!(live.effective_permission_mode(), PermissionMode::Manual);
+        assert!(!live.auto_approve_commands);
+        handle.control().set_command_mode(false, PermissionMode::Manual);
+        ctl.refresh_mode(&mut live);
+        assert!(!live.act);
+        let mut other = std::borrow::Cow::Borrowed(&initial);
+        Control::for_test().0.refresh_mode(&mut other);
+        assert!(other.act);
+        assert_eq!(other.effective_permission_mode(), PermissionMode::Bypass);
+    }
 
     #[test]
     fn decisions_reach_the_waiting_turn() {

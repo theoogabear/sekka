@@ -145,6 +145,13 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    fn sync_command_mode(&self) {
+        #[cfg(feature = "live")]
+        if let Some(Turn::Live(live)) = &self.turn {
+            live.set_command_mode(self.act, self.permission_mode);
+        }
+    }
+
     fn new(
         id: ConvId,
         at: Millis,
@@ -2825,6 +2832,7 @@ impl Tasuke {
                         c.auto_approve = false;
                         c.permission_mode = PermissionMode::Manual;
                     }
+                    c.sync_command_mode();
                 }
             }
             Msg::AutoApprove(id, on) => {
@@ -2834,6 +2842,7 @@ impl Tasuke {
                     if on {
                         c.act = true;
                     }
+                    c.sync_command_mode();
                 }
             }
             Msg::CommandMode(id, mode) => {
@@ -2860,6 +2869,7 @@ impl Tasuke {
                             c.permission_mode = PermissionMode::Manual;
                         }
                     }
+                    c.sync_command_mode();
                 }
             }
             Msg::ScreenVision(id, on) => {

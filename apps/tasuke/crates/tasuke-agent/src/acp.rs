@@ -800,6 +800,8 @@ fn handle_permission_request(
     let call_id = CallId::new(tid.clone());
     announced_tools.insert(tid);
 
+    let mut options = std::borrow::Cow::Borrowed(options);
+    out.ctl.refresh_mode(&mut options);
     if !options.act {
         let reason = "Act is off, so Tasuke only looks and explains.";
         let outcome = match reject_id {

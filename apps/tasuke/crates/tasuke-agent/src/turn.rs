@@ -314,7 +314,10 @@ impl<'a> Loop<'a> {
         }
         let user_attached_images = user_msg.content.images();
         out.message(history, user_msg);
+        let mut live = std::borrow::Cow::Borrowed(o);
         loop {
+            self.ctl.refresh_mode(&mut live);
+            let o = live.as_ref();
             if self.ctl.cancelled() {
                 return (FinishReason::Cancelled, tps);
             }
@@ -543,6 +546,9 @@ impl<'a> Loop<'a> {
                 if matches!(call, ToolCall::Invalid { .. }) {
                     malformed += 1;
                 }
+                // A click may arrive during inference or between calls in one response.
+                self.ctl.refresh_mode(&mut live);
+                let o = live.as_ref();
                 let needs = tools::approval(&call, o, desktop_asked);
                 out.send(Event::ToolCall { id: c.id.clone(), call: call.clone(), needs: needs.clone() });
                 let mut approved_mcp = false;
@@ -1267,6 +1273,30 @@ mod tests {
         assert_eq!(input[3]["type"], "function_call_output");
         assert_eq!(input[3]["call_id"], "call_9");
         assert!(input[3]["output"].as_str().unwrap().contains("looked"));
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn live_command_mode_changes_apply_to_the_next_call() {
+        use tasuke_models::PermissionMode;
+        let call = |n| sse_call("run_command", serde_json::json!({"command": format!("touch /dev/null/test{n}"), "purpose": "test"}));
+        let (url, server) = serve(vec![call(1), call(2), sse_text("Done.")]);
+        let (mut o, dir) = options(&url);
+        o.act = true;
+        o.set_permission_mode(PermissionMode::Manual);
+        let session = Session::create(&dir).unwrap();
+        let turn = crate::Agent::start(&session, "check things", o);
+        let events = drain(&turn, |_| {
+            turn.control().set_command_mode(true, PermissionMode::Bypass);
+            Some(Decision::Deny { note: None })
+        });
+        let asks: Vec<_> = events.iter().filter_map(|e| match e {
+            Event::ToolCall { needs, .. } => Some(needs.asks()),
+            _ => None,
+        }).collect();
+        assert_eq!(asks, [true, false], "{events:?}");
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolStarted { .. })).count(), 1);
+        server.join().unwrap();
         std::fs::remove_dir_all(dir.path()).ok();
     }
 
