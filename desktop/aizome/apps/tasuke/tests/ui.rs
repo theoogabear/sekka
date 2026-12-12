@@ -22,6 +22,24 @@ fn current(h: &Harness<Tasuke>) -> tasuke_window::app::ConvId {
 }
 
 #[test]
+fn finished_background_reply_stays_complete_until_opened() {
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    h.send(Msg::Suggest(id, "Background reply".into()));
+    h.send(Msg::NewConversation);
+    h.advance(Duration::from_secs(20));
+    let texts = h.texts(w);
+    let pos = |label: &str| texts.iter().position(|t| t.eq_ignore_ascii_case(label)).unwrap();
+    assert!(pos("Complete") < pos("Background reply"));
+    assert!(pos("Background reply") < pos("Recent"));
+    assert!(h.click_text(w, "Background reply"));
+    assert_eq!(current(&h), id);
+    h.send(Msg::NewConversation);
+    assert!(!h.texts(w).iter().any(|t| t.eq_ignore_ascii_case("Complete")));
+}
+
+#[test]
 fn a_suggestion_plays_its_turn_and_waits_on_the_card() {
     let mut h = harness("home");
     let w = h.window();

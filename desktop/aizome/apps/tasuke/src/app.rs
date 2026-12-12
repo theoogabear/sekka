@@ -137,6 +137,8 @@ pub struct Conversation {
     /// project is interacted with).
     project_set_rev: Option<u64>,
     pub turn: Option<Turn>,
+    /// A successful background reply not yet opened in this window.
+    pub(crate) unseen_reply: bool,
     /// True while `tasuke-daemon` (voice / CLI) is actively running a turn on
     /// this conversation's session.
     pub daemon_running: bool,
@@ -182,6 +184,7 @@ impl Conversation {
             project: None,
             project_set_rev: None,
             turn: None,
+            unseen_reply: false,
             daemon_running: false,
             #[cfg(feature = "live")]
             session: None,
@@ -1932,6 +1935,7 @@ impl Tasuke {
             }
             if matches!(e, Event::TurnFinished { .. } | Event::Error { .. }) {
                 finished = true;
+                c.unseen_reply = matches!(e, Event::TurnFinished { reason: crate::agent::FinishReason::Done, .. });
             }
             if matches!(e, Event::ReasoningDelta { .. } | Event::TextDelta { .. } | Event::ToolCall { .. }) {
                 answering = true;
@@ -2533,6 +2537,11 @@ impl Program for Tasuke {
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         self.handle(msg, cx);
+        if let Page::Conversation(id) = self.page
+            && let Some(c) = self.conversation_mut(id)
+        {
+            c.unseen_reply = false;
+        }
         let title = self.window_title();
         if title != self.title
             && let Some(w) = self.window

@@ -90,9 +90,7 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
         let time = clock.brief(c.updated);
         let voice_pinned = app.is_voice_target(c);
         let detail = if voice_pinned {
-            if c.is_busy() { "voice · working".to_owned() } else { format!("voice · {time}") }
-        } else if c.is_busy() && !c.needs_you() {
-            "working".to_owned()
+            if c.is_busy() { "voice".to_owned() } else { format!("voice · {time}") }
         } else if let Some(p) = &c.project {
             format!("@{p}")
         } else {
@@ -101,9 +99,7 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
         let selected = current == Some(c.id);
         conversation_item(c.id, &c.title, &detail, selected, c.needs_you(), voice_pinned)
     };
-    let (waiting, rest): (Vec<&crate::app::Conversation>, Vec<&crate::app::Conversation>) =
-        recent.into_iter().partition(|c| c.needs_you());
-    let list: Element<Msg> = if waiting.is_empty() && rest.is_empty() {
+    let list: Element<Msg> = if recent.is_empty() {
         let words =
             if app.loading { "Reading your conversations…" } else { "Your conversations will be listed here." };
         column![
@@ -114,18 +110,30 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
         .height(Fill)
         .into()
     } else {
-        let mut sections: Vec<Element<Msg>> = Vec::new();
-        if !waiting.is_empty() {
-            sections.push(aizome_kit::caption("Waiting for you"));
-            sections.push(
-                column_of(waiting.into_iter().map(make_row).collect()).spacing(1.0).padding([0.0, 6.0]).width(Fill).into(),
-            );
+        let (mut waiting, mut working, mut idle) = (Vec::new(), Vec::new(), Vec::new());
+        let mut complete = Vec::new();
+        for c in recent {
+            if c.needs_you() {
+                waiting.push(make_row(c));
+            } else if c.is_busy() {
+                working.push(make_row(c));
+            } else if c.unseen_reply {
+                complete.push(make_row(c));
+            } else {
+                idle.push(make_row(c));
+            }
         }
-        if !rest.is_empty() {
-            sections.push(aizome_kit::caption("Recent"));
-            sections.push(
-                column_of(rest.into_iter().map(make_row).collect()).spacing(1.0).padding([0.0, 6.0]).width(Fill).into(),
-            );
+        let mut sections: Vec<Element<Msg>> = Vec::new();
+        for (title, rows) in [
+            ("Waiting for you", waiting),
+            ("Working", working),
+            ("Complete", complete),
+            ("Recent", idle),
+        ] {
+            if !rows.is_empty() {
+                sections.push(aizome_kit::caption(title));
+                sections.push(column_of(rows).spacing(1.0).padding([0.0, 6.0]).width(Fill).into());
+            }
         }
         scroll(column_of(sections).spacing(2.0).width(Fill)).height(Fill).into()
     };
