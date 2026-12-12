@@ -141,11 +141,18 @@ pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Con
         }
     };
     let mut out = Out { ctl, writer, turn, pending: None };
-    out.record(&Record::User { turn, text: text.to_owned(), at: Timestamp::now() });
+    let attachments = crate::session::stage_attachments(&session.files_dir(), turn, &options.attachments);
+    options.attachments = attachments.clone();
+    out.record(&Record::User { turn, text: text.to_owned(), attachments, at: Timestamp::now() });
     out.send(Event::TurnStarted { turn });
 
     let first = history.is_empty();
-    let user = if first { format!("{}\n\n{text}", context::environment_block(&options)) } else { text.to_owned() };
+    let base_text = if text.trim().is_empty() && !options.attachments.is_empty() {
+        "See the attached file(s)."
+    } else {
+        text
+    };
+    let user = if first { format!("{}\n\n{base_text}", context::environment_block(&options)) } else { base_text.to_owned() };
 
     let mut usage = Usage::default();
     let (reason, tps) = Loop::new(&options, ctl, session, turn).run(text, user, &mut out, &mut history, &mut usage);
@@ -251,9 +258,53 @@ impl<'a> Loop<'a> {
         // model, breaking Anthropic's signed thinking blocks and prompt cache on
         // the next turn.
         let mut user_msg = Message::user(user_prompt);
+        if !o.attachments.is_empty() {
+            let mut parts = vec![Part::Text { text: user_msg.content.text() }];
+            let mut warned_no_vision = false;
+            for att in &o.attachments {
+                if att.is_image() {
+                    if o.vision {
+                        parts.push(Part::Text {
+                            text: format!("[Attached image: {} ({}, {} bytes) at {}]", att.name, att.mime, att.bytes, att.path.display()),
+                        });
+                        parts.push(Part::Image { path: att.path.clone() });
+                    } else {
+                        if !warned_no_vision {
+                            warned_no_vision = true;
+                            out.send(Event::Notice {
+                                level: Level::Warning,
+                                text: "The current model doesn't support images; sent the file name and path instead. Choose a vision model in Models to let it see pictures.".into(),
+                            });
+                        }
+                        parts.push(Part::Text {
+                            text: format!(
+                                "[Attached image (not shown because this model has no vision): {} ({}, {} bytes) at {}]",
+                                att.name,
+                                att.mime,
+                                att.bytes,
+                                att.path.display()
+                            ),
+                        });
+                    }
+                } else {
+                    parts.push(Part::File {
+                        path: att.path.clone(),
+                        name: att.name.clone(),
+                        mime: att.mime.clone(),
+                    });
+                }
+            }
+            user_msg.content = Content::Parts(parts);
+        }
         if o.desktop_control && o.act {
             let obs = self.desktop.observe();
-            let mut parts = vec![Part::Text { text: format!("{}\n\n{}", user_msg.content.text(), obs.text) }];
+            let mut parts = match std::mem::take(&mut user_msg.content) {
+                Content::Text(t) => vec![Part::Text { text: format!("{t}\n\n{}", obs.text) }],
+                Content::Parts(mut ps) => {
+                    ps.push(Part::Text { text: obs.text });
+                    ps
+                }
+            };
             if let Some(img) = obs.image {
                 parts.push(Part::Image { path: img });
             }
@@ -261,6 +312,7 @@ impl<'a> Loop<'a> {
         } else if o.screen_vision && o.vision && o.vision_policy != crate::vision::VisionPolicy::Off {
             self.prepare_screen_vision(user_text, &mut user_msg);
         }
+        let user_attached_images = user_msg.content.images();
         out.message(history, user_msg);
         loop {
             if self.ctl.cancelled() {
@@ -285,7 +337,7 @@ impl<'a> Loop<'a> {
             // Not for Claude: an edited history voids its later thinking,
             // and its context is a million tokens, cached.
             if !o.wire().append_only() {
-                context::drop_old_images(history, KEEP_IMAGES);
+                context::drop_old_images(history, KEEP_IMAGES.max(user_attached_images));
                 if self.fill(history, &system, n_ctx) > TRIM_AT && context::stub_old_outputs(history, KEEP_OUTPUTS) > 0
                 {
                     out.send(Event::Notice {
@@ -660,6 +712,14 @@ impl<'a> Loop<'a> {
             VisionPolicy::Always => true,
         };
 
+        let append_text = |content: &mut Content, extra: String| match content {
+            Content::Text(t) => {
+                t.push_str("\n\n");
+                t.push_str(&extra);
+            }
+            Content::Parts(parts) => parts.push(Part::Text { text: extra }),
+        };
+
         if !want_attach {
             let win = self
                 .desktop
@@ -671,7 +731,7 @@ impl<'a> Loop<'a> {
                     "[Active window: {} — call look_at_screen if you need to see it]",
                     w.summary()
                 );
-                last.content = Content::Text(format!("{}\n\n{note}", last.content.text()));
+                append_text(&mut last.content, note);
             }
             return;
         }
@@ -687,12 +747,18 @@ impl<'a> Loop<'a> {
             let note = format!(
                 "[Screen unchanged since last frame: {place}. Call look_at_screen(fresh=true) if you need a new capture.]"
             );
-            last.content = Content::Text(format!("{}\n\n{note}", last.content.text()));
+            append_text(&mut last.content, note);
             return;
         }
 
         if let Ok((obs, _)) = self.desktop.look_at_screen(CaptureTarget::FocusedWindow, false, o.vision_max_width) {
-            let mut parts = vec![Part::Text { text: format!("{}\n\n{}", last.content.text(), obs.text) }];
+            let mut parts = match std::mem::take(&mut last.content) {
+                Content::Text(t) => vec![Part::Text { text: format!("{t}\n\n{}", obs.text) }],
+                Content::Parts(mut ps) => {
+                    ps.push(Part::Text { text: obs.text });
+                    ps
+                }
+            };
             if let Some(img) = obs.image {
                 parts.push(Part::Image { path: img });
             }

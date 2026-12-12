@@ -288,9 +288,23 @@ pub(crate) fn estimate(messages: &[Message]) -> Tokens {
         chars += m.tool_calls.iter().map(|c| c.name.len() + c.arguments.len() + 16).sum::<usize>();
         if let Content::Parts(parts) = &m.content {
             for p in parts {
-                if let Part::Image { path } = p {
-                    image_tokens += crate::vision::image_dimensions(path)
-                        .map_or(1100, |(w, h)| crate::vision::estimate_image_tokens(w, h));
+                match p {
+                    Part::Image { path } => {
+                        image_tokens += crate::vision::image_dimensions(path)
+                            .map_or(1100, |(w, h)| crate::vision::estimate_image_tokens(w, h));
+                    }
+                    Part::File { path, mime, .. } => {
+                        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                        if mime == "application/pdf" {
+                            // Rough PDF token estimate (capped to avoid over-triggering summary on metadata).
+                            image_tokens += (size / 256).clamp(400, 12_000);
+                        } else if crate::chat::is_text_mime(mime) {
+                            chars += (size as usize).min(crate::chat::INLINE_TEXT_LIMIT);
+                        } else {
+                            chars += 160;
+                        }
+                    }
+                    Part::Text { .. } => {}
                 }
             }
         }

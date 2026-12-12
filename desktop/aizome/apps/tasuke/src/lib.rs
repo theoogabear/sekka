@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod app;
 pub mod approval;
+pub mod attachments;
 pub mod compare;
 pub mod diff;
 pub mod fixture;

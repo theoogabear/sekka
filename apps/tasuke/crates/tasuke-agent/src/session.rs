@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::chat::Message;
+use crate::chat::{Attachment, Message};
 use crate::event::Event;
 use crate::ids::{SessionId, Timestamp, TurnNumber};
 use crate::options::DataDir;
@@ -32,6 +32,8 @@ pub(crate) enum Record {
     User {
         turn: TurnNumber,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
         at: Timestamp,
     },
     Event {
@@ -63,7 +65,7 @@ pub(crate) enum Record {
 /// A transcript entry, for showing a conversation again.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
-    User { turn: TurnNumber, text: String, at: Timestamp },
+    User { turn: TurnNumber, text: String, attachments: Vec<Attachment>, at: Timestamp },
     Event { turn: TurnNumber, event: Event },
 }
 
@@ -136,7 +138,9 @@ impl Session {
             if let Ok(record) = serde_json::from_str::<Record>(trimmed) {
                 match record {
                     Record::Meta { created: c, .. } if created.is_none() => created = Some(c),
-                    Record::User { text, .. } if title.is_empty() => title = make_title(&text),
+                    Record::User { text, attachments, .. } if title.is_empty() => {
+                        title = make_title_with_attachments(&text, &attachments);
+                    }
                     Record::Project { project: p, .. } => project = p,
                     _ => {}
                 }
@@ -238,7 +242,7 @@ impl Session {
         Ok(read_records(&self.path)?
             .into_iter()
             .filter_map(|r| match r {
-                Record::User { turn, text, at } => Some(Entry::User { turn, text, at }),
+                Record::User { turn, text, attachments, at } => Some(Entry::User { turn, text, attachments, at }),
                 Record::Event { turn, event } => Some(Entry::Event { turn, event }),
                 _ => None,
             })
@@ -382,6 +386,61 @@ pub(crate) fn make_title(text: &str) -> String {
     format!("{}…", cut[..at].trim_end())
 }
 
+pub(crate) fn make_title_with_attachments(text: &str, attachments: &[Attachment]) -> String {
+    let t = make_title(text);
+    if !t.is_empty() {
+        return t;
+    }
+    let Some(first) = attachments.first() else {
+        return String::new();
+    };
+    let prefix = if first.is_image() { "Photo" } else { "Attached" };
+    if attachments.len() == 1 {
+        make_title(&format!("{prefix}: {}", first.name))
+    } else {
+        make_title(&format!("{prefix}: {} (+{} more)", first.name, attachments.len() - 1))
+    }
+}
+
+/// Persist transient draft/clipboard attachments into the session's `.files/` directory
+/// so they remain readable across restarts and are cleaned up when the session is deleted.
+/// Regular user files on disk keep their original path so tools know where they live.
+pub(crate) fn stage_attachments(files_dir: &Path, turn: TurnNumber, attachments: &[Attachment]) -> Vec<Attachment> {
+    let runtime_drafts = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|d| PathBuf::from(d).join("tasuke").join("drafts"));
+    let temp_drafts = std::env::temp_dir().join("tasuke-drafts");
+
+    attachments
+        .iter()
+        .enumerate()
+        .map(|(idx, att)| {
+            let is_transient = runtime_drafts.as_ref().is_some_and(|d| att.path.starts_with(d))
+                || att.path.starts_with(&temp_drafts);
+            if !is_transient {
+                return att.clone();
+            }
+            if std::fs::create_dir_all(files_dir).is_err() {
+                return att.clone();
+            }
+            let clean: String = att
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let clean = clean.trim_matches('.');
+            let clean = if clean.is_empty() { "attachment" } else { clean };
+            let dest = files_dir.join(format!("attach-t{}-{}-{clean}", turn.0, idx + 1));
+            if std::fs::copy(&att.path, &dest).is_ok() {
+                let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(att.bytes);
+                Attachment { path: dest, name: att.name.clone(), mime: att.mime.clone(), bytes }
+            } else {
+                att.clone()
+            }
+        })
+        .collect()
+}
+
 /// Every record that parses; a line cut off by a crash is skipped.
 fn read_records(path: &Path) -> io::Result<Vec<Record>> {
     let f = File::open(path)?;
@@ -486,7 +545,7 @@ mod tests {
         let a = Session::create(&dir).unwrap();
         let mut w = Writer::open(&a).unwrap();
         let t = TurnNumber(1);
-        w.append(&Record::User { turn: t, text: "My sound stopped working".into(), at: Timestamp(5) }).unwrap();
+        w.append(&Record::User { turn: t, text: "My sound stopped working".into(), attachments: vec![], at: Timestamp(5) }).unwrap();
         let call = ToolCall::RunAsRoot {
             command: "systemctl unmask pipewire.socket".into(),
             purpose: String::new(),
@@ -506,7 +565,7 @@ mod tests {
         .unwrap();
         let b = Session::create(&dir).unwrap();
         let mut w = Writer::open(&b).unwrap();
-        w.append(&Record::User { turn: t, text: "Set my time zone to Tokyo".into(), at: Timestamp(6) }).unwrap();
+        w.append(&Record::User { turn: t, text: "Set my time zone to Tokyo".into(), attachments: vec![], at: Timestamp(6) }).unwrap();
         let found = search(&dir, "sound pipewire", None, 1500);
         assert!(found.contains("asked: My sound stopped working"), "{found}");
         assert!(found.contains("changes made: Run as administrator systemctl unmask pipewire.socket"), "{found}");
@@ -524,8 +583,13 @@ mod tests {
         assert_eq!(s.title(), "");
         let mut w = Writer::open(&s).unwrap();
         let t = TurnNumber(1);
-        w.append(&Record::User { turn: t, text: "My sound stopped working after the update".into(), at: Timestamp(5) })
-            .unwrap();
+        w.append(&Record::User {
+            turn: t,
+            text: "My sound stopped working after the update".into(),
+            attachments: vec![],
+            at: Timestamp(5),
+        })
+        .unwrap();
         w.append(&Record::Message { message: Message::user("env\n\nMy sound stopped working") }).unwrap();
         w.append(&Record::Event { turn: t, event: Event::TextDelta { text: "Let me look.".into() } }).unwrap();
         w.append(&Record::Message { message: Message::assistant("Let me look.") }).unwrap();

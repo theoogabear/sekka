@@ -160,20 +160,43 @@ fn user_content(content: &Content) -> Vec<Value> {
     match content {
         Content::Text(t) if t.is_empty() => Vec::new(),
         Content::Text(t) => vec![json!({"type": "input_text", "text": t})],
-        Content::Parts(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                Part::Text { text } if text.is_empty() => None,
-                Part::Text { text } => Some(json!({"type": "input_text", "text": text})),
-                Part::Image { path } => Some(match std::fs::read(path) {
-                    Ok(bytes) => {
-                        let mime = crate::vision::media_type_for(&bytes, path);
-                        json!({"type": "input_image", "image_url": format!("data:{mime};base64,{}", base64(&bytes))})
+        Content::Parts(parts) => {
+            let mut out = Vec::new();
+            for p in parts {
+                match p {
+                    Part::Text { text } if text.is_empty() => {}
+                    Part::Text { text } => out.push(json!({"type": "input_text", "text": text})),
+                    Part::Image { path } => out.push(match std::fs::read(path) {
+                        Ok(bytes) => {
+                            let mime = crate::vision::media_type_for(&bytes, path);
+                            json!({"type": "input_image", "image_url": format!("data:{mime};base64,{}", base64(&bytes))})
+                        }
+                        Err(_) => json!({"type": "input_text", "text": "[an attached image that is no longer on disk]"}),
+                    }),
+                    Part::File { path, name, mime } => {
+                        if mime == "application/pdf"
+                            && let Ok(bytes) = std::fs::read(path)
+                            && bytes.len() <= crate::chat::INLINE_PDF_LIMIT
+                        {
+                            out.push(json!({
+                                "type": "input_file",
+                                "filename": name,
+                                "file_data": format!("data:application/pdf;base64,{}", base64(&bytes)),
+                            }));
+                            out.push(json!({
+                                "type": "input_text",
+                                "text": format!("[Attached PDF: {name} ({} bytes) at {}]", bytes.len(), path.display()),
+                            }));
+                        } else {
+                            let text =
+                                crate::chat::format_file_part_text(path, name, mime, crate::chat::INLINE_TEXT_LIMIT * 2);
+                            out.push(json!({"type": "input_text", "text": text}));
+                        }
                     }
-                    Err(_) => json!({"type": "input_text", "text": "[a screenshot that is no longer on disk]"}),
-                }),
-            })
-            .collect(),
+                }
+            }
+            out
+        }
     }
 }
 

@@ -276,14 +276,20 @@ pub struct SessionSummary {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "entry", rename_all = "snake_case")]
 pub enum TranscriptEntry {
-    User { turn: TurnNumber, text: String, at: Timestamp },
+    User {
+        turn: TurnNumber,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<tasuke_agent::Attachment>,
+        at: Timestamp,
+    },
     Event { turn: TurnNumber, event: Event },
 }
 
 impl From<Entry> for TranscriptEntry {
     fn from(value: Entry) -> TranscriptEntry {
         match value {
-            Entry::User { turn, text, at } => TranscriptEntry::User { turn, text, at },
+            Entry::User { turn, text, attachments, at } => TranscriptEntry::User { turn, text, attachments, at },
             Entry::Event { turn, event } => TranscriptEntry::Event { turn, event },
         }
     }

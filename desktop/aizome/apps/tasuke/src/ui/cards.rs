@@ -414,11 +414,17 @@ fn screenshot(app: &Tasuke, c: &Conversation, key: u64, t: &Tool) -> Element<Msg
             let size = img.size();
             let framed =
                 container(image(img.clone()).width(size.width).height(size.height)).border(Edge::Line).padding(1.0);
-            mouse_area(framed)
-                .on_press(Msg::OpenLink(format!("file://{}", path.display())))
+            let url = format!("file://{}", path.display());
+            let menu = Menu::new("Screenshot")
+                .item(MenuItem::new("Copy Image", Msg::CopyImage(path.clone())))
+                .item(MenuItem::new("Copy Path", Msg::Copy(path.display().to_string())))
+                .separator()
+                .item(MenuItem::new("Open", Msg::OpenLink(url.clone())));
+            let clickable = mouse_area(framed)
+                .on_press(Msg::OpenLink(url))
                 .cursor(Cursor::Pointer)
-                .tooltip("Open the screenshot")
-                .into()
+                .tooltip("Open the screenshot (right-click to copy)");
+            context_menu(clickable, menu).into()
         }
         Some(Thumb::Missing(why)) => text(why.clone()).size(12.0).role(Role::Text3).into(),
         _ => container(text("Loading the picture…").size(12.0).role(Role::Text3))

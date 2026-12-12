@@ -23,6 +23,7 @@ use tasuke_models::{
 };
 
 use crate::agent::{Decision, Event, Level};
+use crate::attachments::{self, Attachment, PasteOutcome, PreparedClip};
 use crate::fixture;
 use crate::models::{self, Install, Installs, Progress};
 use crate::script::Player;
@@ -110,6 +111,10 @@ pub struct Conversation {
     pub updated: Millis,
     pub transcript: Transcript,
     pub draft: EditorContent,
+    /// Photos and files staged to send with the next message.
+    pub draft_attachments: Vec<Attachment>,
+    /// Inline feedback when a paste/drop/attach skipped a folder or failed.
+    pub draft_notice: Option<String>,
     /// Where it was read to, for when it shows again.
     pub reading: Reading,
     /// Bumped by sending: the transcript goes to its end.
@@ -156,6 +161,8 @@ impl Conversation {
             updated: at,
             transcript: Transcript::new(),
             draft: EditorContent::new(""),
+            draft_attachments: Vec::new(),
+            draft_notice: None,
             reading: Reading::default(),
             sent: 0,
             open: HashSet::new(),
@@ -835,6 +842,20 @@ pub enum Msg {
     Show(Page),
     NewConversation,
     Edit(ConvId, EditorAction),
+    /// Paste from the system clipboard into `ConvId` (plain_text_only when true).
+    Paste(ConvId, bool),
+    /// Worker-thread result of reading the clipboard for `ConvId`.
+    PasteReady(ConvId, PasteOutcome),
+    /// Files or text dropped onto `ConvId`.
+    Drop(ConvId, aizome_kit::widgets::interact::Dropped),
+    /// Open Hako's file picker to attach photos or files to `ConvId`.
+    AttachPick(ConvId),
+    /// Paths returned by Hako's file picker.
+    AttachPicked(ConvId, Result<Vec<PathBuf>, String>),
+    /// Remove staged attachment at `usize` from `ConvId`'s composer.
+    AttachRemove(ConvId, usize),
+    /// Dismiss the composer's inline attachment/paste notice.
+    DismissDraftNotice(ConvId),
     Send(ConvId),
     /// A suggestion pressed: sent as written.
     Suggest(ConvId, String),
@@ -859,6 +880,11 @@ pub enum Msg {
     Thumb(PathBuf, Thumb),
     OpenLink(String),
     Copy(String),
+    /// Copy an image file to the system clipboard (prepared on a worker thread).
+    CopyImage(PathBuf),
+    CopyFile(PathBuf),
+    /// Worker-prepared multi-MIME clipboard payload ready to publish.
+    ClipboardPrepared(Result<PreparedClip, String>),
     /// The pointer came onto a suggestion, or left them.
     Hover(Option<&'static str>),
     /// Time to look at the model server again.
@@ -1838,14 +1864,32 @@ impl Tasuke {
 
     fn want_thumbs(&mut self, cx: &mut Cx<Msg>) {
         let mut paths: Vec<PathBuf> = std::mem::take(&mut self.wanted);
+        let mut push_path = |p: PathBuf| {
+            if !self.thumbs.contains_key(&p) && !paths.contains(&p) {
+                paths.push(p);
+            }
+        };
         for c in &self.conversations {
+            for att in &c.draft_attachments {
+                if att.is_image() {
+                    push_path(att.path.clone());
+                }
+            }
             for i in &c.transcript.items {
-                if let crate::transcript::Body::Tool(t) = &i.body
-                    && let Some(p) = t.output.as_ref().and_then(|o| o.image.clone())
-                    && !self.thumbs.contains_key(&p)
-                    && !paths.contains(&p)
-                {
-                    paths.push(p);
+                match &i.body {
+                    crate::transcript::Body::Tool(t) => {
+                        if let Some(p) = t.output.as_ref().and_then(|o| o.image.clone()) {
+                            push_path(p);
+                        }
+                    }
+                    crate::transcript::Body::User { attachments, .. } => {
+                        for att in attachments {
+                            if att.is_image() {
+                                push_path(att.path.clone());
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2157,9 +2201,9 @@ impl Tasuke {
         }
     }
 
-    fn send(&mut self, id: ConvId, text: String, cx: &mut Cx<Msg>) {
+    fn send(&mut self, id: ConvId, text: String, attachments: Vec<Attachment>, cx: &mut Cx<Msg>) {
         let text = text.trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() && attachments.is_empty() {
             return;
         }
         let now = self.now();
@@ -2175,14 +2219,28 @@ impl Tasuke {
                 return;
             }
             if c.title.is_empty() {
-                c.title = title_of(&text);
+                c.title = if !text.is_empty() {
+                    title_of(&text)
+                } else if let Some(first) = attachments.first() {
+                    let prefix = if first.is_image() { "Photo" } else { "Attached" };
+                    if attachments.len() == 1 {
+                        title_of(&format!("{prefix}: {}", first.name))
+                    } else {
+                        title_of(&format!("{prefix}: {} (+{} more)", first.name, attachments.len() - 1))
+                    }
+                } else {
+                    String::new()
+                };
             }
-            c.transcript.user(&text, now);
+            c.transcript.user_with_attachments(&text, attachments.clone(), now);
             c.draft = EditorContent::new("");
+            c.draft_attachments.clear();
+            c.draft_notice = None;
             c.sent += 1;
             c.updated = now;
             c.project.clone()
         };
+        self.want_thumbs(cx);
         if let Some(pid) = active_project {
             self.record_last_project(&pid);
         }
@@ -2225,7 +2283,7 @@ impl Tasuke {
                 self.schedule(id, cx);
             }
             #[cfg(feature = "live")]
-            Backend::Live(_) => crate::live::start(self, id, &text, cx),
+            Backend::Live(_) => crate::live::start(self, id, &text, &attachments, cx),
         }
     }
 
@@ -2444,6 +2502,9 @@ impl Program for Tasuke {
         let mut file = Menu::new("File")
             .item(MenuItem::new("New conversation", Msg::NewConversation).shortcut(Shortcut::cmd('N')));
         if let Some(id) = current {
+            file = file.item(
+                MenuItem::new("Attach Photos or Files…", Msg::AttachPick(id)).shortcut(Shortcut::cmd('O')),
+            );
             if !self.projects.is_empty() {
                 file = file.item(
                     MenuItem::new("Switch Project…", Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(id)))
@@ -2537,13 +2598,134 @@ impl Tasuke {
             Msg::Edit(id, action) => {
                 if let Some(c) = self.conversation_mut(id) {
                     c.draft.perform(action);
+                    c.draft_notice = None;
+                }
+            }
+            Msg::Paste(id, plain_only) => {
+                let read = cx.clipboard_read();
+                cx.spawn(move || Msg::PasteReady(id, attachments::read_clipboard_paste(&read, plain_only)));
+            }
+            Msg::PasteReady(id, outcome) => {
+                let mut need_thumbs = false;
+                if let Some(c) = self.conversation_mut(id) {
+                    match outcome {
+                        PasteOutcome::Text(text) => {
+                            c.draft.perform(EditorAction::Paste(text));
+                            c.draft_notice = None;
+                            cx.focus("composer");
+                        }
+                        PasteOutcome::Attachments { items, notice } => {
+                            for att in items {
+                                if !c.draft_attachments.iter().any(|existing| existing.path == att.path) {
+                                    if att.is_image() {
+                                        need_thumbs = true;
+                                    }
+                                    c.draft_attachments.push(att);
+                                }
+                            }
+                            c.draft_notice = notice;
+                            cx.focus("composer");
+                        }
+                        PasteOutcome::Error(err) => {
+                            c.draft_notice = Some(err);
+                        }
+                        PasteOutcome::Empty => {}
+                    }
+                }
+                if need_thumbs {
+                    self.want_thumbs(cx);
+                }
+            }
+            Msg::Drop(id, dropped) => {
+                let paths = attachments::parse_file_urls(&dropped.urls);
+                if !paths.is_empty() {
+                    cx.spawn(move || {
+                        let (items, notice) = attachments::attachments_from_paths(paths);
+                        if !items.is_empty() {
+                            Msg::PasteReady(id, PasteOutcome::Attachments { items, notice })
+                        } else if let Some(msg) = notice {
+                            Msg::PasteReady(id, PasteOutcome::Error(msg))
+                        } else {
+                            Msg::PasteReady(id, PasteOutcome::Empty)
+                        }
+                    });
+                } else if let Some(text) = dropped.text.filter(|t| !t.is_empty()) {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft.perform(EditorAction::Paste(text));
+                        c.draft_notice = None;
+                        cx.focus("composer");
+                    }
+                }
+            }
+            Msg::AttachPick(id) => {
+                let initial = self
+                    .conversation(id)
+                    .and_then(|c| c.project.as_deref())
+                    .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                    .and_then(|p| p.paths.first())
+                    .map(|p| PathBuf::from(&p.path));
+                match &self.backend {
+                    Backend::Fixture => {
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.draft_notice = Some("Attach photos or files by pasting (❖V) or dropping them here.".into());
+                        }
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        cx.spawn(move || {
+                            let res = crate::live::pick_files_with_hako(
+                                initial,
+                                "Attach photos or files",
+                                "Attach",
+                            );
+                            Msg::AttachPicked(id, res)
+                        });
+                    }
+                }
+            }
+            Msg::AttachPicked(id, res) => match res {
+                Ok(paths) if paths.is_empty() => {}
+                Ok(paths) => {
+                    cx.spawn(move || {
+                        let (items, notice) = attachments::attachments_from_paths(paths);
+                        if !items.is_empty() {
+                            Msg::PasteReady(id, PasteOutcome::Attachments { items, notice })
+                        } else if let Some(msg) = notice {
+                            Msg::PasteReady(id, PasteOutcome::Error(msg))
+                        } else {
+                            Msg::PasteReady(id, PasteOutcome::Empty)
+                        }
+                    });
+                }
+                Err(e) => {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft_notice = Some(e);
+                    }
+                }
+            },
+            Msg::AttachRemove(id, idx) => {
+                if let Some(c) = self.conversation_mut(id)
+                    && idx < c.draft_attachments.len()
+                {
+                    let removed = c.draft_attachments.remove(idx);
+                    if removed.staged {
+                        let _ = std::fs::remove_file(&removed.path);
+                    }
+                }
+            }
+            Msg::DismissDraftNotice(id) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.draft_notice = None;
                 }
             }
             Msg::Send(id) => {
-                let text = self.conversation(id).map(|c| c.draft.text()).unwrap_or_default();
-                self.send(id, text, cx);
+                let (text, atts) = self
+                    .conversation(id)
+                    .map(|c| (c.draft.text(), c.draft_attachments.clone()))
+                    .unwrap_or_default();
+                self.send(id, text, atts, cx);
             }
-            Msg::Suggest(id, text) => self.send(id, text, cx),
+            Msg::Suggest(id, text) => self.send(id, text, Vec::new(), cx),
             Msg::Stop(id) => {
                 let now = self.now();
                 let Some(c) = self.conversation_mut(id) else { return };
@@ -2568,7 +2750,10 @@ impl Tasuke {
                 }
             }
             Msg::Retry(id) => {
-                let Some(text) = self.conversation(id).and_then(|c| c.transcript.last_prompt()).map(str::to_owned)
+                let Some((text, atts)) = self
+                    .conversation(id)
+                    .and_then(|c| c.transcript.last_user())
+                    .map(|(t, a)| (t.to_owned(), a.to_vec()))
                 else {
                     return;
                 };
@@ -2591,7 +2776,7 @@ impl Tasuke {
                         self.schedule(id, cx);
                     }
                     #[cfg(feature = "live")]
-                    Backend::Live(_) => crate::live::start(self, id, &text, cx),
+                    Backend::Live(_) => crate::live::start(self, id, &text, &atts, cx),
                 }
             }
             Msg::Decide(id, call, decision) => {
@@ -2749,6 +2934,24 @@ impl Tasuke {
                 self.clear_daemon_turns(cx);
             }
             Msg::Copy(text) => cx.set_clipboard_text(&text),
+            Msg::CopyFile(path) => {
+                cx.spawn(move || Msg::ClipboardPrepared(attachments::prepare_file_clipboard(&path).map(PreparedClip)));
+            }
+            Msg::CopyImage(path) => {
+                cx.spawn(move || {
+                    Msg::ClipboardPrepared(attachments::prepare_image_clipboard(&path).map(PreparedClip))
+                });
+            }
+            Msg::ClipboardPrepared(res) => match res {
+                Ok(clip) => cx.set_prepared_clipboard(clip.0),
+                Err(e) => {
+                    if let Page::Conversation(id) = self.page
+                        && let Some(c) = self.conversation_mut(id)
+                    {
+                        c.draft_notice = Some(format!("Couldn't copy attachment: {e}"));
+                    }
+                }
+            },
             Msg::Tick => {
                 if !self.fixed_clock {
                     self.clock = Clock::system();

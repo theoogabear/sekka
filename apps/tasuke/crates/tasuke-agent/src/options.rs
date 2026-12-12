@@ -190,6 +190,8 @@ pub struct Options {
     pub vision_buffer: Option<Arc<VisionBuffer>>,
     /// Optional frame already captured in RAM when speech started.
     pub preflight_frame: Option<Arc<CapturedFrame>>,
+    /// Photos or other files attached by the person to this turn.
+    pub attachments: Vec<crate::chat::Attachment>,
     /// The OpenAI-compatible endpoint, ending in `/v1` (a cloud provider's
     /// API root for a cloud model).
     pub base_url: String,
@@ -270,6 +272,7 @@ impl Options {
             tts_output: false,
             vision_buffer: None,
             preflight_frame: None,
+            attachments: Vec::new(),
             base_url: base_url.into(),
             model: model.into(),
             api_key: None,

@@ -50,6 +50,7 @@ mod usage;
 pub mod vision;
 
 pub use agent::{Agent, TurnControl, TurnHandle};
+pub use chat::{Attachment, Part};
 pub use event::{
     Approval, Decision, Event, FinishReason, Level, MouseButton, ScreenPoint, ToolCall, ToolOutput, ToolStatus, Usage,
 };

@@ -829,8 +829,12 @@ fn wire_message(m: &Message, keep_reasoning: bool) -> Value {
                             let mime = crate::vision::media_type_for(&bytes, path);
                             json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{}", base64(&bytes))}})
                         }
-                        Err(_) => json!({"type": "text", "text": "[a screenshot that is no longer on disk]"}),
+                        Err(_) => json!({"type": "text", "text": "[an attached image that is no longer on disk]"}),
                     },
+                    Part::File { path, name, mime } => {
+                        let text = crate::chat::format_file_part_text(path, name, mime, crate::chat::INLINE_TEXT_LIMIT);
+                        json!({"type": "text", "text": text})
+                    }
                 })
                 .collect(),
         ),

@@ -11,10 +11,12 @@ use super::READING;
 use super::cards;
 use super::projects::{branch_badge, compact_path, selector_trigger};
 use crate::app::{ConvId, Conversation, ModelState, Msg, Page, ProjectPickerTarget, Tasuke};
+use crate::attachments::{self, Attachment};
 use crate::fold::{self, Row};
 use crate::markdown::view::{self as md, Look};
+use crate::thumb::Thumb;
 use crate::transcript::Body;
-use crate::widgets::composer::composer;
+use crate::widgets::composer::{composer, paste_catch};
 use crate::widgets::follow::follow_scroll;
 use crate::widgets::prose::prose;
 
@@ -26,8 +28,9 @@ pub(crate) fn look(role: Role, size: f64) -> Look<Msg> {
 }
 
 pub fn view(app: &Tasuke, c: &Conversation) -> Element<Msg> {
+    let id = c.id;
     let body = if c.is_empty() { home(app, c) } else { transcript(app, c) };
-    if let Some(pbar) = project_bar(app, c) {
+    let content: Element<Msg> = if let Some(pbar) = project_bar(app, c) {
         column![pbar, container(body).width(Fill).height(Fill), composer_bar(app, c)]
             .width(Fill)
             .height(Fill)
@@ -37,7 +40,9 @@ pub fn view(app: &Tasuke, c: &Conversation) -> Element<Msg> {
             .width(Fill)
             .height(Fill)
             .into()
-    }
+    };
+    let droppable = mouse_area(content).on_drop(move |d| Msg::Drop(id, d)).width(Fill).height(Fill);
+    paste_catch(droppable, move |plain| Msg::Paste(id, plain))
 }
 
 fn project_bar(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> {
@@ -328,16 +333,24 @@ fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<Msg>) -
     let items = &c.transcript.items;
     let item = &items[index];
     match &item.body {
-        Body::User { text, .. } => {
-            container(
-                prose([(Span::new(text.clone()).weight(600.0), None)])
-                    .font(FontSpec::ui(ANSWER))
-                    .line_height(1.4),
-            )
-            .edges(Edge::Line2, Sides::LEFT)
-            .padding([2.0, 0.0, 2.0, 12.0])
-            .width(Fill)
-            .into()
+        Body::User { text, attachments, .. } => {
+            let mut parts: Vec<Element<Msg>> = Vec::new();
+            if !text.is_empty() {
+                parts.push(
+                    prose([(Span::new(text.clone()).weight(600.0), None)])
+                        .font(FontSpec::ui(ANSWER))
+                        .line_height(1.4)
+                        .into(),
+                );
+            }
+            if !attachments.is_empty() {
+                parts.push(sent_attachments_view(app, attachments));
+            }
+            container(column_of(parts).spacing(8.0).width(Fill))
+                .edges(Edge::Line2, Sides::LEFT)
+                .padding([2.0, 0.0, 2.0, 12.0])
+                .width(Fill)
+                .into()
         }
         // Copy is offered on a turn's last answer, once the turn is over:
         // what the model says between steps is narration.
@@ -447,10 +460,180 @@ fn voice_target_control(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> 
     }
 }
 
+fn compact_name(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let cut: String = name.chars().take(keep).collect();
+    format!("{cut}…")
+}
+
+/// Photos and file chips rendered inside a sent user message in the transcript.
+fn sent_attachments_view(app: &Tasuke, items: &[Attachment]) -> Element<Msg> {
+    let mut rows: Vec<Element<Msg>> = Vec::new();
+    for chunk in items.chunks(3) {
+        let mut cells: Vec<Element<Msg>> = Vec::new();
+        for att in chunk {
+            let url = format!("file://{}", att.path.display());
+            let path_str = att.path.display().to_string();
+            if att.is_image() {
+                let preview: Element<Msg> = match app.thumb(&att.path) {
+                    Some(Thumb::Ready(img)) => {
+                        let s = img.size();
+                        let scale = (180.0 / s.width.max(1.0)).min(140.0 / s.height.max(1.0)).min(1.0);
+                        let w = (s.width * scale).max(40.0).round();
+                        let h = (s.height * scale).max(30.0).round();
+                        container(image(img.clone()).width(w).height(h)).border(Edge::Line).padding(1.0).into()
+                    }
+                    Some(Thumb::Missing(_)) => container(
+                        row![
+                            icon(Icon::FileImage).size(14.0).role(Role::Text3),
+                            text(compact_name(&att.name, 26)).size(12.0).role(Role::Text2),
+                        ]
+                        .spacing(6.0)
+                        .align(Align::Center),
+                    )
+                    .padding([6.0, 10.0])
+                    .fill(Tone::Sunk)
+                    .border(Edge::Line)
+                    .into(),
+                    _ => container(
+                        row![
+                            icon(Icon::FileImage).size(14.0).role(Role::Text3),
+                            text(compact_name(&att.name, 26)).size(12.0).role(Role::Text3),
+                        ]
+                        .spacing(6.0)
+                        .align(Align::Center),
+                    )
+                    .padding([6.0, 10.0])
+                    .fill(Tone::Sunk)
+                    .border(Edge::Line)
+                    .into(),
+                };
+                let menu = Menu::new("Image")
+                    .item(MenuItem::new("Copy File", Msg::CopyFile(att.path.clone())))
+                    .item(MenuItem::new("Copy Image", Msg::CopyImage(att.path.clone())))
+                    .item(MenuItem::new("Copy Path", Msg::Copy(path_str)))
+                    .separator()
+                    .item(MenuItem::new("Open", Msg::OpenLink(url.clone())));
+                let clickable = mouse_area(preview)
+                    .on_press(Msg::OpenLink(url))
+                    .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
+                    .tooltip(format!("{} · {} (right-click to copy)", att.name, attachments::format_bytes(att.bytes)));
+                cells.push(context_menu(clickable, menu).into());
+            } else {
+                let chip = container(
+                    row![
+                        icon(attachments::icon_for(&att.mime, &att.name)).size(14.0).role(Role::Accent),
+                        text(compact_name(&att.name, 28)).size(12.0).weight(550.0),
+                        text(attachments::format_bytes(att.bytes)).size(11.0).role(Role::Text3),
+                    ]
+                    .spacing(6.0)
+                    .align(Align::Center),
+                )
+                .padding([5.0, 10.0])
+                .fill(Tone::Sunk)
+                .border(Edge::Line);
+                let menu = Menu::new("Attachment")
+                    .item(MenuItem::new("Copy File", Msg::CopyFile(att.path.clone())))
+                    .item(MenuItem::new("Open", Msg::OpenLink(url.clone())))
+                    .item(MenuItem::new("Copy Path", Msg::Copy(path_str)));
+                let clickable = mouse_area(chip)
+                    .on_press(Msg::OpenLink(url))
+                    .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
+                    .tooltip(format!("{} ({})", att.path.display(), att.mime));
+                cells.push(context_menu(clickable, menu).into());
+            }
+        }
+        rows.push(row_of(cells).spacing(8.0).align(Align::End).into());
+    }
+    column_of(rows).spacing(8.0).width(Fill).into()
+}
+
+/// Staged photos and files shown above the composer text field before sending.
+fn draft_attachments_strip(app: &Tasuke, id: ConvId, items: &[Attachment]) -> Element<Msg> {
+    let mut rows: Vec<Element<Msg>> = Vec::new();
+    for (row_idx, chunk) in items.chunks(3).enumerate() {
+        let mut cells: Vec<Element<Msg>> = Vec::new();
+        for (offset, att) in chunk.iter().enumerate() {
+            let idx = row_idx * 3 + offset;
+            let url = format!("file://{}", att.path.display());
+            let path_str = att.path.display().to_string();
+            let remove = icon_button(Icon::X)
+                .on_press(Msg::AttachRemove(id, idx))
+                .tooltip("Remove attachment");
+            let card: Element<Msg> = if att.is_image() {
+                let thumb_el: Element<Msg> = match app.thumb(&att.path) {
+                    Some(Thumb::Ready(img)) => {
+                        let s = img.size();
+                        let scale = (44.0 / s.width.max(1.0)).min(34.0 / s.height.max(1.0)).min(1.0);
+                        let w = (s.width * scale).max(20.0).round();
+                        let h = (s.height * scale).max(20.0).round();
+                        container(image(img.clone()).width(w).height(h)).border(Edge::Line).into()
+                    }
+                    _ => icon(Icon::FileImage).size(16.0).role(Role::Accent).into(),
+                };
+                let label_col = column![
+                    text(compact_name(&att.name, 20)).size(11.5).weight(550.0),
+                    text(attachments::format_bytes(att.bytes)).size(10.5).role(Role::Text3),
+                ]
+                .spacing(1.0);
+                let body = mouse_area(row![thumb_el, label_col].spacing(8.0).align(Align::Center))
+                    .on_press(Msg::OpenLink(url.clone()))
+                    .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
+                    .tooltip(format!("{} · {}", att.name, attachments::format_bytes(att.bytes)));
+                let menu = Menu::new("Photo")
+                    .item(MenuItem::new("Copy File", Msg::CopyFile(att.path.clone())))
+                    .item(MenuItem::new("Copy Image", Msg::CopyImage(att.path.clone())))
+                    .item(MenuItem::new("Open", Msg::OpenLink(url)))
+                    .separator()
+                    .item(MenuItem::new("Remove", Msg::AttachRemove(id, idx)));
+                container(row![context_menu(body, menu), remove].spacing(4.0).align(Align::Center))
+                    .padding([4.0, 4.0, 4.0, 6.0])
+                    .fill(Tone::Sunk)
+                    .border(Edge::Line)
+                    .into()
+            } else {
+                let label_col = column![
+                    text(compact_name(&att.name, 22)).size(11.5).weight(550.0),
+                    text(attachments::format_bytes(att.bytes)).size(10.5).role(Role::Text3),
+                ]
+                .spacing(1.0);
+                let body = mouse_area(
+                    row![icon(attachments::icon_for(&att.mime, &att.name)).size(15.0).role(Role::Accent), label_col]
+                        .spacing(7.0)
+                        .align(Align::Center),
+                )
+                .on_press(Msg::OpenLink(url.clone()))
+                .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
+                .tooltip(format!("{} ({})", att.path.display(), att.mime));
+                let menu = Menu::new("Attachment")
+                    .item(MenuItem::new("Copy File", Msg::CopyFile(att.path.clone())))
+                    .item(MenuItem::new("Open", Msg::OpenLink(url)))
+                    .item(MenuItem::new("Copy Path", Msg::Copy(path_str)))
+                    .separator()
+                    .item(MenuItem::new("Remove", Msg::AttachRemove(id, idx)));
+                container(row![context_menu(body, menu), remove].spacing(4.0).align(Align::Center))
+                    .padding([4.0, 4.0, 4.0, 8.0])
+                    .fill(Tone::Sunk)
+                    .border(Edge::Line)
+                    .into()
+            };
+            cells.push(card.key(("draft-att", idx)));
+        }
+        rows.push(row_of(cells).spacing(6.0).align(Align::Center).into());
+    }
+    container(column_of(rows).spacing(6.0).width(Fill))
+        .padding([10.0, 12.0, 2.0, 12.0])
+        .width(Fill)
+        .into()
+}
+
 fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let id = c.id;
     let busy = c.is_busy();
-    let has_text = !c.draft.text().trim().is_empty();
+    let has_content = !c.draft.text().trim().is_empty() || !c.draft_attachments.is_empty();
     let placeholder = if c.is_empty() { "Ask anything, or describe what's wrong…" } else { "Reply…" };
     let field = composer(&c.draft)
         .placeholder(placeholder)
@@ -458,13 +641,19 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         .lines(2, 10)
         .padding(14.0, 12.0)
         .on_action(move |a| Msg::Edit(id, a))
-        .on_send((!busy && has_text).then_some(Msg::Send(id)))
+        .on_paste(move |plain| Msg::Paste(id, plain))
+        .on_attach(Some(Msg::AttachPick(id)))
+        .on_send((!busy && has_content).then_some(Msg::Send(id)))
         .accessible_label("Message");
     let action: Element<Msg> = if busy {
         button("Stop").icon(Icon::Square).on_press(Msg::Stop(id)).tooltip("Stop this turn (❖.)").into()
     } else {
-        button("Send").icon(Icon::ArrowUp).primary().enabled(has_text).on_press(Msg::Send(id)).into()
+        button("Send").icon(Icon::ArrowUp).primary().enabled(has_content).on_press(Msg::Send(id)).into()
     };
+    let attach_btn = icon_button(Icon::FilePlus)
+        .on_press(Msg::AttachPick(id))
+        .tooltip("Attach photos or files… (❖O, or paste with ❖V)")
+        .id("attach-files");
     let cmd_mode = if !c.act {
         0
     } else {
@@ -495,9 +684,9 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
             .selected(c.clipboard)
             .on_press(Msg::Clipboard(id, !c.clipboard)),
         if c.clipboard {
-            "Reads clipboard text (click to turn off)"
+            "Reads clipboard text or images (click to turn off)"
         } else {
-            "Let Tasuke read clipboard text"
+            "Let Tasuke read clipboard text or images"
         },
     );
     let desktop_chip = tooltip(
@@ -512,12 +701,34 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
             "Let Tasuke use mouse and keys"
         },
     );
-    let controls = row![mode_switch, screen_chip, clipboard_chip, desktop_chip, spacer(), action]
+    let controls = row![mode_switch, screen_chip, clipboard_chip, desktop_chip, spacer(), attach_btn, action]
         .spacing(6.0)
         .align(Align::Center)
         .padding([2.0, 10.0, 10.0, 14.0]);
     let field: Element<Msg> = Element::from(field).id("composer");
-    let boxed = container(column![field, controls].width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill);
+    let mut box_items: Vec<Element<Msg>> = Vec::new();
+    if !c.draft_attachments.is_empty() {
+        box_items.push(draft_attachments_strip(app, id, &c.draft_attachments));
+    }
+    box_items.push(field);
+    if let Some(notice) = &c.draft_notice {
+        box_items.push(
+            container(
+                row![
+                    icon(Icon::Info).size(12.5).role(Role::Warning),
+                    text(notice.clone()).size(11.5).role(Role::Text2).wrap().width(Fill),
+                    icon_button(Icon::X).on_press(Msg::DismissDraftNotice(id)).tooltip("Dismiss"),
+                ]
+                .spacing(6.0)
+                .align(Align::Center),
+            )
+            .padding([0.0, 10.0, 4.0, 14.0])
+            .width(Fill)
+            .into(),
+        );
+    }
+    box_items.push(controls.into());
+    let boxed = container(column_of(box_items).width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill);
     let mut under_items: Vec<Element<Msg>> = vec![chip(app), spacer().into()];
     if let Some(voice_ctl) = voice_target_control(app, c) {
         under_items.push(voice_ctl);

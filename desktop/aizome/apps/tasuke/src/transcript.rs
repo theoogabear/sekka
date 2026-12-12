@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::agent::{Approval, Described, Event, FinishReason, Level, Outcome, ToolCall, ToolOutput};
 use crate::approval::Gate;
+use crate::attachments::Attachment;
 use crate::markdown::{self, Doc};
 
 /// Milliseconds since the Unix epoch.
@@ -28,6 +29,7 @@ pub struct Item {
 pub enum Body {
     User {
         text: String,
+        attachments: Vec<Attachment>,
         at: Millis,
     },
     Answer(Answer),
@@ -167,9 +169,14 @@ impl Transcript {
 
     /// The person's message, as it's sent.
     pub fn user(&mut self, text: &str, at: Millis) {
+        self.user_with_attachments(text, Vec::new(), at);
+    }
+
+    /// The person's message with optional photo/file attachments.
+    pub fn user_with_attachments(&mut self, text: &str, attachments: Vec<Attachment>, at: Millis) {
         self.end_reasoning(at);
         self.close_answer();
-        self.push(Body::User { text: text.to_owned(), at });
+        self.push(Body::User { text: text.to_owned(), attachments, at });
         self.revision += 1;
     }
 
@@ -177,6 +184,14 @@ impl Transcript {
     pub fn last_prompt(&self) -> Option<&str> {
         self.items.iter().rev().find_map(|i| match &i.body {
             Body::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The person's last message and its attachments: what Retry sends again.
+    pub fn last_user(&self) -> Option<(&str, &[Attachment])> {
+        self.items.iter().rev().find_map(|i| match &i.body {
+            Body::User { text, attachments, .. } => Some((text.as_str(), attachments.as_slice())),
             _ => None,
         })
     }

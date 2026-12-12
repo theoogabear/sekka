@@ -205,12 +205,35 @@ pub(crate) fn run(spec: WrapperSpec, session: &Session, text: &str, options: Opt
         }
     };
     let mut out = AcpOut { ctl, writer, turn, pending: None };
-    out.record(&Record::User { turn, text: text.to_owned(), at: Timestamp::now() });
+    let attachments = crate::session::stage_attachments(&session.files_dir(), turn, &options.attachments);
+    let mut options = options;
+    options.attachments = attachments.clone();
+    out.record(&Record::User { turn, text: text.to_owned(), attachments: attachments.clone(), at: Timestamp::now() });
     out.send(Event::TurnStarted { turn });
 
     let (reason, assistant_text) = run_inner(spec, session, text, &options, ctl, &mut out);
     if !assistant_text.trim().is_empty() {
-        out.record(&Record::Message { message: Message::user(text.to_owned()) });
+        let user_msg = if attachments.is_empty() {
+            Message::user(text.to_owned())
+        } else {
+            let mut parts = Vec::new();
+            if !text.is_empty() {
+                parts.push(crate::chat::Part::Text { text: text.to_owned() });
+            }
+            for att in &attachments {
+                if att.is_image() {
+                    parts.push(crate::chat::Part::Image { path: att.path.clone() });
+                } else {
+                    parts.push(crate::chat::Part::File {
+                        path: att.path.clone(),
+                        name: att.name.clone(),
+                        mime: att.mime.clone(),
+                    });
+                }
+            }
+            Message::new(crate::chat::Role::User, crate::chat::Content::Parts(parts))
+        };
+        out.record(&Record::Message { message: user_msg });
         out.record(&Record::Message { message: Message::assistant(assistant_text) });
     }
     out.finish(reason, Usage::default());
@@ -404,8 +427,49 @@ fn run_inner(
         }
     }
 
-    // 4. Build prompt content blocks (text + optional read-only vision frame).
-    let mut prompt_blocks = vec![json!({"type": "text", "text": text})];
+    // 4. Build prompt content blocks (text + user attachments + optional read-only vision frame).
+    let mut prompt_blocks: Vec<Value> = Vec::new();
+    let base_text = if text.trim().is_empty() && !options.attachments.is_empty() {
+        "See the attached file(s)."
+    } else {
+        text
+    };
+    prompt_blocks.push(json!({"type": "text", "text": base_text}));
+    for att in &options.attachments {
+        if att.is_image() {
+            match std::fs::read(&att.path) {
+                Ok(bytes) => {
+                    let mime = crate::vision::media_type_for(&bytes, &att.path);
+                    prompt_blocks.push(json!({
+                        "type": "text",
+                        "text": format!("[Attached image: {} ({}, {} bytes) at {}]", att.name, mime, bytes.len(), att.path.display()),
+                    }));
+                    prompt_blocks.push(json!({
+                        "type": "image",
+                        "data": crate::llm::base64(&bytes),
+                        "mimeType": mime,
+                    }));
+                }
+                Err(_) => {
+                    prompt_blocks.push(json!({
+                        "type": "text",
+                        "text": format!("[Attached image {} is no longer on disk at {}]", att.name, att.path.display()),
+                    }));
+                }
+            }
+        } else {
+            let formatted = crate::chat::format_file_part_text(
+                &att.path,
+                &att.name,
+                &att.mime,
+                crate::chat::INLINE_TEXT_LIMIT,
+            );
+            prompt_blocks.push(json!({
+                "type": "text",
+                "text": formatted,
+            }));
+        }
+    }
     if options.screen_vision
         && options.vision
         && options.vision_policy != crate::vision::VisionPolicy::Off

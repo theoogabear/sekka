@@ -1162,7 +1162,7 @@ pub(crate) fn execute(
             Err(e) => Outcome::text(ToolOutput::failed(e.to_string())),
         },
         ToolCall::ReadClipboard { offset, max_chars } => {
-            Outcome::text(read_clipboard(o, *offset, *max_chars, cancel))
+            read_clipboard(o, desktop.shots_dir(), *offset, *max_chars, cancel)
         }
         ToolCall::Screenshot | ToolCall::UiElements | ToolCall::ListWindows => {
             let obs = desktop.observe();
@@ -1268,6 +1268,7 @@ fn after_action(desktop: &mut Desktop<'_>, done: Result<String, String>) -> Outc
 const CLIPBOARD_DEFAULT_CHARS: usize = 32_000;
 const CLIPBOARD_MAX_CHARS: usize = 128_000;
 const CLIPBOARD_RAW_CAP_BYTES: usize = 2 * 1024 * 1024;
+const CLIPBOARD_IMAGE_CAP_BYTES: usize = 16 * 1024 * 1024;
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct CmdRaw {
@@ -1283,6 +1284,16 @@ fn run_clipboard_cmd(
     prefix: &[String],
     program: &str,
     args: &[&str],
+    cancel: &AtomicBool,
+) -> Result<CmdRaw, std::io::Error> {
+    run_clipboard_cmd_capped(prefix, program, args, CLIPBOARD_RAW_CAP_BYTES, cancel)
+}
+
+fn run_clipboard_cmd_capped(
+    prefix: &[String],
+    program: &str,
+    args: &[&str],
+    cap_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<CmdRaw, std::io::Error> {
     use std::io::Read;
@@ -1308,7 +1319,7 @@ fn run_clipboard_cmd(
                 if n == 0 {
                     break;
                 }
-                let room = CLIPBOARD_RAW_CAP_BYTES.saturating_sub(buf.len());
+                let room = cap_bytes.saturating_sub(buf.len());
                 if room > 0 {
                     buf.extend_from_slice(&chunk[..n.min(room)]);
                 }
@@ -1410,15 +1421,34 @@ fn paginate_clipboard_text(text: &str, offset: Option<usize>, max_chars: Option<
     }
 }
 
-fn read_clipboard(o: &Options, offset: Option<usize>, max_chars: Option<usize>, cancel: &AtomicBool) -> ToolOutput {
+/// Choose the best supported image MIME type from `wl-paste --list-types`.
+fn select_clipboard_image_mime(types: &[String]) -> Option<String> {
+    let preferred = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+    for want in preferred {
+        if let Some(found) = types.iter().find(|t| t.trim().eq_ignore_ascii_case(want)) {
+            return Some(found.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn read_clipboard(
+    o: &Options,
+    files_dir: &Path,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+    cancel: &AtomicBool,
+) -> Outcome {
     if !o.clipboard {
-        return ToolOutput::with_status(ToolStatus::Refused, "Clipboard access is off.");
+        return Outcome::text(ToolOutput::with_status(ToolStatus::Refused, "Clipboard access is off."));
     }
 
     // 1. Wayland (`wl-paste`), the native Sekka/Aizome path.
     match run_clipboard_cmd(&o.user_command_prefix, "wl-paste", &["--list-types"], cancel) {
-        Ok(list) if list.cancelled => return ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"),
-        Ok(list) if list.timed_out => return ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out"),
+        Ok(list) if list.cancelled => return Outcome::text(ToolOutput::with_status(ToolStatus::Cancelled, "cancelled")),
+        Ok(list) if list.timed_out => {
+            return Outcome::text(ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out"));
+        }
         Ok(list) => {
             let stderr_low = list.stderr.to_ascii_lowercase();
             if list.exit_code == Some(0) {
@@ -1429,69 +1459,122 @@ fn read_clipboard(o: &Options, offset: Option<usize>, max_chars: Option<usize>, 
                     .map(str::to_owned)
                     .collect();
                 if types.is_empty() {
-                    return ToolOutput::done("The clipboard is empty.");
+                    return Outcome::text(ToolOutput::done("The clipboard is empty."));
                 }
-                let Some(mime) = select_clipboard_text_mime(&types) else {
-                    let preview: Vec<&str> = types.iter().take(6).map(String::as_str).collect();
-                    return ToolOutput::done(format!(
-                        "The clipboard currently holds non-text data ({}), not text.",
-                        preview.join(", ")
-                    ));
-                };
-                match run_clipboard_cmd(
-                    &o.user_command_prefix,
-                    "wl-paste",
-                    &["--no-newline", "--type", &mime],
-                    cancel,
-                ) {
-                    Ok(res) if res.cancelled => return ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"),
-                    Ok(res) if res.timed_out => {
-                        return ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out");
-                    }
-                    Ok(res) if res.exit_code == Some(0) => {
-                        let text = String::from_utf8_lossy(&res.stdout);
-                        return paginate_clipboard_text(&text, offset, max_chars, res.truncated);
-                    }
-                    Ok(res) => {
-                        let msg = res.stderr.trim();
-                        if msg.to_ascii_lowercase().contains("nothing is copied")
-                            || msg.to_ascii_lowercase().contains("no selection")
-                        {
-                            return ToolOutput::done("The clipboard is empty.");
+                if let Some(mime) = select_clipboard_text_mime(&types) {
+                    match run_clipboard_cmd(
+                        &o.user_command_prefix,
+                        "wl-paste",
+                        &["--no-newline", "--type", &mime],
+                        cancel,
+                    ) {
+                        Ok(res) if res.cancelled => {
+                            return Outcome::text(ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"));
                         }
-                        return ToolOutput::failed(if msg.is_empty() {
-                            "wl-paste failed to read clipboard".into()
-                        } else {
-                            format!("wl-paste failed: {msg}")
-                        });
+                        Ok(res) if res.timed_out => {
+                            return Outcome::text(ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out"));
+                        }
+                        Ok(res) if res.exit_code == Some(0) => {
+                            let text = String::from_utf8_lossy(&res.stdout);
+                            return Outcome::text(paginate_clipboard_text(&text, offset, max_chars, res.truncated));
+                        }
+                        Ok(res) => {
+                            let msg = res.stderr.trim();
+                            if msg.to_ascii_lowercase().contains("nothing is copied")
+                                || msg.to_ascii_lowercase().contains("no selection")
+                            {
+                                return Outcome::text(ToolOutput::done("The clipboard is empty."));
+                            }
+                            return Outcome::text(ToolOutput::failed(if msg.is_empty() {
+                                "wl-paste failed to read clipboard".into()
+                            } else {
+                                format!("wl-paste failed: {msg}")
+                            }));
+                        }
+                        Err(e) => return Outcome::text(ToolOutput::failed(format!("couldn't run wl-paste: {e}"))),
                     }
-                    Err(e) => return ToolOutput::failed(format!("couldn't run wl-paste: {e}")),
                 }
+                if let Some(img_mime) = select_clipboard_image_mime(&types) {
+                    match run_clipboard_cmd_capped(
+                        &o.user_command_prefix,
+                        "wl-paste",
+                        &["--type", &img_mime],
+                        CLIPBOARD_IMAGE_CAP_BYTES,
+                        cancel,
+                    ) {
+                        Ok(res) if res.cancelled => {
+                            return Outcome::text(ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"));
+                        }
+                        Ok(res) if res.timed_out => {
+                            return Outcome::text(ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out"));
+                        }
+                        Ok(res) if res.exit_code == Some(0) && !res.stdout.is_empty() && !res.truncated => {
+                            let ext = match img_mime.to_ascii_lowercase().as_str() {
+                                "image/jpeg" => "jpg",
+                                "image/webp" => "webp",
+                                "image/gif" => "gif",
+                                _ => "png",
+                            };
+                            let _ = std::fs::create_dir_all(files_dir);
+                            let path = files_dir.join(format!("clipboard-{}.{ext}", crate::ids::random_hex(4)));
+                            if let Err(e) = std::fs::write(&path, &res.stdout) {
+                                return Outcome::text(ToolOutput::failed(format!(
+                                    "couldn't save clipboard image: {e}"
+                                )));
+                            }
+                            let msg = format!(
+                                "Clipboard image ({img_mime}, {} bytes) saved to {}.",
+                                res.stdout.len(),
+                                path.display()
+                            );
+                            let mut output = ToolOutput::done(msg.clone());
+                            output.image = Some(path.clone());
+                            return Outcome {
+                                output,
+                                for_model: msg,
+                                image: o.vision.then_some(path),
+                                memory_changed: false,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                let preview: Vec<&str> = types.iter().take(6).map(String::as_str).collect();
+                return Outcome::text(ToolOutput::done(format!(
+                    "The clipboard currently holds non-text data ({}), not text.",
+                    preview.join(", ")
+                )));
             } else if stderr_low.contains("nothing is copied") || stderr_low.contains("no selection") {
-                return ToolOutput::done("The clipboard is empty.");
+                return Outcome::text(ToolOutput::done("The clipboard is empty."));
             } else if !stderr_low.contains("wayland") && !stderr_low.contains("display") {
-                return ToolOutput::failed(format!("wl-paste failed: {}", list.stderr.trim()));
+                return Outcome::text(ToolOutput::failed(format!("wl-paste failed: {}", list.stderr.trim())));
             }
             // Otherwise fall through to X11 fallback if Wayland display wasn't reachable.
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return ToolOutput::failed(format!("couldn't run wl-paste: {e}")),
+        Err(e) => return Outcome::text(ToolOutput::failed(format!("couldn't run wl-paste: {e}"))),
     }
 
     // 2. X11 fallback (`xclip` / `xsel`) for non-Wayland environments.
     for (prog, args) in [("xclip", &["-o", "-selection", "clipboard"][..]), ("xsel", &["-ob"][..])] {
         match run_clipboard_cmd(&o.user_command_prefix, prog, args, cancel) {
-            Ok(res) if res.cancelled => return ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"),
-            Ok(res) if res.timed_out => return ToolOutput::with_status(ToolStatus::TimedOut, format!("{prog} timed out")),
+            Ok(res) if res.cancelled => {
+                return Outcome::text(ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"));
+            }
+            Ok(res) if res.timed_out => {
+                return Outcome::text(ToolOutput::with_status(ToolStatus::TimedOut, format!("{prog} timed out")));
+            }
             Ok(res) if res.exit_code == Some(0) => {
                 let text = String::from_utf8_lossy(&res.stdout);
-                return paginate_clipboard_text(&text, offset, max_chars, res.truncated);
+                return Outcome::text(paginate_clipboard_text(&text, offset, max_chars, res.truncated));
             }
             Ok(_) | Err(_) => continue,
         }
     }
 
-    ToolOutput::failed("couldn't read the clipboard: wl-paste (Wayland) is unavailable or not connected to a display")
+    Outcome::text(ToolOutput::failed(
+        "couldn't read the clipboard: wl-paste (Wayland) is unavailable or not connected to a display",
+    ))
 }
 
 /// Through tasuke-helper: pkexec asks for the password, or directly when

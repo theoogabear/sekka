@@ -343,9 +343,10 @@ pub fn replay_inner(entries: Vec<agent::Entry>, at: Millis, still_running: bool)
     };
     for entry in entries {
         match entry {
-            agent::Entry::User { text, at: when, .. } => {
+            agent::Entry::User { text, attachments, at: when, .. } => {
                 flush(&mut t, &mut pending);
-                t.user(&text, millis(when));
+                let items = attachments.into_iter().map(crate::attachments::Attachment::from_agent).collect();
+                t.user_with_attachments(&text, items, millis(when));
             }
             agent::Entry::Event { event, .. } => match (map(event), pending.as_mut()) {
                 (Event::TextDelta { text }, Some(Event::TextDelta { text: so_far })) => so_far.push_str(&text),
@@ -872,12 +873,49 @@ pub fn measure(
     });
 }
 
-/// Start a turn of `id` with `text`.
-pub fn start(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
+/// Apply catalog capabilities (vision, coords, reasoning, sampling) for a local model.
+fn apply_catalog_options(options: &mut agent::Options, catalog: &tasuke_models::Catalog) {
+    if options.provider.is_some() {
+        return;
+    }
+    let Some(entry) = catalog.get(&tasuke_models::ModelId::new(options.model.clone())) else {
+        return;
+    };
+    options.vision = entry.vision.is_some();
+    if let Some(v) = entry.vision {
+        options.coords = match v.coords {
+            tasuke_models::Coords::Pixel => agent::Coords::Pixel,
+            tasuke_models::Coords::Norm1000 => agent::Coords::Norm1000,
+            tasuke_models::Coords::Norm1 => agent::Coords::Norm1,
+        };
+    }
+    options.keep_reasoning |= entry.keep_reasoning;
+    for (k, v) in &entry.sampling {
+        if let Ok(j) = serde_json::to_value(v) {
+            options.request_params.entry(k.clone()).or_insert(j);
+        }
+    }
+    if !entry.template_kwargs.is_empty()
+        && !options.request_params.contains_key("chat_template_kwargs")
+        && let Ok(j) = serde_json::to_value(&entry.template_kwargs)
+    {
+        options.request_params.insert("chat_template_kwargs".into(), j);
+    }
+}
+
+/// Start a turn of `id` with `text` and optional `attachments`.
+pub fn start(
+    t: &mut Tasuke,
+    id: ConvId,
+    text: &str,
+    attachments: &[crate::attachments::Attachment],
+    cx: &mut Cx<Msg>,
+) {
     let Backend::Live(env) = &t.backend else { return };
     let stream = t.stream().cloned();
     let data = env.data.clone();
     let tools_cfg = t.tools_panel.config.clone();
+    let catalog = t.models.catalog.clone();
     let Some(c) = t.conversation_mut(id) else { return };
     if c.session.is_none() {
         match agent::Session::create_in_project(&data, c.project.as_deref()) {
@@ -893,6 +931,7 @@ pub fn start(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
     }
     let Some(session) = &c.session else { return };
     let mut options = agent::Options::from_config();
+    apply_catalog_options(&mut options, &catalog);
     options.act = c.act;
     options.set_permission_mode(c.permission_mode);
     options.tools = tools_cfg;
@@ -901,6 +940,7 @@ pub fn start(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
     options.clipboard = c.clipboard;
     options.project = c.project.clone();
     options.vision_policy = if c.screen_vision { agent::VisionPolicy::Auto } else { agent::VisionPolicy::Off };
+    options.attachments = attachments.iter().map(crate::attachments::Attachment::to_agent).collect();
     let handle = agent::Agent::start(session, text, options);
     if let Some(s) = stream {
         handle.set_waker(move || {
@@ -1209,6 +1249,83 @@ pub fn pick_folders_with_hako(
         let Some(raw) = u.as_str() else { continue };
         if let Some(path) = decode_file_uri(raw) {
             picked.push(inspect_folder_item(&path));
+        }
+    }
+    Ok(picked)
+}
+
+/// Open Aizome's native Hako file chooser (`aizome-portal --file-chooser`) in
+/// multi-file mode so the person can attach photos or other files. Returns an
+/// empty `Vec` if cancelled.
+pub fn pick_files_with_hako(
+    initial_dir: Option<std::path::PathBuf>,
+    title: &str,
+    accept_label: &str,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command, Stdio};
+
+    let start_dir = initial_dir.filter(|p| p.is_dir()).or_else(|| {
+        std::env::var_os("HOME").map(std::path::PathBuf::from)
+    });
+
+    let mut req = serde_json::json!({
+        "mode": "open",
+        "app_id": crate::app::APP_ID,
+        "parent_window": "",
+        "title": title,
+        "accept_label": accept_label,
+        "multiple": true,
+        "directory": false,
+    });
+    if let Some(dir) = &start_dir {
+        req["current_folder"] = serde_json::json!(dir.as_os_str().as_bytes());
+    }
+    let payload = serde_json::to_vec(&req).map_err(|e| format!("request serialization failed: {e}"))?;
+
+    let mut child = Command::new("aizome-portal")
+        .arg("--file-chooser")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .or_else(|_| {
+            Command::new("/run/current-system/sw/bin/aizome-portal")
+                .arg("--file-chooser")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+        .map_err(|e| format!("couldn't open Hako file picker (aizome-portal): {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&payload).map_err(|e| format!("couldn't send picker request: {e}"))?;
+    }
+    let output = child.wait_with_output().map_err(|e| format!("file picker failed: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            format!("file picker exited with {}", output.status)
+        } else {
+            format!("file picker failed: {err}")
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("couldn't read file picker answer: {e}"))?;
+    let uris = val.get("uris").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut picked = Vec::new();
+    for u in uris {
+        let Some(raw) = u.as_str() else { continue };
+        if let Some(path) = decode_file_uri(raw) {
+            picked.push(path);
         }
     }
     Ok(picked)
@@ -1827,7 +1944,7 @@ mod tests {
     fn replay_inner_keeps_pending_approval_open_while_daemon_turn_is_running() {
         let now = agent::Timestamp::now();
         let entries = vec![
-            agent::Entry::User { turn: agent::TurnNumber(1), text: "Restart pipewire".into(), at: now },
+            agent::Entry::User { turn: agent::TurnNumber(1), text: "Restart pipewire".into(), attachments: vec![], at: now },
             agent::Entry::Event {
                 turn: agent::TurnNumber(1),
                 event: agent::Event::TurnStarted { turn: agent::TurnNumber(1) },

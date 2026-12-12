@@ -36,6 +36,7 @@ usage: tasuke ask [options] REQUEST…   (REQUEST - reads it from stdin)
   --socket PATH            daemon socket path (implies --daemon)
   --session ID             continue a conversation
   --project ID             attach/use project workspace context and project memory
+  --attach PATH            attach a photo or file to the request (repeatable)
   --json                   print every event as a JSON line
   --answer-file PATH       also write the final answer there
   --model ID               a downloaded model, or anthropic/ID or openai/ID for
@@ -171,6 +172,13 @@ fn ask(args: &[String]) -> Result<i32, String> {
                 o.project = Some(p.clone());
                 daemon_overrides.project = Some(p);
             }
+            "--attach" | "-a" => {
+                local_only_flags.push("--attach");
+                let p = PathBuf::from(val(a)?);
+                let att = tasuke_agent::Attachment::from_path(&p)
+                    .map_err(|e| format!("--attach {}: {e}", p.display()))?;
+                o.attachments.push(att);
+            }
             "--json" => json = true,
             "--answer-file" => answer_file = Some(PathBuf::from(val(a)?)),
             "--base-url" => {
@@ -291,7 +299,7 @@ fn ask(args: &[String]) -> Result<i32, String> {
         std::io::stdin().lock().read_to_string_lossy(&mut request);
     }
     let request = request.trim().to_owned();
-    if request.is_empty() {
+    if request.is_empty() && o.attachments.is_empty() {
         return Err(format!("what should Tasuke do?\n{USAGE}"));
     }
     let approve = approve.unwrap_or(if std::io::stdin().is_terminal() { Approve::Ask } else { Approve::Never });
