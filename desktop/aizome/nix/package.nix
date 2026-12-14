@@ -71,6 +71,7 @@
   sdl_gamecontrollerdb,
   version ? "0.1.0",
   rev ? null,
+  sourceInfo ? null,
 }:
 let
   source = runCommand "aizome-source" { } ''
@@ -439,6 +440,9 @@ rustPlatform.buildRustPackage (
     passthru = {
       providedSessions = [ "aizome" ];
       inherit buildEnv dependencies yukimi;
+      # Keep the revision outside the derivation. Unrelated Git commits must
+      # not invalidate Aizome's filtered sources or rebuild the desktop.
+      tasukeSourceInfo = sourceInfo;
     };
 
     meta = {
