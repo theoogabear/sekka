@@ -8,6 +8,7 @@
   nixpkgs,
   version ? "0.1.0",
   rev ? null,
+  sourceInfo ? null,
 }:
 let
   lib = nixpkgs.lib;
@@ -136,6 +137,7 @@ let
             unicodeLicense
             version
             rev
+            sourceInfo
             fonts
             hotaruFonts
             workspace
