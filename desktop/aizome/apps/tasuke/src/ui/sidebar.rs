@@ -487,7 +487,7 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
         );
     }
     if let Some(choice) = model_choice {
-        let brand = super::brand_icons::Brand::from_provider(choice.provider());
+        let brand = super::brand_icons::Brand::from_choice(Some(choice));
         row3_right.push(super::brand_icons::brand_icon_inline(brand, 13.0, selected));
     } else if model_text.is_some() {
         row3_right.push(super::brand_icons::brand_icon_inline(super::brand_icons::Brand::Local, 13.0, selected));
