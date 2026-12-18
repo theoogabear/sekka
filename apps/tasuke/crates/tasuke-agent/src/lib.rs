@@ -54,6 +54,7 @@ pub mod title;
 mod tools;
 mod turn;
 mod usage;
+pub mod usage_history;
 pub mod vision;
 
 pub use acp::shutdown_warm_acp;
@@ -78,4 +79,5 @@ pub use options::{Axis, Config, Coords, DEFAULT_PORT, DataDir, Options, read_api
 pub use session::{Entry, Session};
 pub use skills::{Skill, Skills};
 pub use title::{generate_title, sanitize_title};
+pub use usage_history::UsageIndex;
 pub use vision::{CaptureTarget, CapturedFrame, CropRect, PreflightInfo, VisionBuffer, VisionPolicy, WindowContext};
