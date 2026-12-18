@@ -800,6 +800,7 @@ fn build_session_records(thread: &RawThread, project_slug: Option<&str>, msgs: &
                 turn,
                 provider: thread.provider,
                 model: thread.model.clone(),
+                host: None,
             },
         });
         for thought in t.reasoning {

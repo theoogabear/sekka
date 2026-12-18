@@ -403,7 +403,12 @@ mod tests {
             .unwrap();
             w.append(&Record::Event {
                 turn: TurnNumber(1),
-                event: Event::TurnStarted { turn: TurnNumber(1), provider: None, model: Some("gemma-4-31b".into()) },
+                event: Event::TurnStarted {
+                    turn: TurnNumber(1),
+                    provider: None,
+                    model: Some("gemma-4-31b".into()),
+                    host: None,
+                },
             })
             .unwrap();
             w.append(&Record::Event {
@@ -440,6 +445,7 @@ mod tests {
                     turn: TurnNumber(2),
                     provider: Some(CloudProvider::Anthropic),
                     model: Some("claude-sonnet-5-5".into()),
+                    host: None,
                 },
             })
             .unwrap();
@@ -482,6 +488,7 @@ mod tests {
                     turn: TurnNumber(1),
                     provider: Some(CloudProvider::OpenAi),
                     model: Some("gpt-5.4-mini".into()),
+                    host: None,
                 },
             })
             .unwrap();
