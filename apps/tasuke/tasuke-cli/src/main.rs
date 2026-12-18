@@ -22,6 +22,7 @@ mod models;
 mod projects;
 mod table;
 mod tools_cmd;
+mod usage_cmd;
 
 const USAGE: &str = "\
 usage: tasuke COMMAND [options]
@@ -64,6 +65,10 @@ usage: tasuke COMMAND [options]
   import t3code [options]              import projects and conversations from T3 Code (read-only)
   tools [list|auto-approve|enable|disable|openai|anthropic|mcp|reset]
                                        configure automatic command approval and generic/cloud tools
+  usage [--range 24h|7d|30d|90d|all] [--machine HOST] [--json]
+                                       show token usage and API-equivalent cost estimates
+  limits [--refresh] [--machine HOST] [--json]
+                                       show provider rate limits (optionally probe Antigravity/Codex CLIs)
   vision preflight|capture             test low-latency read-only screen capture
   ask [--act] [--desktop] [--screen-vision] [--voice|--tts] [--daemon]
       [--approve never|ask|all] [--base-url URL --model NAME] \"request\"
@@ -94,6 +99,8 @@ fn main() -> ExitCode {
         "project" | "projects" => projects::run(rest),
         "import" => import_cmd::run(rest),
         "tools" | "tool" => tools_cmd::run(rest),
+        "usage" => usage_cmd::run_usage(rest),
+        "limits" | "limit" => usage_cmd::run_limits(rest),
         "vision" => daemon::run_vision(rest),
         "hardware" | "recommend" | "models" | "download" | "remove" | "use" | "server" | "account" | "bench" => {
             let result = match command.as_str() {
