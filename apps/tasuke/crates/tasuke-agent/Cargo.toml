@@ -1,0 +1,23 @@
+[package]
+name = "tasuke-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+libc = { workspace = true }
+ureq = { workspace = true }
+png = { workspace = true }
+image = { workspace = true }
+# Declared with full features directly so both apps/tasuke and desktop/aizome
+# workspaces enable SQLite authorizer hooks, limits, online backup, and REGEXP.
+rusqlite = { version = "0.40", features = ["bundled", "hooks", "limits", "backup", "functions"] }
+regex = "1"
+similar = { workspace = true }
+log = { workspace = true }
+tasuke-models = { workspace = true }

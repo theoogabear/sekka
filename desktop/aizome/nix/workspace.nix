@@ -26,6 +26,7 @@ let
     "desktop/aizome/sukumo/crates"
     "apps/yukimi/crates"
     "apps/hotaru/crates"
+    "apps/tasuke/crates"
   ];
   crates = lib.concatMap (
     parent:
@@ -41,6 +42,7 @@ let
     "desktop/aizome"
     "apps/yukimi"
     "apps/hotaru"
+    "apps/tasuke"
   ];
   rootOf =
     dir: lib.findFirst (root: lib.hasPrefix "${root}/" dir) (throw "${dir}: no workspace") roots;
