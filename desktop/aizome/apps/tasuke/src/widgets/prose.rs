@@ -247,6 +247,7 @@ impl Widget for ProseWidget {
                         id: None,
                         icon: None,
                         swatch: None,
+                        yields_to_text: false,
                     })
                 };
                 let spec = MenuSpec {

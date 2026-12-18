@@ -510,6 +510,7 @@ impl ComposerWidget {
                 id: None,
                 icon: None,
                 swatch: None,
+                yields_to_text: false,
             })
         };
         let mut items = vec![
@@ -533,6 +534,7 @@ impl ComposerWidget {
                 id: None,
                 icon: None,
                 swatch: None,
+                yields_to_text: false,
             }));
         }
         MenuSpec { title: String::new(), items, icon: None }
