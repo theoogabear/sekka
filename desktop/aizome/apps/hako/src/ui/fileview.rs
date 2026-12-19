@@ -306,6 +306,12 @@ struct ViewState {
     thumb: Option<f64>,
 }
 
+impl ViewState {
+    fn shown(&self) -> f64 {
+        self.offset.round()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Press {
     at: Point,
@@ -407,7 +413,7 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
 
     fn clamp(&self, st: &mut ViewState, t: &aizome_kit::Theme) {
         let max = (self.content_height(t) - self.viewport_h(t)).max(0.0);
-        st.offset = st.offset.clamp(0.0, max).round();
+        st.offset = st.offset.clamp(0.0, max);
     }
 
     /// Scroll so row `i` shows.
@@ -467,7 +473,7 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
         let top = self.header(t) + 2.0;
         let track = Rect::new(self.v.size.width - w - 2.0, top, self.v.size.width - 2.0, top + v - 4.0);
         let len = (track.height() * v / c).max(24.0).min(track.height());
-        let y = track.y0 + (track.height() - len) * (st.offset / (c - v)).clamp(0.0, 1.0);
+        let y = track.y0 + (track.height() - len) * (st.shown() / (c - v)).clamp(0.0, 1.0);
         Some((track, Rect::new(track.x0, y.round(), track.x1, (y + len).round())))
     }
 
@@ -619,8 +625,8 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
             }
         }
         let max = (content - viewport.height).max(0.0);
-        st.offset = st.offset.clamp(0.0, max).round();
-        let off = st.offset;
+        st.offset = st.offset.clamp(0.0, max);
+        let off = st.shown();
         if let Some(row) = self.rename_row
             && cx.child_count() > 0
         {
@@ -651,7 +657,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
         // Where it is in the window, for drags.
         let origin = cx.canvas.transform().translation();
         let window_rect = b + origin;
-        let off = cx.state::<ViewState>().map_or(0.0, |s| s.offset);
+        let off = cx.state::<ViewState>().map_or(0.0, ViewState::shown);
         {
             let rows = self.v.rows.clone();
             let dest = self.v.dest.clone();
@@ -794,14 +800,21 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                 if mods.shift() || delta.y == 0.0 {
                     return Status::Ignored;
                 }
-                let before = cx.state::<ViewState>().offset;
                 let st = cx.state::<ViewState>();
+                let before = st.offset;
+                let before_shown = st.shown();
                 st.offset += delta.y;
                 self.clamp(st, &t);
                 if st.offset == before {
                     return Status::Ignored;
                 }
-                self.scrolled(cx);
+                if st.shown() != before_shown {
+                    self.scrolled(cx);
+                } else {
+                    let now = cx.now();
+                    cx.state::<ViewState>().bar_until = Some(now + LINGER);
+                    cx.request_tick(LINGER + Duration::from_millis(20));
+                }
                 Status::Handled
             }
             Event::Key(k) if k.pressed => self.key(cx, k),
@@ -815,7 +828,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                     return Status::Ignored;
                 }
                 let st = cx.state::<ViewState>();
-                let off = st.offset;
+                let off = st.shown();
                 // The scroll bar.
                 if *button == PointerButton::Left
                     && let Some((track, thumb)) = self.scroll_bar(st, &t, true)
@@ -911,7 +924,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                     self.drag_thumb(cx, *pos, &t);
                     return Status::Handled;
                 }
-                let off = st.offset;
+                let off = st.shown();
                 if let Some((a, _, keep)) = st.band.clone() {
                     let z = Point::new(pos.x.clamp(0.0, self.v.size.width), pos.y + off);
                     st.band = Some((a, z, keep.clone()));
@@ -981,7 +994,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                 Status::Handled
             }
             Event::DragOver { pos, urls, .. } => {
-                let off = cx.state::<ViewState>().offset;
+                let off = cx.state::<ViewState>().shown();
                 if !urls.is_empty() && self.target_at(*pos, off, &t).is_some() {
                     Status::Handled
                 } else {

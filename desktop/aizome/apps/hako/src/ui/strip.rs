@@ -101,9 +101,9 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         // Keep the last column's right edge at most at the right edge
         // (columns going away pull the strip back).
         if !st.follow {
-            st.offset = st.offset.clamp(0.0, (content - size.width).max(0.0)).round();
+            st.offset = st.offset.clamp(0.0, (content - size.width).max(0.0));
         }
-        let off = st.offset;
+        let off = st.offset.round();
         for i in 0..n {
             let w = if i + 1 == n { last.max(size.width - self.x_of(i) + off) } else { self.width };
             cx.layout_child(i, Constraints::tight(Size::new(w, size.height)));
@@ -121,7 +121,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         let t = cx.theme();
         let b = cx.bounds();
         let st = cx.state::<StripState>();
-        let off = st.map_or(0.0, |s| s.offset);
+        let off = st.map_or(0.0, |s| s.offset.round());
         let near = st.is_some_and(|s| s.near || s.resizing.is_some());
         for i in 1..self.n {
             let x = self.x_of(i) - off;
@@ -172,15 +172,19 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                 let now = cx.now();
                 let st = cx.state::<StripState>();
                 let before = st.offset;
-                st.offset = (st.offset + dx).clamp(0.0, max).round();
+                let before_shown = st.offset.round();
+                st.offset = (st.offset + dx).clamp(0.0, max);
                 if st.offset == before {
                     return Status::Ignored;
                 }
+                let moved = st.offset.round() != before_shown;
                 st.follow = false;
                 st.bar_until = Some(now + LINGER);
                 cx.request_tick(LINGER + Duration::from_millis(20));
-                cx.relayout();
-                cx.invalidate();
+                if moved {
+                    cx.relayout();
+                    cx.invalidate();
+                }
                 Status::Handled
             }
             Event::Tick => {
@@ -188,7 +192,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                 Status::Ignored
             }
             Event::PointerMove { pos, .. } => {
-                let off = cx.state::<StripState>().offset;
+                let off = cx.state::<StripState>().offset.round();
                 if let Some(left) = cx.state::<StripState>().resizing {
                     // Every column takes the width that puts the divider
                     // under the pointer.
@@ -217,7 +221,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                 Status::Ignored
             }
             Event::PointerDown { pos, button: PointerButton::Left, .. } => {
-                let off = cx.state::<StripState>().offset;
+                let off = cx.state::<StripState>().offset.round();
                 if self.divider_at(pos.x + off, pos.y, cx.size().height) {
                     // The divider dragged is at a column's right edge: its
                     // width grows with the pointer, by the share of the

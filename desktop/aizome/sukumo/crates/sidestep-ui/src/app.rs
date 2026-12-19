@@ -1273,7 +1273,7 @@ impl Cx {
             }
             self.fire_timers(handler);
             // Coasting no frame moved on for a while moves anyway.
-            if self.coast.as_ref().is_some_and(|c| Instant::now() >= c.physics.deadline()) {
+            if self.coast_deadline().is_some_and(|d| Instant::now() >= d) {
                 self.coast_step(handler, Instant::now());
             }
             if self.done() {
@@ -1287,7 +1287,7 @@ impl Cx {
             // A first frame waits (briefly) for the desktop's appearance.
             let first_frame = settings::deadline().filter(|_| self.windows.values().any(|w| w.wants_pass()));
             let timer = self.timers.keys().next().map(|(at, _)| *at);
-            let coast = self.coast.as_ref().map(|c| c.physics.deadline());
+            let coast = self.coast_deadline();
             let until = [first_frame, timer, coast].into_iter().flatten().min();
             self.wake.wait(until);
         }
@@ -1366,6 +1366,14 @@ impl Cx {
             let event = coast_event(&c, (0.0, 0.0), ScrollPhase::Ended);
             self.tell(handler, c.window, event);
         }
+    }
+
+    /// When the next coast step is due, factoring in whether a frame callback
+    /// is already in flight for the coasting window.
+    fn coast_deadline(&self) -> Option<Instant> {
+        let c = self.coast.as_ref()?;
+        let pending = self.windows.get(&c.window).is_some_and(|w| w.frame_pending);
+        Some(c.physics.next_deadline(pending))
     }
 
     /// Coast on to `now`.

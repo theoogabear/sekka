@@ -17,8 +17,11 @@ pub const DECAY_PER_MS: f64 = 0.997;
 pub const START_SPEED: f64 = 60.0;
 /// Coasting slower than this ends.
 pub const STOP_SPEED: f64 = 12.0;
-/// Time after a step before the next comes without a frame.
+/// Time after a step before the next comes while a frame is already pending.
 pub const FALLBACK: Duration = Duration::from_millis(50);
+/// Cadence when no frame is in flight (e.g. immediately after lifting fingers
+/// or after a sub-pixel step that didn't schedule a redraw).
+pub const IDLE_STEP: Duration = Duration::from_millis(8);
 
 /// A flick coasting: its speed, and when it last moved.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +52,12 @@ impl Coast {
     /// When the next step is due if no frame comes first.
     pub fn deadline(&self) -> Instant {
         self.last + FALLBACK
+    }
+
+    /// When the next step is due: waits for the compositor's frame callback
+    /// while a frame is in flight, or steps promptly when idle.
+    pub fn next_deadline(&self, frame_pending: bool) -> Instant {
+        self.last + if frame_pending { FALLBACK } else { IDLE_STEP }
     }
 
     /// Move on to `now`: the distance a decaying speed covers in the time
@@ -104,5 +113,8 @@ mod tests {
         let short: f64 = (1..=100).map(|i| many.step(t + Duration::from_millis(4 * i)).delta.1).sum();
         assert!((long - short).abs() < 0.01, "{long} {short}");
         assert!(coast.step(t + Duration::from_secs(3)).slow);
+        let idle = Coast::start((0.0, 500.0), t).expect("a coast");
+        assert_eq!(idle.next_deadline(false), t + IDLE_STEP);
+        assert_eq!(idle.next_deadline(true), t + FALLBACK);
     }
 }

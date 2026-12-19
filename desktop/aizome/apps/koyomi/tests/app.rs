@@ -463,3 +463,20 @@ fn the_sheets_look_finished() {
         assert!(h.program().editor.is_some());
     }
 }
+
+#[test]
+fn week_grid_accumulates_subpixel_scroll_deltas() {
+    let mut h = harness("subpixel-scroll", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Week));
+    let before = h.find(w, "Design review: Koyomi").expect("event block");
+    for _ in 0..20 {
+        h.scroll(w, before.center(), Vec2::new(0.0, 0.3));
+    }
+    let after = h.find(w, "Design review: Koyomi").expect("event block");
+    assert!(
+        before.y0 - after.y0 >= 5.0,
+        "20 × 0.3 pt scroll deltas should move the grid by ~6 pt, moved {}",
+        before.y0 - after.y0
+    );
+}

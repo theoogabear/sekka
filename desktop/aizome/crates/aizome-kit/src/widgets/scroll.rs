@@ -64,11 +64,19 @@ pub(crate) struct ScrollState {
 }
 
 impl ScrollState {
+    /// The whole-point offset used for layout, painting, hit-testing and
+    /// pixel scrolling, while [`offset`](Self::offset) keeps sub-pixel
+    /// touchpad and coasting remainders intact.
+    pub fn shown(&self) -> Vec2 {
+        Vec2::new(self.offset.x.round(), self.offset.y.round())
+    }
+
     /// How far the content moved since it was last laid out (the offset's
     /// change, the other way), noting this layout's offset.
     pub fn moved_since_laid(&mut self) -> Option<Vec2> {
-        let moved = self.laid.map(|l| l - self.offset).filter(|d| *d != Vec2::ZERO);
-        self.laid = Some(self.offset);
+        let shown = self.shown();
+        let moved = self.laid.map(|l| l - shown).filter(|d| *d != Vec2::ZERO);
+        self.laid = Some(shown);
         moved
     }
 
@@ -103,7 +111,7 @@ impl ScrollState {
 
     pub fn clamp(&mut self) {
         let m = self.max();
-        self.offset = Vec2::new(self.offset.x.clamp(0.0, m.x).round(), self.offset.y.clamp(0.0, m.y).round());
+        self.offset = Vec2::new(self.offset.x.clamp(0.0, m.x), self.offset.y.clamp(0.0, m.y));
     }
 
     fn visible(&self, now: Instant) -> bool {
@@ -119,7 +127,7 @@ impl ScrollState {
         let w = if wide { BAR_WIDE } else { BAR };
         let track = Rect::new(self.viewport.width - w - 2.0, 2.0, self.viewport.width - 2.0, v - 2.0);
         let len = (track.height() * v / c).max(MIN_THUMB).min(track.height());
-        let y = track.y0 + (track.height() - len) * (self.offset.y / (c - v)).clamp(0.0, 1.0);
+        let y = track.y0 + (track.height() - len) * (self.shown().y / (c - v)).clamp(0.0, 1.0);
         Some((track, Rect::new(track.x0, y.round(), track.x1, (y + len).round())))
     }
 
@@ -131,7 +139,7 @@ impl ScrollState {
         let w = if wide { BAR_WIDE } else { BAR };
         let track = Rect::new(2.0, self.viewport.height - w - 2.0, v - 2.0, self.viewport.height - 2.0);
         let len = (track.width() * v / c).max(MIN_THUMB).min(track.width());
-        let x = track.x0 + (track.width() - len) * (self.offset.x / (c - v)).clamp(0.0, 1.0);
+        let x = track.x0 + (track.width() - len) * (self.shown().x / (c - v)).clamp(0.0, 1.0);
         Some((track, Rect::new(x.round(), track.y0, (x + len).round(), track.y1)))
     }
 }
@@ -152,18 +160,25 @@ impl Scroller {
         let now = cx.now();
         let st = Scroller::state(cx);
         let before = st.offset;
+        let before_shown = st.shown();
+        let was_visible = st.visible(now);
         let d = Vec2::new(if dir.x() { delta.x } else { 0.0 }, if dir.y() { delta.y } else { 0.0 });
         st.offset += d;
         st.clamp();
         if st.offset == before {
             return false;
         }
+        let moved = st.shown() != before_shown;
         st.shown_until = Some(now + LINGER);
         cx.request_tick(LINGER + Duration::from_millis(20));
         // The content moves as pixels (the widget's layout says so); the
         // bars are drawn again.
-        cx.relayout();
-        self.invalidate_bars(cx);
+        if moved {
+            cx.relayout();
+            self.invalidate_bars(cx);
+        } else if !was_visible {
+            self.invalidate_bars(cx);
+        }
         true
     }
 
@@ -417,7 +432,7 @@ impl Widget for ScrollWidget {
         st.viewport = size;
         st.content = content;
         st.clamp();
-        let offset = st.offset;
+        let offset = st.shown();
         let moved = st.moved_since_laid();
         let bars = st.bar_tracks();
         if cx.child_count() > 0 {
@@ -750,7 +765,7 @@ impl ListWidget {
     }
 
     fn row_at(&self, cx: &mut EventCx, y: f64) -> Option<usize> {
-        let off = cx.state::<ScrollState>().offset.y;
+        let off = cx.state::<ScrollState>().shown().y;
         let i = ((y + off) / self.row_height).floor();
         (i >= 0.0 && (i as usize) < self.count()).then_some(i as usize)
     }
@@ -826,7 +841,7 @@ impl Widget for ListWidget {
         if let Some(r) = self.reveal {
             st.reveal_once(r as u64, r as f64 * rh, (r + 1) as f64 * rh);
         }
-        let off = st.offset.y;
+        let off = st.shown().y;
         let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
         if let Some(d) = moved {
             cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
@@ -872,7 +887,7 @@ impl Widget for ListWidget {
 
     fn paint(&self, cx: &mut PaintCx) {
         let t = cx.theme();
-        let off = cx.state::<ScrollState>().map_or(0.0, |s| s.offset.y);
+        let off = cx.state::<ScrollState>().map_or(0.0, |s| s.shown().y);
         let active = cx.is_focused() && cx.window_active();
         let fill = if active { t.selection() } else { t.line2() };
         for &i in &self.selected {

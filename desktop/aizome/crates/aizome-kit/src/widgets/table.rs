@@ -139,7 +139,7 @@ fn show_row(cx: &mut EventCx, i: usize, rh: f64) {
 
 fn paint_selection(cx: &mut PaintCx, rows: &[usize], shown: &std::ops::Range<usize>, rh: f64, top: f64, width: f64) {
     let t = cx.theme();
-    let off = cx.state::<ScrollState>().map_or(0.0, |s| s.offset.y);
+    let off = cx.state::<ScrollState>().map_or(0.0, |s| s.shown().y);
     let fill = if cx.is_focused() && cx.window_active() { t.selection() } else { t.line2() };
     for &i in rows {
         if shown.contains(&i) {
@@ -383,7 +383,7 @@ impl TableWidget {
     }
 
     fn row_at(&self, cx: &mut EventCx, y: f64) -> Option<usize> {
-        let off = cx.state::<ScrollState>().offset.y;
+        let off = cx.state::<ScrollState>().shown().y;
         let i = ((y - self.header() + off) / self.row_height).floor();
         (y >= self.header() && i >= 0.0 && (i as usize) < self.count).then_some(i as usize)
     }
@@ -433,7 +433,8 @@ impl Widget for TableWidget {
         if let Some(r) = self.reveal {
             st.reveal_once(r as u64, r as f64 * rh, (r + 1) as f64 * rh);
         }
-        let (offx, offy) = (st.offset.x, st.offset.y);
+        let shown = st.shown();
+        let (offx, offy) = (shown.x, shown.y);
         let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
         if let Some(d) = moved {
             // The header goes sideways with the rows; the rows under it.
@@ -480,7 +481,7 @@ impl Widget for TableWidget {
 
     fn paint_over(&self, cx: &mut PaintCx) {
         let t = cx.theme();
-        let scroll_x = cx.state::<ScrollState>().map_or(0.0, |s| s.offset.x);
+        let scroll_x = cx.state::<ScrollState>().map_or(0.0, |s| s.shown().x);
         let near = cx.state::<TableState>().and_then(|s| s.near_edge.or(s.resizing.map(|r| r.0)));
         // The header over the rows.
         let h = Rect::new(0.0, 0.0, self.size.width, self.header());
@@ -544,7 +545,7 @@ impl Widget for TableWidget {
         if !matches!(event, Event::Key(_)) && (Scroller { dir: Direction::Both }).event(cx, event) == Status::Handled {
             return Status::Handled;
         }
-        let scroll_x = cx.state::<ScrollState>().offset.x;
+        let scroll_x = cx.state::<ScrollState>().shown().x;
         match event {
             Event::Focus(_) | Event::WindowFocus(_) => {
                 cx.invalidate();
@@ -929,7 +930,7 @@ impl TreeWidget {
     }
 
     fn row_at(&self, cx: &mut EventCx, y: f64) -> Option<usize> {
-        let off = cx.state::<ScrollState>().offset.y;
+        let off = cx.state::<ScrollState>().shown().y;
         let i = ((y + off) / self.row_height).floor();
         (i >= 0.0 && (i as usize) < self.rows.len()).then_some(i as usize)
     }
@@ -1006,7 +1007,7 @@ impl Widget for TreeWidget {
         {
             st.reveal_once(id, r as f64 * rh, (r + 1) as f64 * rh);
         }
-        let off = st.offset.y;
+        let off = st.shown().y;
         let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
         if let Some(d) = moved {
             cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
@@ -1034,7 +1035,7 @@ impl Widget for TreeWidget {
     fn paint(&self, cx: &mut PaintCx) {
         paint_selection(cx, &self.selected_rows, &self.shown, self.row_height, 0.0, self.width);
         let t = cx.theme();
-        let off = cx.state::<ScrollState>().map_or(0.0, |s| s.offset.y);
+        let off = cx.state::<ScrollState>().map_or(0.0, |s| s.shown().y);
         let focused = cx.is_focused() && cx.window_active();
         for i in self.shown.clone() {
             let r = &self.rows[i];

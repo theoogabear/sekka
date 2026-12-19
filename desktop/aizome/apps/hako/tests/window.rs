@@ -186,3 +186,46 @@ fn locked_volume_prompts_once_and_cancel_preserves_browser() {
     assert!(h.program().mounting.is_empty());
     assert_eq!(h.program().browser(w).unwrap().columns[0].loc, Loc::Folder(s.home()));
 }
+
+#[test]
+fn fileview_and_strip_accumulate_subpixel_scroll_deltas() {
+    use aizome_kit::Vec2;
+    let s = Sandbox::new("subpixel-scroll");
+    let many = s.home().join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..80 {
+        std::fs::write(many.join(format!("item-{i:03}.txt")), "").unwrap();
+    }
+    // Deeply nested path so column strip overflows horizontally.
+    let deep = s.home().join("a/b/c/d/e/f");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("leaf.txt"), "hi").unwrap();
+
+    let mut h = harness(&s, ThemeChoice::Night);
+    let w = h.window();
+    h.focus_window(w, true);
+    h.send(Msg::GoPath(w, many));
+    settle(&mut h);
+    let before_col = h.render(w, 1.0).to_rgba8();
+    let col = h.find_id(w, "col-1").expect("column view").center();
+    for _ in 0..40 {
+        h.scroll(w, col, Vec2::new(0.0, 0.3));
+    }
+    let after_col = h.render(w, 1.0).to_rgba8();
+    assert!(before_col != after_col, "40 × 0.3 pt vertical scroll deltas must move FileView");
+
+    h.send(Msg::GoPath(w, deep.join("leaf.txt")));
+    settle(&mut h);
+    let col0_before = h.find_id(w, "col-0").expect("first column");
+    let last_col = format!("col-{}", h.program().browser(w).unwrap().columns.len() - 1);
+    let strip_at = h.find_id(w, &last_col).expect("last column").center();
+    for _ in 0..40 {
+        h.scroll(w, strip_at, Vec2::new(-0.3, 0.0));
+    }
+    let col0_after = h.find_id(w, "col-0").expect("first column");
+    assert!(
+        col0_after.x0 - col0_before.x0 >= 10.0,
+        "40 × -0.3 pt horizontal scroll deltas must move Strip (last={last_col}, before={col0_before:?}, after={col0_after:?}, at={strip_at:?}), moved {}",
+        col0_after.x0 - col0_before.x0
+    );
+}

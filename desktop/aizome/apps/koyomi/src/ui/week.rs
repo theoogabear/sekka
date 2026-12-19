@@ -274,13 +274,16 @@ impl<Msg: Send + 'static> Grid<Msg> {
     fn scroll_by(&self, cx: &mut EventCx, dy: f64) -> bool {
         let max = self.geo.max_scroll();
         let st = cx.state::<GridState>();
-        let s = (st.scroll + dy).clamp(0.0, max).round();
+        let before_shown = st.scroll.round();
+        let s = (st.scroll + dy).clamp(0.0, max);
         if s == st.scroll {
             return false;
         }
         st.scroll = s;
-        cx.relayout();
-        cx.invalidate();
+        if s.round() != before_shown {
+            cx.relayout();
+            cx.invalidate();
+        }
         true
     }
 
@@ -307,7 +310,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
             st.scroll = (minute as f64 / 60.0 * HOUR).round();
         }
         st.scroll = st.scroll.clamp(0.0, geo.max_scroll());
-        geo.scroll = st.scroll;
+        geo.scroll = st.scroll.round();
         self.geo = geo;
         for (i, b) in self.data.blocks.iter().enumerate() {
             let r = geo.block_rect(b);
@@ -542,7 +545,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                 } else if p.y > self.geo.height - 16.0 {
                     self.scroll_by(cx, (p.y - self.geo.height + 16.0).min(16.0));
                 }
-                let scroll = cx.state::<GridState>().scroll;
+                let scroll = cx.state::<GridState>().scroll.round();
                 let geo = Geo { scroll, ..self.geo };
                 let minute = geo.minute_at(p.y.clamp(0.0, geo.height));
                 let col = geo.col_at(p.x.max(GUTTER)).unwrap_or(0);

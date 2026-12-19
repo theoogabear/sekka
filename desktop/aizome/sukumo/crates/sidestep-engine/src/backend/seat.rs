@@ -127,6 +127,12 @@ struct AxisFrame {
 /// Moves this recent count toward the speed a touchpad scroll ends with.
 const FLICK_WINDOW_MS: u32 = 100;
 
+/// Multiplier for continuous (touchpad/finger) Wayland `wl_pointer::axis`
+/// distances. Libinput reports touchpad scrolling 1:1 in pointer surface
+/// points, which feels sluggish next to browsers and Electron/Chromium;
+/// scaling here keeps both live deltas and flick-coast velocities aligned.
+const CONTINUOUS_SCROLL_SCALE: f64 = 3.5;
+
 /// Counting clicks toward double and triple clicks.
 #[derive(Default)]
 struct Clicks {
@@ -599,6 +605,20 @@ impl Clicks {
     }
 }
 
+fn axis_delta(axis: &AxisFrame, wheel: bool, i: usize) -> f64 {
+    if !wheel {
+        axis.value[i] * CONTINUOUS_SCROLL_SCALE
+    } else if axis.value120[i] != 0 {
+        axis.value120[i] as f64 / 120.0
+    } else if axis.discrete[i] != 0 {
+        axis.discrete[i] as f64
+    } else {
+        // A wheel that reports only distances: compositors move 10 to
+        // 15 points per detent.
+        axis.value[i] / 15.0
+    }
+}
+
 fn scrolled(state: &mut State, name: u32) {
     let flags = state.seats.flags();
     let Some(p) = pointer_of(state, name) else { return };
@@ -611,20 +631,7 @@ fn scrolled(state: &mut State, name: u32) {
         || (axis.source.is_none() && (axis.value120 != [0; 2] || axis.discrete != [0; 2]));
     // Touchpad scrolls are gestures the fingers' lifting ends.
     let finger = axis.source == Some(AxisSource::Finger) || (p.gesture.is_some() && !wheel);
-    let delta = |i: usize| {
-        if !wheel {
-            axis.value[i]
-        } else if axis.value120[i] != 0 {
-            axis.value120[i] as f64 / 120.0
-        } else if axis.discrete[i] != 0 {
-            axis.discrete[i] as f64
-        } else {
-            // A wheel that reports only distances: compositors move 10 to
-            // 15 points per detent.
-            axis.value[i] / 15.0
-        }
-    };
-    let (dx, dy) = (delta(0), delta(1));
+    let (dx, dy) = (axis_delta(&axis, wheel, 0), axis_delta(&axis, wheel, 1));
     // One flag for the event: the axis that moves, the vertical one first.
     let inverted = if dy == 0.0 && dx != 0.0 { p.inverted[0] } else { p.inverted[1] };
     let mut sends = Vec::with_capacity(2);
@@ -1130,6 +1137,24 @@ mod tests {
         // The compositor's millisecond clock wraps.
         c.press(u32::MAX - 100, 0.0, 0.0, left, (1, false));
         assert_eq!(c.press(100, 0.0, 0.0, left, (1, false)), 2);
+    }
+
+    #[test]
+    fn continuous_scroll_scales_touchpad_without_changing_wheel_detents() {
+        let finger = AxisFrame { source: Some(AxisSource::Finger), value: [2.0, -4.0], ..Default::default() };
+        assert!((axis_delta(&finger, false, 0) - 2.0 * CONTINUOUS_SCROLL_SCALE).abs() < 1e-9);
+        assert!((axis_delta(&finger, false, 1) + 4.0 * CONTINUOUS_SCROLL_SCALE).abs() < 1e-9);
+
+        let wheel120 = AxisFrame {
+            source: Some(AxisSource::Wheel),
+            value: [0.0, 15.0],
+            value120: [0, 120],
+            ..Default::default()
+        };
+        assert!((axis_delta(&wheel120, true, 1) - 1.0).abs() < 1e-9);
+
+        let wheel_dist = AxisFrame { source: Some(AxisSource::Wheel), value: [0.0, 15.0], ..Default::default() };
+        assert!((axis_delta(&wheel_dist, true, 1) - 1.0).abs() < 1e-9);
     }
 
     #[test]

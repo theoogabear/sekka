@@ -451,3 +451,22 @@ fn wide_table_reveal_leaves_no_horizontal_scrollbar_trail() {
     let c = h.check_frame_exact(w, 1.0);
     assert_eq!(c.differing_pixels, 0, "horizontal scrollbar left a trail after reveal: {c:?}");
 }
+
+#[test]
+fn subpixel_touchpad_deltas_accumulate_without_rounding_loss() {
+    // High-refresh touchpads with scroll_factor < 1 send many events smaller
+    // than 0.5 pt; eager rounding on each event used to drop them all to zero.
+    for page in [Page::Scroll, Page::List, Page::Table, Page::Tree] {
+        let (mut h, w) = harness(page);
+        let at = h.find_id(w, "view").unwrap().center();
+        let mut total_moves = 0usize;
+        for _ in 0..20 {
+            h.scroll(w, at, Vec2::new(0.0, 0.3));
+            let c = h.check_frame_exact(w, 1.0);
+            assert_eq!(c.differing_pixels, 0, "{page:?}: {c:?}");
+            total_moves += c.moves;
+        }
+        // 20 × 0.3 pt = 6.0 pt, which must advance by ~6 whole points.
+        assert!(total_moves >= 5, "{page:?}: expected sub-pixel deltas to accumulate, got {total_moves} moves");
+    }
+}
