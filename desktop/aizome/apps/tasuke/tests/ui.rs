@@ -3906,6 +3906,74 @@ fn machines_page_renders_live_telemetry_and_expandable_pc_life() {
     let _ = h.texts(w);
 }
 
+#[test]
+fn empty_session_home_reflects_active_project() {
+    use tasuke_window::app::{ProjectItem, ProjectPathItem};
+
+    let mut app = Tasuke::fixture("home").expect("home fixture");
+    let now = app.now();
+    app.projects = vec![
+        ProjectItem {
+            id: "sekka".into(),
+            name: "Sekka".into(),
+            paths: vec![ProjectPathItem {
+                path: "/home/alice/work/sekka".into(),
+                exists: true,
+                git_branch: Some("main".into()),
+                git_repo: None,
+                git_pr: None,
+            }],
+            description: String::new(),
+            last_used: now,
+        },
+        ProjectItem {
+            id: "hako".into(),
+            name: "Hako Files".into(),
+            paths: vec![ProjectPathItem {
+                path: "/home/alice/work/hako".into(),
+                exists: true,
+                git_branch: Some("main".into()),
+                git_repo: None,
+                git_pr: None,
+            }],
+            description: String::new(),
+            last_used: now - 60_000,
+        },
+    ];
+    let expected_base = app.clock().greeting().to_owned();
+    let mut h = harness_from(app);
+    let w = h.window();
+
+    // Unassigned empty session keeps the computer greeting and suggestions.
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == &format!("{expected_base}.")));
+    assert!(texts.iter().any(|t| t == "Give my computer a check-up"));
+
+    // Starting a new session in a project reflects that project on the empty screen.
+    h.send(Msg::NewProjectConversation("sekka".into()));
+    let cid = current(&h);
+    let texts = h.texts(w);
+    assert!(
+        texts.iter().any(|t| t == &format!("{expected_base}, what do you want to build in Sekka?")),
+        "expected project greeting in {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t.contains("Work on Sekka, or ask about the codebase.")));
+    assert!(texts.iter().any(|t| t == "Walk me through this project's layout"));
+    assert!(!texts.iter().any(|t| t == "Give my computer a check-up"));
+
+    // Switching projects updates the empty screen immediately.
+    h.send(Msg::SetConversationProject(cid, Some("hako".into())));
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == &format!("{expected_base}, what do you want to build in Hako Files?")));
+    assert!(texts.iter().any(|t| t.contains("Work on Hako Files, or ask about the codebase.")));
+
+    // Clearing the project restores the computer-level empty screen.
+    h.send(Msg::SetConversationProject(cid, None));
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == &format!("{expected_base}.")));
+    assert!(texts.iter().any(|t| t == "Give my computer a check-up"));
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }

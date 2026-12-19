@@ -278,6 +278,15 @@ static SUGGESTIONS: [Suggestion; 6] = [
     Suggestion { icon: Icon::MessageSquare, text: "What's a swap file?", kind: "Just ask" },
 ];
 
+static PROJECT_SUGGESTIONS: [Suggestion; 6] = [
+    Suggestion { icon: Icon::FolderOpen, text: "Walk me through this project's layout", kind: "Explore" },
+    Suggestion { icon: Icon::GitBranch, text: "Summarize recent changes and open branches", kind: "Git status" },
+    Suggestion { icon: Icon::ListChecks, text: "Run the test suite and report any failures", kind: "Tests" },
+    Suggestion { icon: Icon::Wrench, text: "Review my uncommitted changes for bugs", kind: "Code review" },
+    Suggestion { icon: Icon::CircleAlert, text: "Find TODOs and rough edges worth cleaning up", kind: "Find issues" },
+    Suggestion { icon: Icon::FileText, text: "Help me plan a new feature in this project", kind: "Plan" },
+];
+
 static REMOTE_SUGGESTIONS: [Suggestion; 4] = [
     Suggestion { icon: Icon::Activity, text: "Check system load, memory, and thermals", kind: "Check-up" },
     Suggestion { icon: Icon::HardDrive, text: "Why is the disk filling up?", kind: "Find a problem" },
@@ -333,9 +342,73 @@ fn model_line(app: &Tasuke) -> Element<Msg> {
     row![icon(glyph).size(13.0).role(role), text(words).size(12.0).role(Role::Text3)].spacing(6.0).into()
 }
 
+fn active_project_name<'a>(app: &'a Tasuke, c: &'a Conversation) -> Option<&'a str> {
+    let pid = c.project.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    app.projects
+        .iter()
+        .find(|p| p.id == pid)
+        .map(|p| p.name.trim())
+        .filter(|name| !name.is_empty())
+        .or(Some(pid))
+}
+
+fn home_greeting(base_greeting: &str, project_name: Option<&str>) -> String {
+    match project_name {
+        Some(name) => format!("{base_greeting}, what do you want to build in {name}?"),
+        None => format!("{base_greeting}."),
+    }
+}
+
+fn home_intro(act: bool, mode: tasuke_models::PermissionMode, project_name: Option<&str>) -> String {
+    match project_name {
+        Some(name) => {
+            if !act {
+                format!(
+                    "Ask about {name}. Look only is on, so I'll only look around and explain without changing anything."
+                )
+            } else {
+                match mode {
+                    tasuke_models::PermissionMode::Manual => format!(
+                        "Work on {name}, or ask about the codebase. I look around freely, and change nothing until you say Run."
+                    ),
+                    tasuke_models::PermissionMode::Auto => format!(
+                        "Work on {name}, or ask about the codebase. Auto is on: I'll handle edits and safe commands automatically, while irreversible and administrator actions still ask."
+                    ),
+                    tasuke_models::PermissionMode::Bypass => format!(
+                        "Work on {name}, or ask about the codebase. Bypass permissions is on: user-level actions run without asking, while administrator prompts and hard safety limits still apply."
+                    ),
+                }
+            }
+        }
+        None => {
+            if !act {
+                "Ask about your computer. Look only is on, so I'll only look around and explain without changing anything."
+            } else {
+                match mode {
+                    tasuke_models::PermissionMode::Manual => {
+                        "Ask about your computer, or ask me to do something. I look around freely, and change nothing until you say Run."
+                    }
+                    tasuke_models::PermissionMode::Auto => {
+                        "Ask about your computer, or ask me to do something. Auto is on: I'll handle edits and safe commands automatically, while irreversible and administrator actions still ask."
+                    }
+                    tasuke_models::PermissionMode::Bypass => {
+                        "Ask about your computer, or ask me to do something. Bypass permissions is on: user-level actions run without asking, while administrator prompts and hard safety limits still apply."
+                    }
+                }
+            }
+            .to_owned()
+        }
+    }
+}
+
+fn home_suggestions(project_name: Option<&str>) -> &'static [Suggestion] {
+    if project_name.is_some() { &PROJECT_SUGGESTIONS } else { &SUGGESTIONS }
+}
+
 fn home(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let id = c.id;
-    let greeting = format!("{}.", app.clock().greeting());
+    let project_name = active_project_name(app, c);
+    let greeting = home_greeting(app.clock().greeting(), project_name);
     if let Some(r) = &c.remote {
         let pairs: Vec<Element<Msg>> = REMOTE_SUGGESTIONS
             .chunks(2)
@@ -369,7 +442,7 @@ fn home(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         .spacing(6.0)
         .align(Align::Start);
         let content = column![
-            text(greeting).size(28.0).weight(700.0),
+            text(greeting).size(28.0).weight(700.0).wrap(),
             text(intro).size(14.0).role(Role::Text2).wrap().line_height(1.4),
             space(6.0),
             column_of(pairs).spacing(10.0).width(Fill),
@@ -379,7 +452,7 @@ fn home(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         .max_width(READING);
         return scroll(container(content).center().padding([8.0, 32.0]).width(Fill)).height(Fill).into();
     }
-    let pairs: Vec<Element<Msg>> = SUGGESTIONS
+    let pairs: Vec<Element<Msg>> = home_suggestions(project_name)
         .chunks(2)
         .map(|pair| {
             row_of(pair.iter().map(|s| suggestion(id, s, app.hovered == Some(s.text))).collect())
@@ -388,29 +461,14 @@ fn home(app: &Tasuke, c: &Conversation) -> Element<Msg> {
                 .into()
         })
         .collect();
-    let greeting = format!("{}.", app.clock().greeting());
-    let intro = if !c.act {
-        "Ask about your computer. Look only is on, so I'll only look around and explain without changing anything."
-    } else {
-        match c.permission_mode {
-            tasuke_models::PermissionMode::Manual => {
-                "Ask about your computer, or ask me to do something. I look around freely, and change nothing until you say Run."
-            }
-            tasuke_models::PermissionMode::Auto => {
-                "Ask about your computer, or ask me to do something. Auto is on: I'll handle edits and safe commands automatically, while irreversible and administrator actions still ask."
-            }
-            tasuke_models::PermissionMode::Bypass => {
-                "Ask about your computer, or ask me to do something. Bypass permissions is on: user-level actions run without asking, while administrator prompts and hard safety limits still apply."
-            }
-        }
-    };
+    let intro = home_intro(c.act, c.permission_mode, project_name);
     let show_model_problem = app.chip.name.is_empty()
         || matches!(
             app.chip.state,
             ModelState::Missing | ModelState::Off | ModelState::Failed | ModelState::NoAccount(_)
         );
     let mut hero_items: Vec<Element<Msg>> = vec![
-        text(greeting).size(28.0).weight(700.0).into(),
+        text(greeting).size(28.0).weight(700.0).wrap().into(),
         text(intro).size(14.0).role(Role::Text2).wrap().line_height(1.4).into(),
     ];
     if show_model_problem {
@@ -914,7 +972,10 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let placeholder = if let Some(r) = &c.remote {
         if c.is_empty() { format!("Ask {} anything…", r.machine) } else { "Reply…".to_owned() }
     } else if c.is_empty() {
-        "Ask anything, or describe what's wrong…".to_owned()
+        match active_project_name(app, c) {
+            Some(name) => format!("Ask about {name}, or describe what you want to build…"),
+            None => "Ask anything, or describe what's wrong…".to_owned(),
+        }
     } else {
         "Reply…".to_owned()
     };
@@ -1048,4 +1109,60 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         .padding([4.0, 32.0, 14.0, 32.0])
         .width(Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use tasuke_models::PermissionMode;
+
+    use super::*;
+    use crate::app::{Page, ProjectItem};
+
+    #[test]
+    fn greeting_reflects_project_when_present() {
+        assert_eq!(home_greeting("Good morning", None), "Good morning.");
+        assert_eq!(home_greeting("Good morning", Some("Sekka")), "Good morning, what do you want to build in Sekka?");
+        assert_eq!(
+            home_greeting("Good evening", Some("WoW Quest Pilot")),
+            "Good evening, what do you want to build in WoW Quest Pilot?"
+        );
+    }
+
+    #[test]
+    fn intro_and_suggestions_adapt_to_project() {
+        assert!(home_intro(false, PermissionMode::Manual, None).starts_with("Ask about your computer."));
+        assert!(home_intro(false, PermissionMode::Manual, Some("Sekka")).starts_with("Ask about Sekka."));
+        assert!(home_intro(true, PermissionMode::Manual, Some("Sekka")).contains("Work on Sekka"));
+        assert!(home_intro(true, PermissionMode::Auto, Some("Sekka")).contains("Auto is on"));
+        assert!(home_intro(true, PermissionMode::Bypass, Some("Sekka")).contains("Bypass permissions is on"));
+
+        assert_eq!(home_suggestions(None).len(), SUGGESTIONS.len());
+        assert_eq!(home_suggestions(None)[0].text, SUGGESTIONS[0].text);
+        assert_eq!(home_suggestions(Some("Sekka")).len(), PROJECT_SUGGESTIONS.len());
+        assert_eq!(home_suggestions(Some("Sekka"))[0].text, PROJECT_SUGGESTIONS[0].text);
+    }
+
+    #[test]
+    fn active_project_name_resolves_display_name_and_fallbacks() {
+        let mut app = Tasuke::fixture("home").expect("home fixture");
+        let now = app.now();
+        app.projects.push(ProjectItem {
+            id: "sekka".into(),
+            name: "Sekka OS".into(),
+            paths: Vec::new(),
+            description: String::new(),
+            last_used: now,
+        });
+        let Page::Conversation(id) = app.page else { panic!("expected conversation") };
+        assert_eq!(active_project_name(&app, app.conversation(id).unwrap()), None);
+
+        app.conversation_mut(id).unwrap().project = Some("sekka".into());
+        assert_eq!(active_project_name(&app, app.conversation(id).unwrap()), Some("Sekka OS"));
+
+        app.conversation_mut(id).unwrap().project = Some("unknown-slug".into());
+        assert_eq!(active_project_name(&app, app.conversation(id).unwrap()), Some("unknown-slug"));
+
+        app.conversation_mut(id).unwrap().project = Some("   ".into());
+        assert_eq!(active_project_name(&app, app.conversation(id).unwrap()), None);
+    }
 }
