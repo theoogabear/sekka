@@ -13,27 +13,7 @@ use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as s
 use aizome_kit::{column, row};
 
 use crate::app::{ConvId, Conversation, MachineEntry, Msg, Page, PrState, ProjectItem, Tasuke};
-
-/// Whether a conversation matches every search word (title, project, repo, or user turns).
-fn matches(app: &Tasuke, c: &Conversation, words: &str) -> bool {
-    use crate::transcript::Body;
-    let has = |text: &str, word: &str| text.to_lowercase().contains(word);
-    words.to_lowercase().split_whitespace().all(|word| {
-        has(&c.title, word)
-            || c.project.as_deref().is_some_and(|p| {
-                has(&format!("@{p}"), word)
-                    || has(app.project_name(p), word)
-                    || app
-                        .projects
-                        .iter()
-                        .find(|proj| proj.id == p)
-                        .and_then(|proj| proj.paths.first())
-                        .and_then(|root| root.git_repo.as_deref())
-                        .is_some_and(|repo| has(repo, word))
-            })
-            || c.transcript.items.iter().any(|i| matches!(&i.body, Body::User { text, .. } if has(text, word)))
-    })
-}
+use crate::search::{SidebarMatch, sidebar_match};
 
 pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Msg> {
     let mut waiting = Vec::new();
@@ -44,7 +24,14 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
     let mut unassigned = Vec::new();
     let mut completed = Vec::new();
     let searching = !app.conversation_search.trim().is_empty();
-    for c in app.recent().into_iter().filter(|c| !searching || matches(app, c, &app.conversation_search)) {
+    let mut search_hits: HashMap<ConvId, SidebarMatch> = HashMap::new();
+    for c in app.recent() {
+        if searching {
+            let Some(m) = sidebar_match(app, c, &app.conversation_search) else {
+                continue;
+            };
+            search_hits.insert(c.id, m);
+        }
         if c.needs_you() {
             waiting.push(c);
         } else if c.is_busy() {
@@ -78,11 +65,30 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
     if let Some(error) = &app.sidebar_error {
         list.push(text(error.clone()).size(11.5).role(Role::Warning).wrap().into());
     }
+    if searching && !search_hits.is_empty() {
+        let total: usize = search_hits.values().map(|m| m.total_hits).sum();
+        let label = if total == 1 { "Sort 1 match…".to_owned() } else { format!("Sort all {total} matches…") };
+        list.push(
+            container(
+                button(label)
+                    .icon(Icon::Search)
+                    .compact()
+                    .on_press(Msg::SearchPaletteOpenFromSidebar)
+                    .tooltip("Open cross-session occurrence search (Enter / Cmd+Shift+F)")
+                    .width(Fill)
+                    .id("sidebar-open-search-palette"),
+            )
+            .padding([0.0, 4.0, 4.0, 4.0])
+            .width(Fill)
+            .into(),
+        );
+    }
     let projects: HashMap<_, _> = app.projects.iter().map(|p| (p.id.as_str(), p)).collect();
     let add_rows = |list: &mut Vec<Element<Msg>>, threads: Vec<&Conversation>| {
         for c in threads {
             let project = (!c.is_remote()).then(|| c.project.as_deref().and_then(|id| projects.get(id).copied())).flatten();
-            list.push(thread(app, c, project, current == Some(c.id)).key(c.id.0));
+            let hit = search_hits.get(&c.id);
+            list.push(thread(app, c, project, current == Some(c.id), hit).key(c.id.0));
         }
     };
     for (label, threads) in [("Waiting for you", waiting), ("Working", working), ("Pinned", pinned)] {
@@ -309,7 +315,13 @@ pub(super) fn hanko_badge(monogram: String, dye: Option<Role>, selected: bool) -
     stack_of(vec![bg.into(), label.into()]).width(16.0).height(16.0).into()
 }
 
-fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selected: bool) -> Element<Msg> {
+fn thread(
+    app: &Tasuke,
+    c: &Conversation,
+    project: Option<&ProjectItem>,
+    selected: bool,
+    search_hit: Option<&SidebarMatch>,
+) -> Element<Msg> {
     if app.renaming == Some(c.id) {
         let mut editor = column![
             text_field(&app.rename_draft)
@@ -379,6 +391,13 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
         row1.push(icon(Icon::Mic).size(11.0).role(accent).into());
     }
     row1.push(text(repo_label.clone()).size(11.0).weight(500.0).role(quiet).width(Fill).into());
+    if let Some(hit) = search_hit
+        && hit.total_hits > 0
+    {
+        let badge_role = if selected { Role::OnSelection } else { Role::Warning };
+        let count_text = if hit.total_hits == 1 { "1 hit".to_owned() } else { format!("{} hits", hit.total_hits) };
+        row1.push(text(count_text).mono().size(10.0).weight(600.0).role(badge_role).into());
+    }
     row1.push(text(time).mono().size(10.5).role(quiet).into());
 
     // Row 2: Waiting/Working square mark + uncluttered session title + unread dot.
@@ -498,16 +517,30 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
         row3.push(row_of(row3_right).align(Align::Center).spacing(7.0).into());
     }
 
-    let body = column![
-        row_of(row1).align(Align::Center).spacing(5.0).width(Fill),
-        row_of(row2).align(Align::Center).spacing(5.0).width(Fill),
-        row_of(row3).align(Align::Center).spacing(6.0).width(Fill),
-    ]
-    .padding([6.0, 9.0, 6.0, 9.0])
-    .spacing(2.5)
-    .width(Fill);
-    let item =
-        action(body.into(), Msg::Show(Page::Conversation(c.id)), tip, selected, None).id(format!("thread-{}", c.id.0));
+    let mut rows_col: Vec<Element<Msg>> = vec![
+        row_of(row1).align(Align::Center).spacing(5.0).width(Fill).into(),
+        row_of(row2).align(Align::Center).spacing(5.0).width(Fill).into(),
+    ];
+    if let Some(hit) = search_hit
+        && !hit.snippet.is_empty()
+        && hit.snippet_match.start < hit.snippet_match.end
+    {
+        rows_col.push(
+            container(super::search::highlighted_snippet(&hit.snippet, hit.snippet_match.clone(), 11.0, selected))
+                .padding([1.0, 0.0, 1.0, 0.0])
+                .width(Fill)
+                .into(),
+        );
+    }
+    rows_col.push(row_of(row3).align(Align::Center).spacing(6.0).width(Fill).into());
+
+    let body = column_of(rows_col).padding([6.0, 9.0, 6.0, 9.0]).spacing(2.5).width(Fill);
+    let click_msg = if search_hit.is_some() {
+        Msg::SidebarOpenSearchHit(c.id)
+    } else {
+        Msg::Show(Page::Conversation(c.id))
+    };
+    let item = action(body.into(), click_msg, tip, selected, None).id(format!("thread-{}", c.id.0));
     if c.is_remote() {
         item.into()
     } else {

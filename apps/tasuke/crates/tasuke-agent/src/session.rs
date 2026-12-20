@@ -744,6 +744,41 @@ pub fn search(dir: &DataDir, query: &str, exclude: Option<&SessionId>, limit: us
         let list = format_recent(limit);
         return if list.is_empty() { "No earlier conversations found.".into() } else { list };
     }
+    let mut sq = crate::session_search::SessionSearchQuery::new(trimmed_query);
+    sq.exclude_session = exclude.cloned();
+    sq.max_sessions = 5;
+    sq.max_hits_per_session = 2;
+    if let Ok(found) = crate::session_search::SessionSearchIndex::search(dir, &sq) {
+        if found.sessions.is_empty() {
+            let recent = format_recent(limit.saturating_sub(120));
+            return if recent.is_empty() {
+                format!("No earlier conversation mentions {query:?}.")
+            } else {
+                format!("No earlier conversation mentions {query:?}.\n\nRecent conversations:\n{recent}")
+            };
+        }
+        let mut out = String::new();
+        for m in found.sessions {
+            let snippet = m.hits.first().map(|h| h.snippet.as_str()).unwrap_or("");
+            let mut entry = format!(
+                "{} — {}\n  asked: {}\n  matched: {}\n",
+                day(m.updated),
+                m.title,
+                one_line(&m.first_asked, 160),
+                snippet,
+            );
+            if !m.changes_made.is_empty() {
+                entry.push_str(&format!("  changes made: {}\n", one_line(&m.changes_made.join("; "), 240)));
+            }
+            if out.len() + entry.len() > limit {
+                break;
+            }
+            out.push_str(&entry);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
     let mut hits = Vec::new();
     for s in &sessions {
         if exclude == Some(&s.id) {
@@ -964,7 +999,7 @@ pub(crate) fn stage_attachments(files_dir: &Path, turn: TurnNumber, attachments:
 }
 
 /// Every record that parses; a line cut off by a crash is skipped.
-fn read_records(path: &Path) -> io::Result<Vec<Record>> {
+pub(crate) fn read_records(path: &Path) -> io::Result<Vec<Record>> {
     let f = File::open(path)?;
     let mut out = Vec::new();
     for line in BufReader::new(f).split(b'\n') {

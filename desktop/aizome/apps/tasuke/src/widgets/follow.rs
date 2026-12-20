@@ -9,6 +9,7 @@
 //! `follow_end`); this is that rule ([`Follow`]) in a view of its own,
 //! with the kit's thin bars, wheel, keys and dragged thumb.
 
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -35,6 +36,103 @@ impl Default for Reading {
     }
 }
 
+/// Shared layout-time anchor passed between [`jump_column`], the active match's
+/// [`Prose`] widget, and [`FollowScroll`] so jumping to a search hit lands on
+/// the exact pixel in a single layout pass.
+#[derive(Clone, Default)]
+pub struct JumpAnchor {
+    row_y: Rc<Cell<Option<f64>>>,
+    inner_y: Rc<Cell<Option<f64>>>,
+}
+
+impl JumpAnchor {
+    pub fn new() -> JumpAnchor {
+        JumpAnchor::default()
+    }
+
+    pub fn reset(&self) {
+        self.row_y.set(None);
+        self.inner_y.set(None);
+    }
+
+    pub fn inner_slot(&self) -> Rc<Cell<Option<f64>>> {
+        self.inner_y.clone()
+    }
+
+    pub fn set_row_y(&self, y: f64) {
+        self.row_y.set(Some(y));
+    }
+
+    pub fn take_inner(&self) -> Option<f64> {
+        self.inner_y.replace(None)
+    }
+
+    pub fn row_y(&self) -> Option<f64> {
+        self.row_y.get()
+    }
+}
+
+/// Vertical column that lays out transcript rows in order and reports the
+/// content-space Y of `target_index` (plus any sub-item match offset recorded
+/// by an inner `ProseWidget`) into `anchor` during layout.
+pub fn jump_column<Msg: Clone + Send + 'static>(
+    children: Vec<Element<Msg>>,
+    target_index: Option<usize>,
+    top_pad: f64,
+    anchor: Option<JumpAnchor>,
+    max_width: f64,
+) -> Element<Msg> {
+    use aizome_kit::Layoutable;
+    Element::new(JumpColumnWidget { target_index, top_pad, anchor }, children)
+        .width(aizome_kit::layout::Length::Fill)
+        .max_width(max_width)
+}
+
+struct JumpColumnWidget {
+    target_index: Option<usize>,
+    top_pad: f64,
+    anchor: Option<JumpAnchor>,
+}
+
+impl Widget for JumpColumnWidget {
+    fn name(&self) -> &'static str {
+        "jump-column"
+    }
+
+    fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
+        let width = if bc.max.width.is_finite() { bc.max.width } else { bc.min.width };
+        let child_bc = Constraints { min: Size::new(width, 0.0), max: Size::new(width, f64::INFINITY) };
+        let mut y = 0.0;
+        for i in 0..cx.child_count() {
+            if self.target_index == Some(i)
+                && let Some(anchor) = &self.anchor
+            {
+                anchor.take_inner();
+            }
+            let s = cx.layout_child(i, child_bc);
+            cx.place_child(i, Point::new(0.0, y));
+            if self.target_index == Some(i)
+                && let Some(anchor) = &self.anchor
+            {
+                let inner = anchor.take_inner().unwrap_or(0.0).clamp(0.0, s.height.max(0.0));
+                anchor.set_row_y(self.top_pad + y + inner);
+            }
+            y += s.height;
+        }
+        bc.constrain(Size::new(width, y))
+    }
+
+    fn paint(&self, _cx: &mut PaintCx) {}
+
+    fn hash(&self, h: &mut PaintHasher) {
+        h.add(&("jump-column", self.target_index));
+    }
+
+    fn hover_paints(&self) -> bool {
+        false
+    }
+}
+
 /// The rule, apart from any widget: the offset after a layout or a
 /// scroll, and whether the view follows the end.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -46,6 +144,7 @@ pub struct Follow {
     pub at_end: bool,
     laid: bool,
     token: Option<u64>,
+    last_jump: Option<u64>,
 }
 
 impl Follow {
@@ -85,6 +184,20 @@ impl Follow {
         self.laid = true;
     }
 
+    /// Jump to bring `target_y` into the upper third of the viewport whenever
+    /// `seq` advances (called right after [`Follow::laid_out`]).
+    pub fn apply_jump(&mut self, seq: Option<u64>, target_y: Option<f64>) {
+        let Some(seq) = seq.filter(|&s| s > 0) else { return };
+        let Some(y) = target_y else { return };
+        if self.last_jump == Some(seq) {
+            return;
+        }
+        self.last_jump = Some(seq);
+        let desired = (y - self.viewport * 0.28).clamp(0.0, self.max()).round();
+        self.offset = desired;
+        self.at_end = self.offset >= self.max() - 1.0 && self.max() <= 0.0;
+    }
+
     /// The reader moved it by `dy`: whether it moved.
     pub fn scroll_by(&mut self, dy: f64) -> bool {
         let before = self.offset;
@@ -106,13 +219,23 @@ pub struct FollowScroll<Msg> {
     child: Element<Msg>,
     token: Option<u64>,
     restore: Reading,
+    jump_seq: Option<u64>,
+    jump_anchor: Option<JumpAnchor>,
     on_read: Option<Rc<dyn Fn(Reading) -> MsgFn>>,
     _m: PhantomData<fn() -> Msg>,
 }
 
 /// `child`, scrolled, following its end.
 pub fn follow_scroll<Msg>(child: impl Into<Element<Msg>>) -> FollowScroll<Msg> {
-    FollowScroll { child: child.into(), token: None, restore: Reading::default(), on_read: None, _m: PhantomData }
+    FollowScroll {
+        child: child.into(),
+        token: None,
+        restore: Reading::default(),
+        jump_seq: None,
+        jump_anchor: None,
+        on_read: None,
+        _m: PhantomData,
+    }
 }
 
 impl<Msg: Clone + Send + 'static> FollowScroll<Msg> {
@@ -128,6 +251,13 @@ impl<Msg: Clone + Send + 'static> FollowScroll<Msg> {
         self
     }
 
+    /// Jump to the Y coordinate recorded in `anchor` whenever `seq` advances.
+    pub fn jump_to(mut self, seq: u64, anchor: JumpAnchor) -> Self {
+        self.jump_seq = Some(seq);
+        self.jump_anchor = Some(anchor);
+        self
+    }
+
     /// Told where the reader is once scrolling pauses, and at once when
     /// they reach or leave the end.
     pub fn on_read(mut self, f: impl Fn(Reading) -> Msg + 'static) -> Self {
@@ -139,7 +269,13 @@ impl<Msg: Clone + Send + 'static> FollowScroll<Msg> {
 impl<Msg: Clone + Send + 'static> From<FollowScroll<Msg>> for Element<Msg> {
     fn from(s: FollowScroll<Msg>) -> Element<Msg> {
         use aizome_kit::Layoutable;
-        let w = FollowWidget { token: s.token, restore: s.restore, on_read: s.on_read };
+        let w = FollowWidget {
+            token: s.token,
+            restore: s.restore,
+            jump_seq: s.jump_seq,
+            jump_anchor: s.jump_anchor,
+            on_read: s.on_read,
+        };
         Element::new(w, vec![s.child]).width(aizome_kit::layout::Length::Fill).height(aizome_kit::layout::Length::Fill)
     }
 }
@@ -147,6 +283,8 @@ impl<Msg: Clone + Send + 'static> From<FollowScroll<Msg>> for Element<Msg> {
 struct FollowWidget {
     token: Option<u64>,
     restore: Reading,
+    jump_seq: Option<u64>,
+    jump_anchor: Option<JumpAnchor>,
     on_read: Option<Rc<dyn Fn(Reading) -> MsgFn>>,
 }
 
@@ -240,12 +378,17 @@ impl Widget for FollowWidget {
         let unbounded = |v: f64| if v.is_finite() { v } else { 0.0 };
         let size = Size::new(unbounded(bc.max.width), unbounded(bc.max.height));
         let child_bc = Constraints { min: Size::new(size.width, 0.0), max: Size::new(size.width, f64::INFINITY) };
+        if let Some(anchor) = &self.jump_anchor {
+            anchor.reset();
+        }
         let content = if cx.child_count() > 0 { cx.layout_child(0, child_bc) } else { Size::ZERO };
-        let (token, restore) = (self.token, self.restore);
+        let (token, restore, jump_seq) = (self.token, self.restore, self.jump_seq);
+        let target_y = self.jump_anchor.as_ref().and_then(JumpAnchor::row_y);
         let st = cx.state::<FollowState>();
         st.viewport_width = size.width;
         let f = st.follow.get_or_insert_with(|| Follow::restored(restore));
         f.laid_out(content.height, size.height, token);
+        f.apply_jump(jump_seq, target_y);
         let offset = f.offset;
         let moved = st.laid.filter(|l| *l != offset).map(|l| l - offset);
         st.laid = Some(offset);
@@ -455,5 +598,23 @@ mod tests {
         // The token it was shown with isn't a request to go to the end.
         f.laid_out(2100.0, 500.0, Some(7));
         assert_eq!(f.offset, 240.0);
+    }
+
+    #[test]
+    fn jump_positions_target_in_upper_third_once_per_sequence() {
+        let mut f = Follow::restored(Reading::default());
+        f.laid_out(2000.0, 500.0, Some(1));
+        assert_eq!(f.offset, 1500.0);
+        // Jump to y = 800 -> 800 - 500 * 0.28 = 660.
+        f.apply_jump(Some(1), Some(800.0));
+        assert_eq!((f.offset, f.at_end), (660.0, false));
+        // Reader scrolls manually; same seq does not snap back.
+        f.scroll_by(100.0);
+        f.laid_out(2000.0, 500.0, Some(1));
+        f.apply_jump(Some(1), Some(800.0));
+        assert_eq!(f.offset, 760.0);
+        // Next jump seq snaps to the new match.
+        f.apply_jump(Some(2), Some(300.0));
+        assert_eq!(f.offset, 160.0);
     }
 }

@@ -2,6 +2,7 @@
 //! composer, things to ask) until something is sent, then its transcript
 //! with the composer under it.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -17,10 +18,11 @@ use crate::app::{ComposerMenu, ConvId, Conversation, ModelState, Msg, ProjectPic
 use crate::attachments::{self, Attachment};
 use crate::fold::{self, Row};
 use crate::markdown::view::{self as md, Look};
+use crate::search::ActiveHighlights;
 use crate::thumb::Thumb;
 use crate::transcript::Body;
 use crate::widgets::composer::{composer, paste_catch};
-use crate::widgets::follow::follow_scroll;
+use crate::widgets::follow::{JumpAnchor, follow_scroll, jump_column};
 use crate::widgets::prose::prose;
 
 /// Answers' text size.
@@ -101,10 +103,15 @@ fn markdown_image(app: &Tasuke, path: &Path, alt: &str, url: &str) -> Element<Ms
 
 pub fn view(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let id = c.id;
-    let body = if c.is_empty() { home(app, c) } else { transcript(app, c) };
-    let content = column![header(app, c), container(body).width(Fill).height(Fill), composer_bar(app, c)]
-        .width(Fill)
-        .height(Fill);
+    let hl = (!c.is_empty()).then(|| ActiveHighlights::build(c, &app.transcript_find)).flatten();
+    let body = if c.is_empty() { home(app, c) } else { transcript(app, c, hl.as_ref()) };
+    let mut parts: Vec<Element<Msg>> = vec![header(app, c)];
+    if app.transcript_find.open && !c.is_empty() {
+        parts.push(super::search::find_bar(app, c, hl.as_ref()));
+    }
+    parts.push(container(body).width(Fill).height(Fill).into());
+    parts.push(composer_bar(app, c));
+    let content = column_of(parts).width(Fill).height(Fill);
     let droppable = mouse_area(content).on_drop(move |d| Msg::Drop(id, d)).width(Fill).height(Fill);
     paste_catch(droppable, move |plain| Msg::Paste(id, plain))
 }
@@ -535,21 +542,36 @@ fn gap(prev: Option<&Body>, this: &Body) -> f64 {
     }
 }
 
-fn transcript(app: &Tasuke, c: &Conversation) -> Element<Msg> {
+fn transcript(app: &Tasuke, c: &Conversation, hl: Option<&ActiveHighlights>) -> Element<Msg> {
     let items = &c.transcript.items;
     let rows = fold::rows(items);
     let answer = look(app, Role::Text, ANSWER);
+    let active_item_id = hl.and_then(ActiveHighlights::active_item_id);
+    let jump_seq = hl.map_or(0, |h| h.jump_seq);
+    let anchor = (jump_seq > 0 && active_item_id.is_some()).then(JumpAnchor::new);
+
     let mut children: Vec<Element<Msg>> = Vec::with_capacity(rows.len() + 1);
     let mut prev: Option<&Body> = None;
+    let mut target_row_index: Option<usize> = None;
+
     for r in &rows {
+        let row_idx = children.len();
+        let is_target_row = active_item_id.is_some_and(|aid| match r {
+            Row::Item(i) => items[*i].id == aid,
+            Row::Looked(run) => run.items.iter().any(|&i| items[i].id == aid),
+        });
+        if is_target_row {
+            target_row_index = Some(row_idx);
+        }
+        let active_y = is_target_row.then(|| anchor.as_ref().map(JumpAnchor::inner_slot)).flatten();
         let (first, el, key) = match r {
             Row::Item(i) => {
                 let item = &items[*i];
-                (&item.body, item_view(app, c, *i, &answer), item.id)
+                (&item.body, item_view(app, c, *i, &answer, hl, active_y), item.id)
             }
             Row::Looked(run) => {
                 let first = &items[run.items[0]].body;
-                (first, cards::looked(app, c, run), run.key)
+                (first, cards::looked(app, c, run, hl, active_y), run.key)
             }
         };
         let g = gap(prev, first);
@@ -563,13 +585,21 @@ fn transcript(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         children.push(container(w).padding([12.0, 0.0, 0.0, 0.0]).key("working").into());
     }
     let id = c.id;
-    let content = container(column_of(children).max_width(READING))
+    let list_el = if let Some(ref a) = anchor {
+        jump_column(children, target_row_index, 24.0, Some(a.clone()), READING)
+    } else {
+        column_of(children).max_width(READING).into()
+    };
+    let content = container(list_el)
         .align_x(Align::Center)
         .padding([24.0, 32.0, 28.0, 32.0])
         .width(Fill);
-    let scroller: Element<Msg> =
-        follow_scroll(content).scroll_to_end(c.sent).restore(c.reading).on_read(move |r| Msg::Read(id, r)).into();
-    scroller.key(("transcript", id.0))
+    let mut scroller =
+        follow_scroll(content).scroll_to_end(c.sent).restore(c.reading).on_read(move |r| Msg::Read(id, r));
+    if let Some(a) = anchor {
+        scroller = scroller.jump_to(jump_seq, a);
+    }
+    Element::from(scroller).key(("transcript", id.0))
 }
 
 /// While a turn runs with nothing showing it yet: what it's doing.
@@ -615,19 +645,32 @@ fn working(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> {
     )
 }
 
-fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<'_, Msg>) -> Element<Msg> {
+fn item_view(
+    app: &Tasuke,
+    c: &Conversation,
+    index: usize,
+    answer: &Look<'_, Msg>,
+    hl: Option<&ActiveHighlights>,
+    active_y: Option<Rc<Cell<Option<f64>>>>,
+) -> Element<Msg> {
     let items = &c.transcript.items;
     let item = &items[index];
     match &item.body {
         Body::User { text, attachments, .. } => {
             let mut parts: Vec<Element<Msg>> = Vec::new();
             if !text.is_empty() {
-                parts.push(
-                    prose([(Span::new(text.clone()).weight(600.0), None)])
-                        .font(FontSpec::ui(ANSWER))
-                        .line_height(1.4)
-                        .into(),
-                );
+                let ranges = hl.map_or_else(Vec::new, |h| h.for_block(item.id, 0));
+                let report = if ranges.iter().any(|(_, active)| *active) { active_y } else { None };
+                let mut p = prose([(Span::new(text.clone()).weight(600.0), None)])
+                    .font(FontSpec::ui(ANSWER))
+                    .line_height(1.4);
+                if !ranges.is_empty() {
+                    p = p.highlights(ranges);
+                }
+                if let Some(slot) = report {
+                    p = p.report_active_y(slot);
+                }
+                parts.push(p.into());
             }
             if !attachments.is_empty() {
                 parts.push(sent_attachments_view(app, attachments));
@@ -645,7 +688,7 @@ fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<'_, Msg
                 || c.is_busy() && index + 1 == items.len()
                 || items.get(index + 1).is_some_and(|n| !matches!(n.body, Body::User { .. })) =>
         {
-            md::doc(&a.doc, answer)
+            md::doc_with_highlights(&a.doc, answer, item.id, hl, active_y)
         }
         Body::Answer(a) => {
             let copy =
@@ -667,10 +710,13 @@ fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<'_, Msg
                 }
                 None => row![spacer(), copy],
             };
-            column![md::doc(&a.doc, answer), footer].spacing(2.0).width(Fill).into()
+            column![md::doc_with_highlights(&a.doc, answer, item.id, hl, active_y), footer]
+                .spacing(2.0)
+                .width(Fill)
+                .into()
         }
-        Body::Reasoning(r) => cards::reasoning(c, item.id, r),
-        Body::Tool(t) => cards::tool(app, c, item.id, t),
+        Body::Reasoning(r) => cards::reasoning(c, item.id, r, hl, active_y),
+        Body::Tool(t) => cards::tool(app, c, item.id, t, hl, active_y),
         Body::Notice { level, text } => {
             let now = match items.get(index + 1).map(|i| &i.body) {
                 Some(Body::Error { .. }) => cards::NoticeNow::Failed,

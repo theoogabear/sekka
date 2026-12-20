@@ -1463,6 +1463,110 @@ pub fn start_remote(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
     });
 }
 
+/// Query reachable peer daemons in parallel via their FTS5 `SearchSessions` RPC.
+pub fn search_remote_peers(
+    generation: u64,
+    peers: Vec<(String, String)>,
+    query: String,
+    project: Option<String>,
+    role: crate::search::RoleFilter,
+    sort: crate::search::SortOrder,
+    cx: &mut Cx<Msg>,
+) {
+    use crate::search::{HitKind, RemoteHitTarget, RoleFilter, SearchHit, SessionResult, SortOrder};
+    cx.spawn(move || {
+        use std::time::Duration;
+        let roles = match role {
+            RoleFilter::All => Vec::new(),
+            RoleFilter::User => vec![agent::SearchRole::Title, agent::SearchRole::User],
+            RoleFilter::Assistant => vec![agent::SearchRole::Assistant, agent::SearchRole::Notice, agent::SearchRole::Error],
+            RoleFilter::Tools => vec![agent::SearchRole::Tool],
+            RoleFilter::Thoughts => vec![agent::SearchRole::Thought],
+        };
+        let mut sq = agent::SessionSearchQuery::new(query);
+        sq.project = project;
+        sq.roles = roles;
+        sq.sort = match sort {
+            SortOrder::Relevance => agent::SearchSort::Relevance,
+            SortOrder::Recent => agent::SearchSort::Recent,
+        };
+        sq.max_sessions = 20;
+        sq.max_hits_per_session = 6;
+
+        let mut results: Vec<SessionResult> = std::thread::scope(|scope| {
+            let handles: Vec<_> = peers
+                .into_iter()
+                .map(|(machine, address)| {
+                    let sq = sq.clone();
+                    scope.spawn(move || {
+                        let client = tasuke_daemon::DaemonClient::machine(&address).with_timeout(Duration::from_secs(4));
+                        let found = client.search_sessions(sq).ok()?;
+                        let mapped: Vec<SessionResult> = found
+                            .sessions
+                            .into_iter()
+                            .map(|m| {
+                                let updated = millis(m.updated);
+                                let target = RemoteHitTarget {
+                                    machine: machine.clone(),
+                                    address: address.clone(),
+                                    session_id: m.session_id.as_str().to_owned(),
+                                    title: m.title.clone(),
+                                    project: m.project.clone(),
+                                    updated,
+                                };
+                                let hits: Vec<SearchHit> = m
+                                    .hits
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, h)| SearchHit {
+                                        conv: None,
+                                        remote: Some(target.clone()),
+                                        item_id: None,
+                                        kind: match h.role {
+                                            agent::SearchRole::Title => HitKind::Title,
+                                            agent::SearchRole::User => HitKind::User,
+                                            agent::SearchRole::Assistant => HitKind::Assistant,
+                                            agent::SearchRole::Thought => HitKind::Thought,
+                                            agent::SearchRole::Tool => HitKind::Tool,
+                                            agent::SearchRole::Notice => HitKind::Notice,
+                                            agent::SearchRole::Error => HitKind::Error,
+                                        },
+                                        block_id: 0,
+                                        byte_range: 0..0,
+                                        occurrence_in_conv: i,
+                                        snippet: h.snippet,
+                                        snippet_match: h.match_start..h.match_end,
+                                    })
+                                    .collect();
+                                SessionResult {
+                                    conv: None,
+                                    remote: Some(target),
+                                    title: m.title,
+                                    project: m.project,
+                                    updated,
+                                    total_hits: m.total_hits,
+                                    score: m.score,
+                                    hits,
+                                }
+                            })
+                            .collect();
+                        Some(mapped)
+                    })
+                })
+                .collect();
+            let mut out = Vec::new();
+            for h in handles {
+                if let Ok(Some(list)) = h.join() {
+                    out.extend(list);
+                }
+            }
+            out
+        });
+        results.sort_by(|a, b| b.score.cmp(&a.score).then(b.updated.cmp(&a.updated)));
+        Msg::SearchPaletteRemoteResults { generation, results }
+    });
+}
+
 /// Fetch a peer session's full saved transcript and current status off the UI thread.
 pub fn fetch_remote_transcript(conv_id: ConvId, address: String, session_id: String, cx: &mut Cx<Msg>) {
     cx.spawn(move || {

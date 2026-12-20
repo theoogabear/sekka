@@ -452,6 +452,7 @@ pub fn permitted(req: &Request) -> Result<(), String> {
         | Request::GetUsage { .. }
         | Request::GetLimits { .. }
         | Request::GetTelemetry { .. }
+        | Request::SearchSessions { .. }
         | Request::Subscribe { .. } => Ok(()),
         Request::StartTurn { source: TurnSource::Chat, preflight_frame_id: None, .. } => Ok(()),
         Request::StartTurn { .. } => refuse("Voice, routine and screen-capture turns"),
@@ -755,5 +756,11 @@ pub(crate) mod tests {
 
         assert!(permitted(&Request::GetTelemetry { refresh: false }).is_ok());
         assert!(permitted(&Request::GetTelemetry { refresh: true }).is_ok());
+        assert!(
+            permitted(&Request::SearchSessions {
+                query: tasuke_agent::SessionSearchQuery::new("pipewire"),
+            })
+            .is_ok()
+        );
     }
 }

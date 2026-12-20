@@ -3974,6 +3974,133 @@ fn empty_session_home_reflects_active_project() {
     assert!(texts.iter().any(|t| t == "Give my computer a check-up"));
 }
 
+#[test]
+fn session_search_palette_find_bar_auto_expand_and_sidebar_snippets() {
+    use tasuke_window::agent::{Approval, Event, ToolCall, ToolOutput};
+    use tasuke_window::app::{ConvId, Conversation};
+    use tasuke_window::search::{ResultLayout, RoleFilter};
+    use tasuke_window::transcript::Transcript;
+
+    let mut app = Tasuke::fixture("home").expect("home fixture");
+    let now = app.now();
+
+    // Session 1: contains hits in User, Reasoning (inside collapsed Looked run),
+    // Tool output (inside collapsed Looked run), and Assistant Markdown.
+    let mut t1 = Transcript::new();
+    t1.user("My audio output stopped after waking from sleep", now - 30_000);
+    t1.apply(Event::ReasoningDelta { text: "Inspecting PipeWire ACP mixer state.".into() }, now - 29_000);
+    t1.apply(
+        Event::ToolCall {
+            id: "c1".into(),
+            call: ToolCall::new("read_file", serde_json::json!({"path": "/etc/wireplumber/main.lua"})),
+            needs: Approval::None,
+        },
+        now - 28_000,
+    );
+    t1.apply(
+        Event::ToolOutput {
+            id: "c1".into(),
+            output: ToolOutput {
+                text: "PipeWire rear lineout auto-mute disabled".into(),
+                ..ToolOutput::default()
+            },
+        },
+        now - 27_000,
+    );
+    t1.apply(
+        Event::TextDelta { text: "Fixed **PipeWire** by disabling ALSA Auto-Mute Mode on rear line out.".into() },
+        now - 26_000,
+    );
+    let mut c1 = Conversation::new_for_test(ConvId(901), now - 30_000);
+    c1.title = "Rear line out audio".into();
+    c1.updated = now - 26_000;
+    c1.transcript = t1;
+
+    // Session 2: contains a hit ONLY in the assistant reply (not title or user prompt).
+    let mut t2 = Transcript::new();
+    t2.user("Check my headset balance", now - 10_000);
+    t2.apply(
+        Event::TextDelta { text: "Separated Game and Chat sliders via WirePlumber and PipeWire PCM 0.".into() },
+        now - 9_000,
+    );
+    let mut c2 = Conversation::new_for_test(ConvId(902), now - 10_000);
+    c2.title = "Headset sliders".into();
+    c2.updated = now - 9_000;
+    c2.transcript = t2;
+
+    app.conversations.push(c1);
+    app.conversations.push(c2);
+
+    let mut h = harness_from(app);
+    let w = h.window();
+
+    // 1. Open global session search palette and search "PipeWire" across all sessions
+    // (the two test sessions + the fixture's "My sound stopped working" session).
+    h.send(Msg::SearchPaletteOpen);
+    h.send(Msg::SearchPaletteQuery("PipeWire".into()));
+    let palette_texts = h.texts(w);
+    assert!(palette_texts.iter().any(|t| t == "Search sessions"), "{palette_texts:?}");
+    assert!(palette_texts.iter().any(|t| t == "6 matches in 3 sessions"), "{palette_texts:?}");
+    assert!(palette_texts.iter().any(|t| t == "Rear line out audio"), "{palette_texts:?}");
+    assert!(palette_texts.iter().any(|t| t == "Headset sliders"), "{palette_texts:?}");
+    assert!(palette_texts.iter().any(|t| t == "My sound stopped working"), "{palette_texts:?}");
+
+    // Toggle flat occurrences layout, filter to Tool hits, and switch sort to Most recent
+    // so our newly added session 901 ranks ahead of the older fixture session.
+    h.send(Msg::SearchPaletteToggleLayout);
+    assert_eq!(h.program().search_palette.as_ref().unwrap().layout, ResultLayout::Occurrences);
+    h.send(Msg::SearchPaletteRole(RoleFilter::Tools));
+    h.send(Msg::SearchPaletteToggleSort);
+
+    // Jump to the tool hit inside session 901 -> switches session, auto-expands the
+    // collapsed work-log drawer + tool output, opens find bar, and bumps jump_seq.
+    h.send(Msg::SearchPaletteJump(0));
+    assert!(h.program().search_palette.is_none());
+    assert_eq!(current(&h), ConvId(901));
+    assert!(h.program().transcript_find.open);
+    assert!(h.program().transcript_find.jump_seq > 0);
+    let conv1 = h.program().conversation(ConvId(901)).unwrap();
+    assert!(!conv1.open.is_empty(), "jumping to a folded tool hit must auto-expand its work-log drawer and card");
+    let jumped_texts = h.texts(w);
+    assert!(
+        jumped_texts.iter().any(|t| t.contains("PipeWire rear lineout auto-mute disabled")),
+        "expanded tool output must be visible after jump: {jumped_texts:?}"
+    );
+    assert!(jumped_texts.iter().any(|t| t == "1 / 1"), "{jumped_texts:?}");
+
+    // 2. Broaden in-conversation find to All roles and cycle Next / Prev.
+    h.send(Msg::FindRole(RoleFilter::All));
+    let all_texts = h.texts(w);
+    assert!(all_texts.iter().any(|t| t == "1 / 3"), "{all_texts:?}");
+    let seq_before = h.program().transcript_find.jump_seq;
+    h.send(Msg::FindNext);
+    assert!(h.program().transcript_find.jump_seq > seq_before);
+    assert!(h.texts(w).iter().any(|t| t == "2 / 3"));
+    h.send(Msg::FindPrev);
+    assert!(h.texts(w).iter().any(|t| t == "1 / 3"));
+
+    // Promote current query back to global palette, then close.
+    h.send(Msg::FindPromoteGlobal);
+    assert!(h.program().search_palette.is_some());
+    h.send(Msg::SearchPaletteClose);
+    h.send(Msg::FindClose);
+    assert!(!h.program().transcript_find.open);
+
+    // 3. Sidebar search now finds assistant-only words ("PCM 0") and opens with find bar active.
+    h.send(Msg::ConversationSearch("PCM 0".into()));
+    let sb_texts = h.texts(w);
+    assert!(sb_texts.iter().any(|t| t == "Headset sliders"), "{sb_texts:?}");
+    assert!(sb_texts.iter().any(|t| t == "1 hit"), "{sb_texts:?}");
+    assert!(sb_texts.iter().any(|t| t == "Sort 1 match…"), "{sb_texts:?}");
+    assert!(h.find_id(w, "thread-902").is_some());
+    assert!(h.find_id(w, "thread-901").is_none());
+    h.send(Msg::SidebarOpenSearchHit(ConvId(902)));
+    assert_eq!(current(&h), ConvId(902));
+    assert!(h.program().transcript_find.open);
+    assert_eq!(h.program().transcript_find.query, "PCM 0");
+    assert!(h.texts(w).iter().any(|t| t == "1 / 1"));
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }

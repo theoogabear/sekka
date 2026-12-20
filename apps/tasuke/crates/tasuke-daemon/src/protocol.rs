@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use tasuke_agent::{
-    CallId, CaptureTarget, Decision, Entry, Event, Level, PreflightInfo, SessionId, Timestamp, ToolCall, ToolOutput,
-    TurnNumber, VisionPolicy,
+    CallId, CaptureTarget, Decision, Entry, Event, Level, PreflightInfo, SessionId, SessionSearchQuery,
+    SessionSearchResults, Timestamp, ToolCall, ToolOutput, TurnNumber, VisionPolicy,
 };
 use tasuke_models::{
     CloudProvider, MachineTelemetry, ProviderProbeOutcome, RateLimitStore, ToolsConfig, UsageRange, UsageReport,
@@ -212,6 +212,10 @@ pub enum Request {
         #[serde(default)]
         refresh: bool,
     },
+    /// Full-text search across saved conversations via the incremental FTS5 index.
+    SearchSessions {
+        query: SessionSearchQuery,
+    },
     /// Upgrade this socket connection into a live push stream of [`DaemonEvent`]s.
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -271,6 +275,7 @@ pub enum ResponseData {
         outcomes: Vec<ProviderProbeOutcome>,
     },
     Telemetry(MachineTelemetry),
+    SearchResults(SessionSearchResults),
     Accepted,
     Subscribed,
 }

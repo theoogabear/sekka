@@ -22,6 +22,7 @@ mod permissions;
 mod projects;
 mod prompt;
 mod rows;
+mod search;
 mod sidebar;
 mod tools;
 mod usage;
@@ -71,7 +72,9 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     // Keep the conversation at the same tree position while a panel is open.
     // Its editor, transcript scroll and drag state must survive dismissal.
     let mut layers = vec![content];
-    if let Some(picker) = &app.project_picker {
+    if let Some(palette) = &app.search_palette {
+        layers.push(search::palette_overlay(app, palette));
+    } else if let Some(picker) = &app.project_picker {
         layers.push(projects::picker_overlay(app, picker));
     } else if let Some(panel) = &app.composer_panel {
         let (body, align_end, max_w, fixed_w) = match panel {
@@ -270,6 +273,7 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
                 search_field(&app.conversation_search)
                     .placeholder("Search")
                     .on_change(Msg::ConversationSearch)
+                    .on_submit(Msg::SearchPaletteOpenFromSidebar)
                     .width(Fill)
                     .id("conversation-search"),
             )

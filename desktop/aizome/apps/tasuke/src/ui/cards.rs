@@ -2,6 +2,10 @@
 //! printed), runs of looking folded into one line, the approval card, a
 //! screenshot's thumbnail, notices and errors.
 
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
+
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::Cursor;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
@@ -12,6 +16,7 @@ use crate::app::{ConvId, Conversation, Msg, Tasuke};
 use crate::approval::Gate;
 use crate::diff;
 use crate::fold::{Run, WorkCategory, WorkFilter, shorten_display};
+use crate::search::ActiveHighlights;
 use crate::thumb::{self, Thumb};
 use crate::transcript::{Body, Reasoning, Tool, ToolState};
 use crate::widgets::prose::prose;
@@ -32,7 +37,13 @@ fn opener(line: impl Into<Element<Msg>>, conv: ConvId, key: u64) -> Element<Msg>
     Element::from(tap(line, Msg::Toggle(conv, key)).bleed(6.0)).width(Fill)
 }
 
-pub fn reasoning(c: &Conversation, key: u64, r: &Reasoning) -> Element<Msg> {
+pub fn reasoning(
+    c: &Conversation,
+    key: u64,
+    r: &Reasoning,
+    hl: Option<&ActiveHighlights>,
+    active_y: Option<Rc<Cell<Option<f64>>>>,
+) -> Element<Msg> {
     let open = c.open.contains(&key);
     let words = match r.seconds() {
         Some(s) => format!("Thought for {s} s"),
@@ -41,28 +52,43 @@ pub fn reasoning(c: &Conversation, key: u64, r: &Reasoning) -> Element<Msg> {
     // Its first words, while it's closed: what it was about.
     let gist = r.text.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
     let (glyph, role) = if r.ended.is_none() { (Icon::Ellipsis, Role::Accent) } else { (Icon::Ellipsis, Role::Text3) };
-    let line = row![
-        icon(glyph).size(14.0).role(role),
-        text(words).size(12.5).role(Role::Text3),
-        text(if open { String::new() } else { gist }).size(12.0).italic().role(Role::Faint).width(Fill),
-        chevron(open),
-    ]
-    .spacing(8.0)
-    .padding([3.0, 0.0])
-    .width(Fill);
+    let match_count = hl.map_or(0, |h| h.item_count(key));
+    let mut head_parts: Vec<Element<Msg>> = vec![
+        icon(glyph).size(14.0).role(role).into(),
+        text(words).size(12.5).role(Role::Text3).into(),
+        text(if open { String::new() } else { gist }).size(12.0).italic().role(Role::Faint).width(Fill).into(),
+    ];
+    if !open && match_count > 0 {
+        let label = if match_count == 1 { "1 match".to_owned() } else { format!("{match_count} matches") };
+        head_parts.push(
+            container(text(label).mono().size(10.5).weight(600.0).role(Role::Warning))
+                .padding([1.0, 6.0])
+                .fill(Tone::Sunk)
+                .into(),
+        );
+    }
+    head_parts.push(chevron(open));
+    let line = row_of(head_parts).align(Align::Center).spacing(8.0).padding([3.0, 0.0]).width(Fill);
     let head = opener(line, c.id, key);
     if !open {
         return head;
     }
-    let body = container(
-        prose([(Span::new(r.text.trim().to_owned()).italic(), None)])
-            .font(FontSpec::ui(13.0))
-            .role(Role::Text2)
-            .line_height(1.45),
-    )
-    .edges(Edge::Line2, Sides::LEFT)
-    .padding([2.0, 0.0, 4.0, 12.0])
-    .width(Fill);
+    let ranges = hl.map_or_else(Vec::new, |h| h.for_block(key, 0));
+    let report = if ranges.iter().any(|(_, active)| *active) { active_y } else { None };
+    let mut p = prose([(Span::new(r.text.trim().to_owned()).italic(), None)])
+        .font(FontSpec::ui(13.0))
+        .role(Role::Text2)
+        .line_height(1.45);
+    if !ranges.is_empty() {
+        p = p.highlights(ranges);
+    }
+    if let Some(slot) = report {
+        p = p.report_active_y(slot);
+    }
+    let body = container(p)
+        .edges(Edge::Line2, Sides::LEFT)
+        .padding([2.0, 0.0, 4.0, 12.0])
+        .width(Fill);
     column![head, container(body).padding([2.0, 0.0, 4.0, 6.0]).width(Fill)].width(Fill).into()
 }
 
@@ -130,7 +156,12 @@ fn output_text(t: &Tool) -> String {
 }
 
 /// What a call printed, and why it was run, under its line.
-fn details(t: &Tool) -> Element<Msg> {
+fn details(
+    key: u64,
+    t: &Tool,
+    hl: Option<&ActiveHighlights>,
+    active_y: Option<Rc<Cell<Option<f64>>>>,
+) -> Element<Msg> {
     let mut parts: Vec<Element<Msg>> = Vec::new();
     if let Some(p) = &t.described.purpose {
         parts.push(text(format!("Why: {p}")).size(12.0).role(Role::Text3).wrap().line_height(1.4).into());
@@ -165,11 +196,22 @@ fn details(t: &Tool) -> Element<Msg> {
                 .into(),
         );
     }
-    let out = output_text(t);
-    if !out.is_empty() {
-        parts.push(output_box(&out));
-    } else if matches!(t.state, ToolState::Done { .. }) {
-        parts.push(text("It printed nothing.").size(12.0).role(Role::Text3).into());
+    let out_ranges = hl.map_or_else(Vec::new, |h| h.for_block(key, 1));
+    if !out_ranges.is_empty()
+        && let Some(o) = &t.output
+    {
+        let raw = o.text.trim();
+        if !raw.is_empty() {
+            let report = if out_ranges.iter().any(|(_, active)| *active) { active_y } else { None };
+            parts.push(output_box(raw, out_ranges, report));
+        }
+    } else {
+        let out = output_text(t);
+        if !out.is_empty() {
+            parts.push(output_box(&out, Vec::new(), None));
+        } else if matches!(t.state, ToolState::Done { .. }) {
+            parts.push(text("It printed nothing.").size(12.0).role(Role::Text3).into());
+        }
     }
     container(column_of(parts).spacing(6.0).width(Fill)).padding([2.0, 0.0, 6.0, INDENT]).width(Fill).into()
 }
@@ -210,7 +252,14 @@ fn line_with(t: &Tool, roots: &[String]) -> Element<Msg> {
     .into()
 }
 
-pub fn tool(app: &Tasuke, c: &Conversation, key: u64, t: &Tool) -> Element<Msg> {
+pub fn tool(
+    app: &Tasuke,
+    c: &Conversation,
+    key: u64,
+    t: &Tool,
+    hl: Option<&ActiveHighlights>,
+    active_y: Option<Rc<Cell<Option<f64>>>>,
+) -> Element<Msg> {
     if let Some(g) = &t.gate {
         return approval(c, key, t, g);
     }
@@ -218,28 +267,54 @@ pub fn tool(app: &Tasuke, c: &Conversation, key: u64, t: &Tool) -> Element<Msg> 
         return screenshot(app, c, key, t);
     }
     let roots = app.project_roots(c.project.as_deref());
-    step_shortened(c, key, t, &roots)
+    step_shortened(c, key, t, &roots, hl, active_y)
 }
 
 /// A line that opens to its details.
 fn step(c: &Conversation, key: u64, t: &Tool) -> Element<Msg> {
-    step_shortened(c, key, t, &[])
+    step_shortened(c, key, t, &[], None, None)
 }
 
-fn step_shortened(c: &Conversation, key: u64, t: &Tool, roots: &[String]) -> Element<Msg> {
+fn step_shortened(
+    c: &Conversation,
+    key: u64,
+    t: &Tool,
+    roots: &[String],
+    hl: Option<&ActiveHighlights>,
+    active_y: Option<Rc<Cell<Option<f64>>>>,
+) -> Element<Msg> {
     let open = c.open.contains(&key);
-    let head = opener(row![line_with(t, roots), chevron(open)].spacing(6.0).width(Fill), c.id, key);
-    if open { column![head, details(t)].width(Fill).into() } else { head }
+    let match_count = hl.map_or(0, |h| h.item_count(key));
+    let mut head_items: Vec<Element<Msg>> = vec![line_with(t, roots)];
+    if !open && match_count > 0 {
+        let label = if match_count == 1 { "1 match".to_owned() } else { format!("{match_count} matches") };
+        head_items.push(
+            container(text(label).mono().size(10.5).weight(600.0).role(Role::Warning))
+                .padding([1.0, 6.0])
+                .fill(Tone::Sunk)
+                .into(),
+        );
+    }
+    head_items.push(chevron(open));
+    let head = opener(row_of(head_items).align(Align::Center).spacing(6.0).width(Fill), c.id, key);
+    if open { column![head, details(key, t, hl, active_y)].width(Fill).into() } else { head }
 }
 
 /// A collapsible work-log bundle ("Worked · 16 steps") rendered in Minimal Rail style.
-pub fn looked(app: &Tasuke, c: &Conversation, run: &Run) -> Element<Msg> {
+pub fn looked(
+    app: &Tasuke,
+    c: &Conversation,
+    run: &Run,
+    hl: Option<&ActiveHighlights>,
+    active_y: Option<Rc<Cell<Option<f64>>>>,
+) -> Element<Msg> {
     let items = &c.transcript.items;
     let roots = app.project_roots(c.project.as_deref());
     let h = run.headline(items, &roots);
     // Its own key: its first item has one too, and opens by itself.
     let key = run.key | 1 << 63;
     let open = c.open.contains(&key);
+    let run_matches = hl.map_or(0, |x| x.run_count(items, &run.items));
     let (glyph, role) = if h.open {
         (Icon::CircleDot, Role::Accent)
     } else if h.failed > 0 {
@@ -267,6 +342,15 @@ pub fn looked(app: &Tasuke, c: &Conversation, run: &Run) -> Element<Msg> {
         head_items.push(spacer().into());
     } else {
         head_items.push(text(summary).mono().size(11.5).role(Role::Text3).width(Fill).into());
+    }
+    if !open && run_matches > 0 {
+        let label = if run_matches == 1 { "1 match".to_owned() } else { format!("{run_matches} matches") };
+        head_items.push(
+            container(text(label).mono().size(10.5).weight(600.0).role(Role::Warning))
+                .padding([1.0, 6.0])
+                .fill(Tone::Sunk)
+                .into(),
+        );
     }
     if let Some(dur) = h.duration_label() {
         head_items.push(text(dur).mono().size(11.5).role(Role::Text3).into());
@@ -366,8 +450,8 @@ pub fn looked(app: &Tasuke, c: &Conversation, run: &Run) -> Element<Msg> {
             continue;
         }
         let el = match &item.body {
-            Body::Tool(t) => step_shortened(c, item.id, t, &roots),
-            Body::Reasoning(r) => reasoning(c, item.id, r),
+            Body::Tool(t) => step_shortened(c, item.id, t, &roots, hl, active_y.clone()),
+            Body::Reasoning(r) => reasoning(c, item.id, r, hl, active_y.clone()),
             _ => space(0.0),
         };
         rail_items.push(el.key(item.id));
@@ -490,7 +574,7 @@ fn approval(c: &Conversation, key: u64, t: &Tool, g: &Gate) -> Element<Msg> {
         let line: Element<Msg> = if has_output { opener(line, c.id, key) } else { line.into() };
         parts.push(container(line).padding([2.0, 0.0, 0.0, 0.0]).width(Fill).into());
         if open && has_output {
-            parts.push(output_box(&output_text(t)));
+            parts.push(output_box(&output_text(t), Vec::new(), None));
         }
     }
     let edge = if pending { Edge::Focus } else { Edge::Line };
@@ -654,22 +738,25 @@ pub fn error(conv: ConvId, words: &str, retryable: bool) -> Element<Msg> {
 }
 
 /// A command's output in a sunken box, with a button to copy it.
-fn output_box(s: &str) -> Element<Msg> {
+fn output_box(
+    s: &str,
+    highlights: Vec<(Range<usize>, bool)>,
+    active_y: Option<Rc<Cell<Option<f64>>>>,
+) -> Element<Msg> {
     let copy = icon_button(Icon::Copy).on_press(Msg::Copy(s.to_owned())).tooltip("Copy the output");
-    container(
-        row![
-            prose([(Span::new(s.to_owned()), None)]).font(FontSpec::mono(12.0)).role(Role::Text2).line_height(1.4),
-            copy
-        ]
-        .spacing(8.0)
-        .align(Align::Start)
-        .width(Fill),
-    )
-    .padding([6.0, 4.0, 6.0, 10.0])
-    .fill(Tone::Sunk)
-    .border(Edge::Line)
-    .width(Fill)
-    .into()
+    let mut p = prose([(Span::new(s.to_owned()), None)]).font(FontSpec::mono(12.0)).role(Role::Text2).line_height(1.4);
+    if !highlights.is_empty() {
+        p = p.highlights(highlights);
+    }
+    if let Some(slot) = active_y {
+        p = p.report_active_y(slot);
+    }
+    container(row![p, copy].spacing(8.0).align(Align::Start).width(Fill))
+        .padding([6.0, 4.0, 6.0, 10.0])
+        .fill(Tone::Sunk)
+        .border(Edge::Line)
+        .width(Fill)
+        .into()
 }
 
 #[cfg(test)]

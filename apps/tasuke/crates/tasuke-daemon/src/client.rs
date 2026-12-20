@@ -310,6 +310,18 @@ impl DaemonClient {
         }
     }
 
+    /// Full-text search saved conversations on this daemon via its FTS5 index.
+    pub fn search_sessions(
+        &self,
+        query: tasuke_agent::SessionSearchQuery,
+    ) -> io::Result<tasuke_agent::SessionSearchResults> {
+        let client = self.clone().with_timeout(self.timeout.max(Duration::from_secs(8)));
+        match client.exchange(Request::SearchSessions { query })? {
+            ResponseData::SearchResults(results) => Ok(results),
+            other => Err(unexpected("search_results", other)),
+        }
+    }
+
     /// Execute one sandboxed remote tool call on this daemon without starting a turn.
     pub fn run_tool(
         &self,

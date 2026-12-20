@@ -69,9 +69,12 @@ usage: tasuke daemon SUBCOMMAND [options]
   watch [--socket PATH] [--session ID]    stream live daemon events as JSON lines";
 
 const SESSIONS_USAGE: &str = "\
-usage: tasuke sessions [list] [--data-dir PATH] [--json]
+usage: tasuke sessions [list|search] [options]
 
-  list [--json]                           list saved conversations with IDs, projects and running state";
+  list [--data-dir PATH] [--json]
+      list saved conversations with IDs, projects and running state
+  search QUERY [--project SLUG] [--role user|assistant|tool|thought] [--recent] [--data-dir PATH] [--json]
+      full-text search across saved conversations via the FTS5 index";
 
 const HUD_USAGE: &str = "\
 usage: tasuke hud [open|close|status]
@@ -125,6 +128,9 @@ pub fn run_daemon(args: &[String]) -> i32 {
 }
 
 pub fn run_sessions(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("search") {
+        return finish("sessions", cmd_sessions_search(&args[1..]));
+    }
     let mut data_dir = DataDir::user();
     let mut json = false;
     let mut it = args.iter();
@@ -755,6 +761,77 @@ fn cmd_sessions_list(data_dir: &DataDir, json: bool) -> Result<(), CliErr> {
         let pin = if s.is_pinned() { " [pinned]" } else { "" };
         let run = if live_running.contains(s.id()) { " [running]" } else { "" };
         println!("  {}  {title}{proj}{pin}{run}", s.id());
+    }
+    Ok(())
+}
+
+fn cmd_sessions_search(args: &[String]) -> Result<(), CliErr> {
+    let mut data_dir = DataDir::user();
+    let mut json = false;
+    let mut project: Option<String> = None;
+    let mut roles: Vec<tasuke_agent::SearchRole> = Vec::new();
+    let mut sort = tasuke_agent::SearchSort::Relevance;
+    let mut query_parts: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("{SESSIONS_USAGE}");
+                return Ok(());
+            }
+            "--json" => json = true,
+            "--recent" => sort = tasuke_agent::SearchSort::Recent,
+            "--data-dir" => {
+                let p = it.next().ok_or_else(|| usage("--data-dir needs a path"))?;
+                data_dir = DataDir::new(PathBuf::from(p));
+            }
+            "--project" => {
+                let p = it.next().ok_or_else(|| usage("--project needs a project slug"))?;
+                project = Some(tasuke_agent::projects::normalize_project_id(p));
+            }
+            "--role" => {
+                let r = it.next().ok_or_else(|| usage("--role needs user|assistant|tool|thought"))?;
+                let parsed = tasuke_agent::SearchRole::parse(&r.to_ascii_lowercase())
+                    .ok_or_else(|| usage(format!("unknown role {r:?} (expected user, assistant, tool, or thought)")))?;
+                roles.push(parsed);
+            }
+            other if other.starts_with('-') => {
+                return Err(usage(format!("unknown option {other:?}\n{SESSIONS_USAGE}")));
+            }
+            word => query_parts.push(word.to_owned()),
+        }
+    }
+    let query_str = query_parts.join(" ");
+    if query_str.trim().is_empty() {
+        return Err(usage(format!("search needs a query\n{SESSIONS_USAGE}")));
+    }
+    let mut sq = tasuke_agent::SessionSearchQuery::new(query_str);
+    sq.project = project;
+    sq.roles = roles;
+    sq.sort = sort;
+    let results = tasuke_agent::SessionSearchIndex::search(&data_dir, &sq).map_err(failed)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&results).unwrap_or_default());
+        return Ok(());
+    }
+    if results.sessions.is_empty() {
+        println!("No conversations match {:?}.", results.query);
+        return Ok(());
+    }
+    let m_word = if results.total_hits == 1 { "match" } else { "matches" };
+    let s_word = if results.total_sessions == 1 { "session" } else { "sessions" };
+    println!(
+        "{} {m_word} across {} {s_word} for {:?}:",
+        results.total_hits, results.total_sessions, results.query
+    );
+    for s in results.sessions {
+        let title = if s.title.is_empty() { "(untitled)" } else { &s.title };
+        let proj = s.project.as_deref().map(|p| format!(" [@{p}]")).unwrap_or_default();
+        let h_word = if s.total_hits == 1 { "hit" } else { "hits" };
+        println!("\n  {}  {title}{proj} ({} {h_word})", s.session_id, s.total_hits);
+        for h in s.hits {
+            println!("    [{}] {}", h.role.as_str(), h.snippet);
+        }
     }
     Ok(())
 }

@@ -24,6 +24,7 @@ pub mod memory;
 pub mod models;
 pub mod prompt;
 pub mod script;
+pub mod search;
 pub mod server;
 pub mod shortcuts;
 pub mod thumb;

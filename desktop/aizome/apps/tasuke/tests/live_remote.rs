@@ -261,6 +261,24 @@ fn window_discovers_peer_daemon_runs_remote_turn_and_approves_tool_card() {
         conv.transcript.items
     );
 
+    // End-to-end remote FTS5 search over TCP via `SearchSessions` RPC.
+    h.send(Msg::SearchPaletteOpen);
+    h.send(Msg::SearchPaletteScope(tasuke_window::search::SearchScope::Remote));
+    h.send(Msg::SearchPaletteQuery("All done on sekka-peer".into()));
+    let got_remote_search = h.settle(Duration::from_secs(10), |t| {
+        t.search_palette
+            .as_ref()
+            .is_some_and(|p| !p.remote_loading && !p.remote_results.is_empty())
+    });
+    assert!(
+        got_remote_search,
+        "expected remote peer FTS5 search results: {:?}",
+        h.program().search_palette
+    );
+    let palette_texts = h.texts(w);
+    assert!(palette_texts.iter().any(|t| t == "sekka-peer"), "{palette_texts:?}");
+    h.send(Msg::SearchPaletteClose);
+
     drop(peer);
     let _ = std::fs::remove_dir_all(&root);
 }

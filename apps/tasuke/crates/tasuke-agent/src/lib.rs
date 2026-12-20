@@ -50,6 +50,7 @@ pub mod remote_tool;
 mod responses;
 pub mod root;
 pub mod session;
+pub mod session_search;
 pub mod skills;
 pub mod t3code_import;
 mod textcalls;
@@ -80,6 +81,10 @@ pub use memory::{
 };
 pub use options::{Axis, Config, Coords, DEFAULT_PORT, DataDir, Options, read_api_key};
 pub use session::{Entry, Session};
+pub use session_search::{
+    SearchRole, SearchSort, SessionSearchHit, SessionSearchIndex, SessionSearchMatch, SessionSearchQuery,
+    SessionSearchResults,
+};
 pub use skills::{Skill, Skills};
 pub use title::{generate_title, sanitize_title};
 pub use usage_history::UsageIndex;

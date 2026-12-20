@@ -4,6 +4,7 @@
 //! copy with ❖C. The kit's `rich_text` draws runs but takes no pointer;
 //! Omperor's kit has links and selection of its own, this one not yet.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -25,6 +26,8 @@ pub type OnLink<Msg> = Rc<dyn Fn(String) -> Msg>;
 pub struct Prose<Msg> {
     spans: Vec<Span>,
     links: Vec<(Range<usize>, String)>,
+    highlights: Vec<(Range<usize>, bool)>,
+    active_y: Option<Rc<Cell<Option<f64>>>>,
     font: Option<FontSpec>,
     role: Role,
     line_height: f64,
@@ -44,7 +47,16 @@ pub fn prose<Msg>(runs: impl IntoIterator<Item = (Span, Option<String>)>) -> Pro
         at = end;
         spans.push(span);
     }
-    Prose { spans, links, font: None, role: Role::Text, line_height: 0.0, on_link: None }
+    Prose {
+        spans,
+        links,
+        highlights: Vec::new(),
+        active_y: None,
+        font: None,
+        role: Role::Text,
+        line_height: 0.0,
+        on_link: None,
+    }
 }
 
 impl<Msg> Prose<Msg> {
@@ -67,6 +79,19 @@ impl<Msg> Prose<Msg> {
         self.on_link = Some(f);
         self
     }
+
+    /// Highlight `(byte_range, is_active_match)` spans underneath the text.
+    pub fn highlights(mut self, highlights: Vec<(Range<usize>, bool)>) -> Self {
+        self.highlights = highlights;
+        self
+    }
+
+    /// Record the active match's local Y coordinate during layout so the
+    /// enclosing scroll view can center it in a single layout pass.
+    pub fn report_active_y(mut self, slot: Rc<Cell<Option<f64>>>) -> Self {
+        self.active_y = Some(slot);
+        self
+    }
 }
 
 impl<Msg: Clone + Send + 'static> From<Prose<Msg>> for Element<Msg> {
@@ -79,6 +104,8 @@ impl<Msg: Clone + Send + 'static> From<Prose<Msg>> for Element<Msg> {
         let w = ProseWidget {
             spans: p.spans,
             links: p.links,
+            highlights: p.highlights,
+            active_y: p.active_y,
             text,
             font: p.font,
             role: p.role,
@@ -94,6 +121,8 @@ impl<Msg: Clone + Send + 'static> From<Prose<Msg>> for Element<Msg> {
 struct ProseWidget {
     spans: Vec<Span>,
     links: Vec<(Range<usize>, String)>,
+    highlights: Vec<(Range<usize>, bool)>,
+    active_y: Option<Rc<Cell<Option<f64>>>>,
     text: String,
     font: Option<FontSpec>,
     role: Role,
@@ -177,6 +206,20 @@ impl Widget for ProseWidget {
         let width = bc.max.width.is_finite().then_some(bc.max.width.max(1.0));
         let laid = cx.text_cache().layout_spans(&theme, &self.spans, &spec, width);
         let s = laid.size();
+        if let Some(slot) = &self.active_y
+            && let Some((active_range, _)) = self.highlights.iter().find(|(_, active)| *active)
+        {
+            let n = self.text.len();
+            let start = active_range.start.min(n);
+            let end = active_range.end.min(n);
+            if start < end
+                && self.text.is_char_boundary(start)
+                && self.text.is_char_boundary(end)
+                && let Some(rect) = laid.selection_rects(start..end).into_iter().next()
+            {
+                slot.set(Some(rect.y0));
+            }
+        }
         self.laid = Some(laid);
         let st = cx.state::<ProseState>();
         let n = self.text.len();
@@ -187,6 +230,29 @@ impl Widget for ProseWidget {
 
     fn paint(&self, cx: &mut PaintCx) {
         let Some(l) = &self.laid else { return };
+        if !self.highlights.is_empty() {
+            let t = cx.theme();
+            let warn = t.role(Role::Warning);
+            let passive = warn.with_alpha(0.24);
+            let active_fill = warn.with_alpha(0.58);
+            let active_edge = warn;
+            let n = self.text.len();
+            for (r, active) in &self.highlights {
+                let start = r.start.min(n);
+                let end = r.end.min(n);
+                if start >= end || !self.text.is_char_boundary(start) || !self.text.is_char_boundary(end) {
+                    continue;
+                }
+                let fill = if *active { active_fill } else { passive };
+                for s in l.selection_rects(start..end) {
+                    cx.canvas.fill_rect(s, fill);
+                    if *active {
+                        let underline = Rect::new(s.x0, (s.y1 - 1.5).max(s.y0), s.x1, s.y1);
+                        cx.canvas.fill_rect(underline, active_edge);
+                    }
+                }
+            }
+        }
         if let Some(st) = cx.state::<ProseState>() {
             let r = st.range();
             if !r.is_empty() {
@@ -208,6 +274,9 @@ impl Widget for ProseWidget {
             h.add(&s.color.map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits)));
         }
         h.add(&(self.role, self.line_height.to_bits(), self.font.map(|f| (f.size.to_bits(), f.weight.to_bits()))));
+        for (r, active) in &self.highlights {
+            h.add(&(r.start, r.end, *active));
+        }
     }
 
     fn hit(&self) -> bool {

@@ -411,6 +411,10 @@ impl Conversation {
         }
     }
 
+    pub fn new_for_test(id: ConvId, at: Millis) -> Conversation {
+        Conversation::new(id, at, false, PermissionMode::Manual, false, false, false)
+    }
+
     fn new(
         id: ConvId,
         at: Millis,
@@ -1606,6 +1610,34 @@ pub enum Msg {
     ComposerMenu(Option<ComposerMenu>),
     /// Narrow the sidebar's conversations to those with these words.
     ConversationSearch(String),
+    /// Open a sidebar card while searching: opens the conversation and jumps to match #1.
+    SidebarOpenSearchHit(ConvId),
+    /// Toggle or open the floating cross-session search palette (`Cmd+Shift+F`).
+    SearchPaletteOpen,
+    /// Open the cross-session search palette seeded with the sidebar search box.
+    SearchPaletteOpenFromSidebar,
+    SearchPaletteClose,
+    SearchPaletteQuery(String),
+    SearchPaletteScope(crate::search::SearchScope),
+    SearchPaletteRole(crate::search::RoleFilter),
+    SearchPaletteToggleSort,
+    SearchPaletteToggleLayout,
+    SearchPaletteMove(i32),
+    SearchPaletteHover(Option<usize>),
+    SearchPaletteSubmit,
+    SearchPaletteJump(usize),
+    SearchPaletteRemoteResults {
+        generation: u64,
+        results: Vec<crate::search::SessionResult>,
+    },
+    /// Open the in-conversation find bar (`Cmd+F`), or global palette if empty/non-conversation.
+    FindOpen,
+    FindClose,
+    FindQuery(String),
+    FindRole(crate::search::RoleFilter),
+    FindNext,
+    FindPrev,
+    FindPromoteGlobal,
     /// A fixture's turn: its next event is due (for the player of this
     /// generation).
     Step(ConvId, u64),
@@ -2067,6 +2099,10 @@ pub struct Tasuke {
     pub hovered: Option<&'static str>,
     /// What the sidebar's conversations are narrowed to.
     pub conversation_search: String,
+    /// Open state of the floating cross-session search palette (`Cmd+Shift+F`).
+    pub search_palette: Option<crate::search::SearchPalette>,
+    /// In-conversation find bar (`Cmd+F`) and active transcript match highlights.
+    pub transcript_find: crate::search::TranscriptFind,
     /// The model server, polled: a look under way, when the last ended,
     /// and whether the desktop is showing the window (it looks less often
     /// when it isn't).
@@ -2219,6 +2255,8 @@ impl Tasuke {
             composer_menu: None,
             hovered: None,
             conversation_search: String::new(),
+            search_palette: None,
+            transcript_find: crate::search::TranscriptFind::default(),
             polling: false,
             last_poll: None,
             suspended: false,
@@ -3477,6 +3515,7 @@ impl Tasuke {
     /// shadowing a higher-priority inline modal/editor Cancel button.
     pub fn sidebar_back_answers_escape(&self) -> bool {
         if matches!(self.page, Page::Conversation(_))
+            || self.search_palette.is_some()
             || self.project_picker.is_some()
             || self.composer_panel.is_some()
             || self.connect.is_some()
@@ -4368,6 +4407,11 @@ impl Program for Tasuke {
             .item(MenuItem::new("Issues", Msg::IssuesOpen { project: None, number: None }).shortcut(Shortcut::cmd('I').shift()));
         let rail_label = if self.git_rail.open { "Hide Git Rail" } else { "Show Git Rail" };
         let mut view_menu = Menu::new("View")
+            .item(MenuItem::new("Find in Conversation…", Msg::FindOpen).shortcut(Shortcut::cmd('F')))
+            .item(MenuItem::new("Search Sessions…", Msg::SearchPaletteOpen).shortcut(Shortcut::cmd('F').shift()))
+            .item(MenuItem::new("Next Match", Msg::FindNext).shortcut(Shortcut::cmd('G')).enabled(self.transcript_find.open))
+            .item(MenuItem::new("Previous Match", Msg::FindPrev).enabled(self.transcript_find.open))
+            .separator()
             .item(MenuItem::new(rail_label, Msg::GitRailToggle).shortcut(Shortcut::cmd(']')));
         if !self.projects.is_empty() {
             view_menu = view_menu.item(MenuItem::new("Refresh Git Status", Msg::GitRailRefresh));
@@ -4378,9 +4422,12 @@ impl Program for Tasuke {
     fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         let page = self.page;
         self.handle(msg, cx);
-        if page != self.page || self.project_picker.is_some() || self.connect.is_some() {
+        if page != self.page || self.search_palette.is_some() || self.project_picker.is_some() || self.connect.is_some() {
             self.composer_panel = None;
             self.settings_menu_open = false;
+        }
+        if page != self.page {
+            self.search_palette = None;
         }
         if self.composer_panel.is_some() {
             self.settings_menu_open = false;
@@ -4416,6 +4463,179 @@ impl Program for Tasuke {
 }
 
 impl Tasuke {
+    pub fn active_conversation_id(&self) -> Option<ConvId> {
+        match self.page {
+            Page::Conversation(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Expand any collapsed work-log drawer (`Row::Looked`) or Reasoning/Tool card
+    /// holding `item_id` so jumping to a search hit always reveals the matched text.
+    fn auto_expand_for_item(&mut self, conv_id: ConvId, item_id: u64) {
+        let Some(c) = self.conversation_mut(conv_id) else { return };
+        let rows = crate::fold::rows(&c.transcript.items);
+        for row in rows {
+            if let crate::fold::Row::Looked(run) = row
+                && run.items.iter().any(|&idx| c.transcript.items.get(idx).is_some_and(|it| it.id == item_id))
+            {
+                let run_key = run.key | (1 << 63);
+                c.open.insert(run_key);
+                if let Some(item) = c.transcript.items.iter().find(|it| it.id == item_id)
+                    && let Some(cat) = crate::fold::WorkCategory::of(item)
+                    && c.run_filters.get(&run_key).is_some_and(|f| !f.matches(cat))
+                {
+                    c.run_filters.insert(run_key, crate::fold::WorkFilter::All);
+                }
+                break;
+            }
+        }
+        if let Some(item) = c.transcript.items.iter().find(|it| it.id == item_id)
+            && matches!(item.body, crate::transcript::Body::Reasoning(_) | crate::transcript::Body::Tool(_))
+        {
+            c.open.insert(item_id);
+        }
+    }
+
+    fn auto_expand_for_active_find(&mut self, conv_id: ConvId) {
+        let target_item = self
+            .conversation(conv_id)
+            .and_then(|c| crate::search::ActiveHighlights::build(c, &self.transcript_find))
+            .and_then(|hl| hl.active_item_id());
+        if let Some(item_id) = target_item {
+            self.auto_expand_for_item(conv_id, item_id);
+        }
+    }
+
+    fn trigger_remote_palette_search(&mut self, cx: &mut Cx<Msg>) {
+        let Some(palette) = &mut self.search_palette else { return };
+        let trimmed = palette.query.trim().to_owned();
+        palette.remote_generation = palette.remote_generation.wrapping_add(1).max(1);
+        let generation = palette.remote_generation;
+        if trimmed.is_empty() || palette.scope == crate::search::SearchScope::Current {
+            palette.remote_loading = false;
+            palette.remote_results.clear();
+            return;
+        }
+        #[cfg(feature = "live")]
+        {
+            if !matches!(self.backend, Backend::Live(_)) {
+                palette.remote_loading = false;
+                return;
+            }
+            let peers: Vec<(String, String)> = self
+                .machines
+                .machines
+                .iter()
+                .filter(|m| m.reachable)
+                .map(|m| (m.name.clone(), m.address.clone()))
+                .collect();
+            if peers.is_empty() {
+                palette.remote_loading = false;
+                palette.remote_results.clear();
+                return;
+            }
+            let scope = palette.scope;
+            let role = palette.role;
+            let sort = palette.sort;
+            palette.remote_loading = true;
+            let project = if scope == crate::search::SearchScope::Project {
+                self.active_conversation_id()
+                    .and_then(|id| self.conversation(id))
+                    .and_then(|c| c.project.clone())
+                    .or_else(|| self.last_project.clone())
+            } else {
+                None
+            };
+            crate::live::search_remote_peers(generation, peers, trimmed, project, role, sort, cx);
+        }
+        #[cfg(not(feature = "live"))]
+        {
+            let _ = (generation, cx);
+            palette.remote_loading = false;
+        }
+    }
+
+    fn palette_flattened_hits(&self, palette: &crate::search::SearchPalette) -> Vec<crate::search::FlatOccurrence> {
+        let query = palette.query.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let max_hits = if palette.layout == crate::search::ResultLayout::Occurrences { 16 } else { 5 };
+        let sessions = crate::search::search_sessions(
+            self,
+            query,
+            palette.scope,
+            palette.role,
+            palette.sort,
+            &palette.remote_results,
+            max_hits,
+        );
+        crate::search::flatten_occurrences(&sessions)
+    }
+
+    fn jump_to_palette_index(&mut self, idx: usize, cx: &mut Cx<Msg>) {
+        let Some(palette) = self.search_palette.clone() else { return };
+        let query = palette.query.trim().to_owned();
+        if query.is_empty() {
+            let recent: Vec<ConvId> = self.recent().into_iter().filter(|c| !c.is_empty()).take(10).map(|c| c.id).collect();
+            if let Some(&cid) = recent.get(idx) {
+                self.search_palette = None;
+                self.handle(Msg::Show(Page::Conversation(cid)), cx);
+            }
+            return;
+        }
+        let flat = self.palette_flattened_hits(&palette);
+        let Some(occ) = flat.get(idx) else { return };
+        self.search_palette = None;
+
+        if let Some(conv_id) = occ.hit.conv {
+            self.page = Page::Conversation(conv_id);
+            self.reveal_group(conv_id);
+            self.transcript_find.open = true;
+            self.transcript_find.query = query.clone();
+            self.transcript_find.role = palette.role;
+            self.transcript_find.active_conv = Some(conv_id);
+            self.transcript_find.active_hit = occ.hit.occurrence_in_conv;
+            self.transcript_find.pending_remote_jump = None;
+            self.transcript_find.bump_jump();
+            if let Some(item_id) = occ.hit.item_id {
+                self.auto_expand_for_item(conv_id, item_id);
+            } else {
+                self.auto_expand_for_active_find(conv_id);
+            }
+            // If this is an unloaded remote stub, queue a jump once the transcript arrives.
+            if self.conversation(conv_id).is_some_and(|c| c.remote.as_ref().is_some_and(|r| r.loading || c.transcript.items.is_empty())) {
+                self.transcript_find.pending_remote_jump = Some((conv_id, query));
+            }
+        } else if let Some(target) = &occ.hit.remote {
+            self.handle(
+                Msg::OpenRemoteSession {
+                    machine: target.machine.clone(),
+                    session_id: target.session_id.clone(),
+                },
+                cx,
+            );
+            if let Some(conv_id) = self.active_conversation_id() {
+                self.transcript_find.open = true;
+                self.transcript_find.query = query.clone();
+                self.transcript_find.role = palette.role;
+                self.transcript_find.active_conv = Some(conv_id);
+                self.transcript_find.active_hit = 0;
+                self.transcript_find.bump_jump();
+                let loaded = self.conversation(conv_id).is_some_and(|c| {
+                    c.remote.as_ref().is_none_or(|r| !r.loading && !c.transcript.items.is_empty())
+                });
+                if loaded {
+                    self.transcript_find.pending_remote_jump = None;
+                    self.auto_expand_for_active_find(conv_id);
+                } else {
+                    self.transcript_find.pending_remote_jump = Some((conv_id, query));
+                }
+            }
+        }
+    }
+
     /// "Why is my disk filling up? — Tasuke", "Models — Tasuke".
     pub fn window_title(&self) -> String {
         let page = match (self.first_run.is_some(), self.page) {
@@ -4787,6 +5007,205 @@ impl Tasuke {
                 self.composer_menu = which;
             }
             Msg::ConversationSearch(words) => self.conversation_search = words,
+            Msg::SidebarOpenSearchHit(conv_id) => {
+                let query = self.conversation_search.trim().to_owned();
+                self.page = Page::Conversation(conv_id);
+                self.reveal_group(conv_id);
+                if !query.is_empty() {
+                    self.transcript_find.open = true;
+                    self.transcript_find.query = query;
+                    self.transcript_find.role = crate::search::RoleFilter::All;
+                    self.transcript_find.active_conv = Some(conv_id);
+                    self.transcript_find.active_hit = 0;
+                    self.transcript_find.pending_remote_jump = None;
+                    self.transcript_find.bump_jump();
+                    self.auto_expand_for_active_find(conv_id);
+                }
+            }
+            Msg::SearchPaletteOpen => {
+                if self.search_palette.is_some() {
+                    self.search_palette = None;
+                } else {
+                    let seed = if self.transcript_find.open && !self.transcript_find.query.trim().is_empty() {
+                        self.transcript_find.query.clone()
+                    } else {
+                        self.conversation_search.clone()
+                    };
+                    self.project_picker = None;
+                    self.search_palette = Some(crate::search::SearchPalette::open_with(
+                        seed,
+                        crate::search::SearchScope::All,
+                    ));
+                    self.trigger_remote_palette_search(cx);
+                    cx.focus("session-search-input");
+                }
+            }
+            Msg::SearchPaletteOpenFromSidebar => {
+                self.project_picker = None;
+                self.search_palette = Some(crate::search::SearchPalette::open_with(
+                    self.conversation_search.clone(),
+                    crate::search::SearchScope::All,
+                ));
+                self.trigger_remote_palette_search(cx);
+                cx.focus("session-search-input");
+            }
+            Msg::SearchPaletteClose => {
+                self.search_palette = None;
+            }
+            Msg::SearchPaletteQuery(q) => {
+                if let Some(p) = &mut self.search_palette {
+                    p.query = q;
+                    p.selected = 0;
+                    p.hovered = None;
+                }
+                self.trigger_remote_palette_search(cx);
+            }
+            Msg::SearchPaletteScope(sc) => {
+                if let Some(p) = &mut self.search_palette {
+                    p.scope = sc;
+                    p.selected = 0;
+                    p.hovered = None;
+                }
+                self.trigger_remote_palette_search(cx);
+            }
+            Msg::SearchPaletteRole(rf) => {
+                if let Some(p) = &mut self.search_palette {
+                    p.role = rf;
+                    p.selected = 0;
+                    p.hovered = None;
+                }
+                self.trigger_remote_palette_search(cx);
+            }
+            Msg::SearchPaletteToggleSort => {
+                if let Some(p) = &mut self.search_palette {
+                    p.sort = p.sort.toggle();
+                    p.selected = 0;
+                    p.hovered = None;
+                }
+                self.trigger_remote_palette_search(cx);
+            }
+            Msg::SearchPaletteToggleLayout => {
+                if let Some(p) = &mut self.search_palette {
+                    p.layout = p.layout.toggle();
+                    p.selected = 0;
+                    p.hovered = None;
+                }
+            }
+            Msg::SearchPaletteMove(delta) => {
+                let Some(palette) = self.search_palette.clone() else { return };
+                let count = if palette.query.trim().is_empty() {
+                    self.recent().into_iter().filter(|c| !c.is_empty()).take(10).count()
+                } else {
+                    self.palette_flattened_hits(&palette).len()
+                };
+                if count == 0 {
+                    return;
+                }
+                if let Some(p) = &mut self.search_palette {
+                    let cur = p.selected.min(count - 1) as isize;
+                    p.selected = (cur + delta as isize).rem_euclid(count as isize) as usize;
+                    p.hovered = None;
+                }
+            }
+            Msg::SearchPaletteHover(idx) => {
+                if let Some(p) = &mut self.search_palette {
+                    p.hovered = idx;
+                }
+            }
+            Msg::SearchPaletteSubmit => {
+                let Some(idx) = self.search_palette.as_ref().map(|p| p.selected) else { return };
+                self.jump_to_palette_index(idx, cx);
+            }
+            Msg::SearchPaletteJump(idx) => {
+                self.jump_to_palette_index(idx, cx);
+            }
+            Msg::SearchPaletteRemoteResults { generation, results } => {
+                if let Some(p) = &mut self.search_palette
+                    && p.remote_generation == generation
+                {
+                    p.remote_loading = false;
+                    p.remote_results = results;
+                }
+            }
+            Msg::FindOpen => {
+                let current = self.active_conversation_id().filter(|id| self.conversation(*id).is_some_and(|c| !c.is_empty()));
+                if let Some(conv_id) = current {
+                    self.search_palette = None;
+                    self.transcript_find.open = true;
+                    self.transcript_find.active_conv = Some(conv_id);
+                    if !self.transcript_find.query.trim().is_empty() {
+                        self.transcript_find.bump_jump();
+                        self.auto_expand_for_active_find(conv_id);
+                    }
+                    cx.focus("transcript-find-input");
+                } else {
+                    self.handle(Msg::SearchPaletteOpen, cx);
+                }
+            }
+            Msg::FindClose => {
+                self.transcript_find.open = false;
+                self.transcript_find.pending_remote_jump = None;
+            }
+            Msg::FindQuery(q) => {
+                self.transcript_find.query = q;
+                self.transcript_find.active_hit = 0;
+                if let Some(conv_id) = self.active_conversation_id() {
+                    self.transcript_find.active_conv = Some(conv_id);
+                    if !self.transcript_find.query.trim().is_empty() {
+                        self.transcript_find.bump_jump();
+                        self.auto_expand_for_active_find(conv_id);
+                    }
+                }
+            }
+            Msg::FindRole(rf) => {
+                self.transcript_find.role = rf;
+                self.transcript_find.active_hit = 0;
+                if let Some(conv_id) = self.active_conversation_id() {
+                    self.transcript_find.active_conv = Some(conv_id);
+                    if !self.transcript_find.query.trim().is_empty() {
+                        self.transcript_find.bump_jump();
+                        self.auto_expand_for_active_find(conv_id);
+                    }
+                }
+            }
+            Msg::FindNext => {
+                let Some(conv_id) = self.active_conversation_id() else { return };
+                let Some(c) = self.conversation(conv_id) else { return };
+                let count = crate::search::search_conversation(c, &self.transcript_find.query, self.transcript_find.role).len();
+                if count == 0 {
+                    return;
+                }
+                self.transcript_find.active_conv = Some(conv_id);
+                self.transcript_find.active_hit = (self.transcript_find.active_hit + 1) % count;
+                self.transcript_find.bump_jump();
+                self.auto_expand_for_active_find(conv_id);
+            }
+            Msg::FindPrev => {
+                let Some(conv_id) = self.active_conversation_id() else { return };
+                let Some(c) = self.conversation(conv_id) else { return };
+                let count = crate::search::search_conversation(c, &self.transcript_find.query, self.transcript_find.role).len();
+                if count == 0 {
+                    return;
+                }
+                self.transcript_find.active_conv = Some(conv_id);
+                self.transcript_find.active_hit = if self.transcript_find.active_hit == 0 {
+                    count - 1
+                } else {
+                    self.transcript_find.active_hit - 1
+                };
+                self.transcript_find.bump_jump();
+                self.auto_expand_for_active_find(conv_id);
+            }
+            Msg::FindPromoteGlobal => {
+                let q = self.transcript_find.query.clone();
+                let role = self.transcript_find.role;
+                let mut palette = crate::search::SearchPalette::open_with(q, crate::search::SearchScope::All);
+                palette.role = role;
+                self.project_picker = None;
+                self.search_palette = Some(palette);
+                self.trigger_remote_palette_search(cx);
+                cx.focus("session-search-input");
+            }
             Msg::Stop(id) => {
                 let now = self.now();
                 let stream = self.stream.clone();
@@ -8160,6 +8579,21 @@ impl Tasuke {
                 }
                 if need_thumbs {
                     self.want_thumbs(cx);
+                }
+                if self
+                    .transcript_find
+                    .pending_remote_jump
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == conv_id)
+                {
+                    if let Some((_, query)) = self.transcript_find.pending_remote_jump.take() {
+                        self.transcript_find.open = true;
+                        self.transcript_find.query = query;
+                        self.transcript_find.active_conv = Some(conv_id);
+                        self.transcript_find.active_hit = 0;
+                        self.transcript_find.bump_jump();
+                        self.auto_expand_for_active_find(conv_id);
+                    }
                 }
             }
             Msg::RemoteActionError(conv_id, err) => {

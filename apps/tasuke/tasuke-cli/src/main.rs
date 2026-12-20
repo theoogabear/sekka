@@ -55,7 +55,7 @@ usage: tasuke COMMAND [options]
   machines [list|status|models|share-models|run]
                                        discover peers, share local models, and run remote tools
   mcp-serve [options]                  serve Tasuke-unique tools over stdio MCP for wrapper harnesses
-  sessions [list] [--json]             list saved conversations (with IDs and projects)
+  sessions [list|search QUERY] [--json] list or full-text search saved conversations
   hud [open|close|status]              open, close, or check the click-through Jarvis HUD
   voice start|stop|toggle|interrupt|speak|chime|session|config|engines|status
                                        control hands-free Jarvis voice capture, config, and TTS

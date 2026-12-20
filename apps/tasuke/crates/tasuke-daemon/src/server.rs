@@ -1431,6 +1431,10 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
         Request::GetTelemetry { refresh } => {
             Response::ok(ResponseData::Telemetry(inner.telemetry.collect(refresh)))
         }
+        Request::SearchSessions { query } => match tasuke_agent::SessionSearchIndex::search(&inner.config.data_dir, &query) {
+            Ok(results) => Response::ok(ResponseData::SearchResults(results)),
+            Err(e) => Response::err(format!("searching sessions: {e}")),
+        },
         Request::Shutdown => {
             inner.shutdown.store(true, Ordering::SeqCst);
             if let Some(m) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
@@ -3853,6 +3857,55 @@ mod tests {
         assert!(snap.cpu.threads > 0);
         assert!(snap.memory.is_some());
         assert!(snap.uptime_secs.is_some());
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn daemon_serves_search_sessions_over_socket() {
+        let root = std::env::temp_dir().join(format!("tasuke-daemon-search-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths::under(&root);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let data_dir = DataDir::new(root.join("data"));
+        let socket = root.join("d.sock");
+
+        let s = Session::create_in_project(&data_dir, Some("sekka")).unwrap();
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(s.path()).unwrap();
+            writeln!(
+                f,
+                r#"{{"kind":"user","turn":1,"text":"Fix the Audeze Maxwell chat mixer path","at":100}}"#
+            )
+            .unwrap();
+            writeln!(
+                f,
+                r#"{{"kind":"event","turn":1,"event":{{"type":"text_delta","text":"Added a separate WirePlumber PCM 0 mixer rule for Chat."}}}}"#
+            )
+            .unwrap();
+        }
+
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket: socket.clone(),
+            paths: paths.clone(),
+            data_dir: data_dir.clone(),
+            default_options: None,
+            voice: Some(VoiceConfig::default()),
+            enable_voice_monitor: false,
+            remote: None,
+        })
+        .unwrap();
+
+        let results = DaemonClient::new(&socket)
+            .search_sessions(tasuke_agent::SessionSearchQuery::new("WirePlumber"))
+            .unwrap();
+        assert_eq!(results.total_sessions, 1);
+        assert_eq!(results.sessions[0].session_id, *s.id());
+        assert_eq!(results.sessions[0].project.as_deref(), Some("sekka"));
+        assert!(!results.sessions[0].hits.is_empty());
 
         daemon.stop();
         daemon.join();
