@@ -86,7 +86,7 @@ pub use memory::{
     SqlQueryResult, StateEntry, StateHistoryEntry, TableContents, TableLook, TableRow, TableRows,
 };
 pub use options::{Axis, Config, Coords, DEFAULT_PORT, DataDir, Options, read_api_key};
-pub use session::{Entry, Session, SessionWorktree};
+pub use session::{Entry, LinkedIssue, LinkedPr, Session, SessionWorktree};
 pub use session_search::{
     SearchRole, SearchSort, SessionSearchHit, SessionSearchIndex, SessionSearchMatch, SessionSearchQuery,
     SessionSearchResults,

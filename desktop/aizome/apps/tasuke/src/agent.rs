@@ -634,6 +634,22 @@ impl ToolCall {
                 d(Icon::CircleQuestionMark, "Asking", "Asked", first, false)
             }
             "review_plan" => d(Icon::ListChecks, "Showing you its plan", "Showed you its plan", String::new(), false),
+            "link_pull_request" => {
+                let target = self
+                    .num("number")
+                    .map(|n| format!("PR #{n}"))
+                    .or_else(|| self.arg("url").map(str::to_owned))
+                    .unwrap_or_else(|| "PR".into());
+                d(Icon::GitPullRequest, "Linking", "Linked", target, false)
+            }
+            "link_issue" => {
+                let target = self
+                    .num("number")
+                    .map(|n| format!("issue #{n}"))
+                    .or_else(|| self.arg("url").map(str::to_owned))
+                    .unwrap_or_else(|| "issue".into());
+                d(Icon::CircleDot, "Linking", "Linked", target, false)
+            }
             // A call the agent couldn't read: the tool it named.
             "invalid" => {
                 d(Icon::CircleAlert, "Trying", "Couldn’t use", self.arg("name").unwrap_or("a tool").to_owned(), true)
@@ -672,6 +688,8 @@ impl ToolCall {
                 | "list_projects"
                 | "list_worktrees"
                 | "list_agents"
+                | "link_pull_request"
+                | "link_issue"
         )
     }
 }
@@ -808,6 +826,10 @@ fn describe_acp(raw_title: &str, kind: &str, raw_detail: &str) -> Described {
                 false,
                 Kind::Other,
             ),
+            "link_pull_request" => {
+                make(Icon::GitPullRequest, "Linking PR", "Linked PR", clean, false, Kind::Other)
+            }
+            "link_issue" => make(Icon::CircleDot, "Linking issue", "Linked issue", clean, false, Kind::Other),
             other => make(
                 Icon::Wrench,
                 "Using",
@@ -878,6 +900,8 @@ fn acp_is_looks_only(args: &Value) -> bool {
                 | "list_worktrees"
                 | "list_agents"
                 | "pr_failed_logs"
+                | "link_pull_request"
+                | "link_issue"
         ) {
             return true;
         }

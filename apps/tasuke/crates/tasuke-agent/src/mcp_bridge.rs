@@ -67,6 +67,8 @@ pub const BRIDGED_TOOL_NAMES: &[&str] = &[
     "delegate_task",
     ASK_AGENT,
     "pr_failed_logs",
+    "link_pull_request",
+    "link_issue",
 ];
 
 /// `delegate_task` for a job that changes nothing. Claude Code runs one MCP

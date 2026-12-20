@@ -63,6 +63,8 @@ fn tool_category(t: &Tool) -> WorkCategory {
             | "list_worktrees"
             | "list_agents"
             | "pr_failed_logs"
+            | "link_pull_request"
+            | "link_issue"
             | "system_usage"
     ) || (t.call.name == "acp_tool"
         && (matches!(acp_kind, "read" | "search" | "fetch") || (t.looks && acp_kind != "execute")))
