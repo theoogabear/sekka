@@ -42,6 +42,13 @@ pub enum Event {
     Subagent {
         agent: Subagent,
     },
+    /// The model read a message sent while the turn ran; `id` is the sender's.
+    Steered {
+        id: String,
+        text: String,
+        attachments: Vec<crate::attachments::Attachment>,
+        at: crate::transcript::Millis,
+    },
     /// The notes changed (`remember`, `forget`): read them again.
     MemoryChanged,
     Notice {
@@ -695,7 +702,7 @@ fn clean_acp_detail(tool_name: Option<&str>, raw_detail: &str) -> String {
             let arg = pick(&["command", "path", "request", "session_id", "toolSummary"]).unwrap_or("");
             return if arg.is_empty() { format!("[{machine}]") } else { format!("[{machine}] {arg}") };
         }
-        if tool_name == Some("delegate_task") {
+        if matches!(tool_name, Some("delegate_task" | "ask_agent")) {
             let target = pick(&["target"]).unwrap_or("model");
             let task = pick(&["task", "toolSummary"]).unwrap_or("");
             return if task.is_empty() { target.to_owned() } else { format!("{target}: {task}") };
@@ -792,6 +799,7 @@ fn describe_acp(raw_title: &str, kind: &str, raw_detail: &str) -> Described {
                 make(Icon::Cloud, "Listing available models", "Listed available models", String::new(), false, Kind::Other)
             }
             "delegate_task" => make(Icon::Cloud, "Delegating to", "Delegated to", clean, false, Kind::Command),
+            "ask_agent" => make(Icon::Cloud, "Asking", "Asked", clean, false, Kind::Command),
             "pr_failed_logs" => make(
                 Icon::FileText,
                 "Reading failing CI logs",

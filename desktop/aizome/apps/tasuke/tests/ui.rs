@@ -4441,6 +4441,7 @@ fn write(h: &mut Harness<Tasuke>, words: &str) {
 #[test]
 fn a_message_written_during_a_turn_goes_when_it_ends() {
     let mut h = harness("home");
+    h.send(Msg::QueueFollowUps(true));
     let w = h.window();
     let id = current(&h);
     h.send(Msg::Suggest(id, "My sound stopped working".into()));
@@ -4466,6 +4467,7 @@ fn a_message_written_during_a_turn_goes_when_it_ends() {
 #[test]
 fn stopping_holds_the_queue_until_resumed() {
     let mut h = harness("diagnose");
+    h.send(Msg::QueueFollowUps(true));
     let w = h.window();
     let id = current(&h);
     write(&mut h, "What's a swap file?");
@@ -4480,14 +4482,20 @@ fn stopping_holds_the_queue_until_resumed() {
 }
 
 #[test]
-fn send_now_stops_the_turn_and_goes_first() {
+fn send_now_stops_a_turn_that_wont_take_the_message_and_goes_first() {
     let mut h = harness("diagnose");
+    h.send(Msg::QueueFollowUps(true));
     let w = h.window();
     let id = current(&h);
     write(&mut h, "How do I share my screen?");
     write(&mut h, "What's a swap file?");
     let second = h.program().conversation(id).unwrap().queue.items[1].id;
     let at = h.find_id(w, &format!("queue-send-{second}")).expect("its button");
+    h.click(w, at.center());
+    let name = h.program().conversation(id).unwrap().queue.items[1].steer.clone().expect("given to the turn").id;
+    h.send(Msg::SteerAnswered(id, name, false));
+    assert_eq!(said(&h, id).len(), 1);
+    let at = h.find_id(w, &format!("queue-send-{second}")).expect("its button again");
     h.click(w, at.center());
     assert_eq!(said(&h, id).last().unwrap(), "What's a swap file?", "the one chosen, not the first");
     assert_eq!(waiting(&h, id), ["How do I share my screen?"]);
@@ -4497,8 +4505,76 @@ fn send_now_stops_the_turn_and_goes_first() {
 }
 
 #[test]
+fn a_message_goes_into_the_running_turn_by_itself() {
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    h.send(Msg::Suggest(id, "My sound stopped working".into()));
+    h.advance(Duration::from_secs(20));
+    assert!(h.program().conversation(id).unwrap().needs_you());
+    write(&mut h, "It started today");
+    // Until the turn reads it, it's shown as on its way, and can't be taken back.
+    assert_eq!(waiting(&h, id), ["It started today"]);
+    assert!(h.texts(w).iter().any(|t| t == "Read once you've answered"), "{:?}", h.texts(w));
+    let item = h.program().conversation(id).unwrap().queue.items[0].id;
+    assert!(h.find_id(w, &format!("queue-edit-{item}")).is_none());
+    assert!(h.program().conversation(id).unwrap().needs_you(), "it answers no card");
+
+    // ❖Return is the other way: this one waits for the turn to end.
+    let field = h.find_id(w, "composer").unwrap();
+    h.click(w, field.center());
+    h.type_text(w, "What's a swap file?");
+    h.named(w, aizome_kit::sidestep_ui::NamedKey::Enter, aizome_kit::sidestep_ui::Modifiers::SUPER);
+    assert_eq!(waiting(&h, id), ["It started today", "What's a swap file?"]);
+    assert!(h.find_id(w, &format!("queue-edit-{}", item + 1)).is_some(), "still the person's to change");
+
+    assert!(h.click_text(w, "Run"));
+    h.advance(Duration::from_secs(60));
+    let c = h.program().conversation(id).unwrap();
+    assert!(waiting(&h, id).is_empty());
+    assert_eq!(said(&h, id), ["My sound stopped working", "It started today", "What's a swap file?"], "each once");
+    assert!(c.transcript.items.iter().any(|i| matches!(&i.body, Body::User { steered: Some(_), .. })));
+    assert_eq!(c.transcript.last_prompt(), Some("What's a swap file?"));
+}
+
+#[test]
+fn stopping_before_a_message_is_read_keeps_it() {
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    h.send(Msg::Suggest(id, "My sound stopped working".into()));
+    h.advance(Duration::from_secs(20));
+    write(&mut h, "It started today");
+    h.send(Msg::Stop(id));
+    h.advance(Duration::from_secs(5));
+    assert_eq!(waiting(&h, id), ["It started today"]);
+    assert_eq!(said(&h, id).len(), 1);
+    assert!(h.click_text(w, "Resume"));
+    h.advance(Duration::from_secs(1));
+    assert_eq!(said(&h, id).last().unwrap(), "It started today");
+}
+
+#[test]
+fn sending_a_queued_message_now_gives_it_to_the_turn() {
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    h.send(Msg::QueueFollowUps(true));
+    h.send(Msg::Suggest(id, "My sound stopped working".into()));
+    h.advance(Duration::from_secs(20));
+    write(&mut h, "It started today");
+    let item = h.program().conversation(id).unwrap().queue.items[0].id;
+    let at = h.find_id(w, &format!("queue-send-{item}")).expect("its button");
+    h.click(w, at.center());
+    let c = h.program().conversation(id).unwrap();
+    assert!(c.queue.items[0].on_its_way());
+    assert!(c.is_busy() && c.needs_you(), "nothing was stopped");
+}
+
+#[test]
 fn a_queued_message_can_be_edited_or_removed() {
     let mut h = harness("diagnose");
+    h.send(Msg::QueueFollowUps(true));
     let w = h.window();
     let id = current(&h);
     write(&mut h, "first");

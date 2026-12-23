@@ -261,9 +261,11 @@ any other app would. It won't end your session, delete your files or weaken
 your security to make something work. It knows Sekka and Aizome from
 guides checked against their source, and it says so when it isn't sure.
 
-You can write your next message while it works: it waits its turn, or goes at
-once with **Send now**, which stops what's running first. When Claude or a
-delegated task puts other agents to work, each has a line saying what it's
+You can write to it while it works: it reads your message at its next step,
+without stopping what's running. To have a message wait for the end instead,
+send it with ❖↩, or make that what Return does in the File menu. Antigravity
+can't be interrupted this way, so there messages always wait. When Claude or
+a delegated task puts other agents to work, each has a line saying what it's
 doing and for how long. In a project, **Review changes** shows every file
 changed, line by line.
 

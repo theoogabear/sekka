@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use tasuke_models::{
@@ -344,6 +345,51 @@ impl WorktreeGuard {
     }
 }
 
+/// The folders agents of this process are changing in place.
+static EDITED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static EDIT_ENDED: Condvar = Condvar::new();
+
+/// The right to change files under a folder: two agents editing the same
+/// checkout would undo each other's work, so the second waits. An agent with
+/// a worktree of its own needs none.
+struct EditTurn(PathBuf);
+
+impl EditTurn {
+    /// `waiting` is called if another agent has the folder. `None` when cancelled.
+    fn take(dir: &Path, cancel: &AtomicBool, waiting: impl FnOnce()) -> Option<EditTurn> {
+        let dir = checkout(dir);
+        let mut held = EDITED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = Some(waiting);
+        while held.iter().any(|d| d.starts_with(&dir) || dir.starts_with(d)) {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(say) = waiting.take() {
+                say();
+            }
+            held = EDIT_ENDED.wait_timeout(held, POLL_INTERVAL).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        held.push(dir.clone());
+        Some(EditTurn(dir))
+    }
+}
+
+impl Drop for EditTurn {
+    fn drop(&mut self) {
+        let mut held = EDITED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = held.iter().position(|d| *d == self.0) {
+            held.swap_remove(at);
+        }
+        EDIT_ENDED.notify_all();
+    }
+}
+
+/// The checkout holding `dir`, or `dir` itself outside one.
+fn checkout(dir: &Path) -> PathBuf {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    dir.ancestors().find(|d| d.join(".git").exists()).map_or_else(|| dir.clone(), Path::to_path_buf)
+}
+
 /// Run a [`ToolCall::DelegateTask`].
 pub(crate) fn execute_call(o: &Options, call: &ToolCall, cancel: &AtomicBool) -> Outcome {
     let ToolCall::DelegateTask { target, task, title, role, act, effort, isolation, timeout_seconds } = call else {
@@ -581,7 +627,7 @@ pub(crate) fn execute_delegate_task(
     let mode_line = if child_opts.act {
         "Mode: act enabled (non-destructive edits/commands allowed; destructive or admin actions are blocked)."
     } else {
-        "Mode: read-only (inspect and report only; do not modify files)."
+        "Mode: read-only (inspect and report only; do not modify files, and don't write a plan file: your reply is the report)."
     };
     let child_prompt = format!(
         "You are running as a delegated Tasuke subagent. Complete the task directly and return a concise, factual report. Do not spawn further subagents.\n{role_line}{mode_line}\n\nTask:\n{task}"
@@ -601,6 +647,18 @@ pub(crate) fn execute_delegate_task(
         child_model,
     );
 
+    let _edit_turn = if child_opts.act && worktree.is_none() {
+        let wait = || reporter.activity("Waiting for another agent to finish changing files here");
+        match EditTurn::take(&parent_cwd, cancel, wait) {
+            Some(turn) => Some(turn),
+            None => {
+                reporter.finish(SubagentStatus::Stopped, "", None);
+                return Outcome::text(ToolOutput::with_status(ToolStatus::Cancelled, "Stopped before it started."));
+            }
+        }
+    } else {
+        None
+    };
     let handle = Agent::start(&child_session, &child_prompt, child_opts);
     let rx = handle.events();
 

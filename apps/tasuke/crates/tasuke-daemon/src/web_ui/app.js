@@ -414,6 +414,10 @@ function applyTurnEvent(ev) {
       state.transcript.push(last);
     }
     last.text += ev.text || '';
+  } else if (k === 'steered') {
+    const last = state.transcript[state.transcript.length - 1];
+    if (last && last.kind === 'assistant') last.done = true;
+    state.transcript.push({ kind: 'user', text: ev.text || '', attachments: ev.attachments || [] });
   } else if (k === 'reasoning_delta') {
     let last = state.transcript[state.transcript.length - 1];
     if (!last || last.kind !== 'reasoning') {
@@ -667,7 +671,9 @@ function renderComposerButtons() {
     ? state.sessions.find((s) => s.machine === state.selected.machine && s.id === state.selected.id) || state.sessionMeta
     : null;
   const busy = !!(row && row.running);
-  $('send-btn').classList.toggle('hidden', busy);
+  // While it works, a message goes into the running turn.
+  const writing = !!$('composer-input').value.trim() || state.draftAttachments.length > 0;
+  $('send-btn').classList.toggle('hidden', busy && !writing);
   $('stop-btn').classList.toggle('hidden', !busy);
   $('send-btn').disabled = state.sending;
 }
@@ -962,12 +968,17 @@ async function sendTurn() {
       uploaded.push(att);
     }
 
-    const mode = parseModeValue($('mode-select').value);
-    const model = parseModelValue($('model-select').value);
-    const effort = $('effort-select').value || undefined;
-    await api(
-      `/api/v1/machines/${encodeURIComponent(target.machine)}/sessions/${encodeURIComponent(target.id)}/turns`,
-      {
+    const base = `/api/v1/machines/${encodeURIComponent(target.machine)}/sessions/${encodeURIComponent(target.id)}`;
+    const row = state.sessions.find((s) => s.machine === target.machine && s.id === target.id) || state.sessionMeta;
+    if (row && row.running) {
+      // If the turn can't take it, the message stays in the composer with the reason.
+      const id = `web-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      await api(`${base}/steer`, { method: 'POST', body: { id, text, attachments: uploaded } });
+    } else {
+      const mode = parseModeValue($('mode-select').value);
+      const model = parseModelValue($('model-select').value);
+      const effort = $('effort-select').value || undefined;
+      await api(`${base}/turns`, {
         method: 'POST',
         body: {
           text,
@@ -977,8 +988,8 @@ async function sendTurn() {
           thinking_effort: effort,
           attachments: uploaded,
         },
-      },
-    );
+      });
+    }
 
     input.value = '';
     input.style.height = 'auto';
@@ -1094,12 +1105,14 @@ function wireUi() {
     }
     ev.target.value = '';
     renderDraftAttachments();
+    renderComposerButtons();
   });
 
   const input = $('composer-input');
   input.addEventListener('input', () => {
     input.style.height = 'auto';
     input.style.height = `${Math.min(input.scrollHeight, 180)}px`;
+    renderComposerButtons();
   });
   input.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && !ev.shiftKey && !window.matchMedia('(pointer: coarse)').matches) {

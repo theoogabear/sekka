@@ -1,12 +1,13 @@
 //! Starting a turn and talking to it while it runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::chat::Attachment;
 use crate::event::{Decision, Event};
 use crate::ids::CallId;
 use crate::options::Options;
@@ -61,6 +62,39 @@ pub(crate) struct Shared {
     decisions: Mutex<HashMap<CallId, Decision>>,
     decided: Condvar,
     waker: Mutex<Option<Waker>>,
+    steering: Mutex<Steering>,
+}
+
+/// A message for the turn that's running. `id` is the sender's own, and comes
+/// back in [`Event::Steered`] when the model has taken the message in. A turn
+/// that ends without saying so never used it: it is still the sender's to send.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Steer {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Default)]
+struct Steering {
+    /// This turn takes no (more) messages.
+    closed: bool,
+    waiting: VecDeque<Steer>,
+}
+
+impl Shared {
+    fn steering(&self) -> std::sync::MutexGuard<'_, Steering> {
+        self.steering.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn steer(&self, message: Steer) -> bool {
+        let mut s = self.steering();
+        if s.closed || self.cancelled.load(Ordering::SeqCst) || self.finished.load(Ordering::SeqCst) {
+            return false;
+        }
+        s.waiting.push_back(message);
+        true
+    }
 }
 
 /// Cloneable control side of a running turn (`decide` / `cancel` without
@@ -85,6 +119,13 @@ impl TurnControl {
     pub fn cancel(&self) {
         self.shared.cancelled.store(true, Ordering::SeqCst);
         self.shared.decided.notify_all();
+    }
+
+    /// Give the running turn another message, for the model to read at its
+    /// next step: a command under way isn't interrupted, and an approval that
+    /// is waiting isn't answered. `false` when this turn can't take one.
+    pub fn steer(&self, message: Steer) -> bool {
+        self.shared.steer(message)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -128,6 +169,11 @@ impl TurnHandle {
     pub fn cancel(&self) {
         self.shared.cancelled.store(true, Ordering::SeqCst);
         self.shared.decided.notify_all();
+    }
+
+    /// See [`TurnControl::steer`].
+    pub fn steer(&self, message: Steer) -> bool {
+        self.shared.steer(message)
     }
 
     /// Called (on the turn's thread) after each event is sent and when the
@@ -177,6 +223,24 @@ impl Control {
         if mode.is_none_or(|(act, _)| !act) {
             *mode = Some((true, tasuke_models::PermissionMode::Manual));
         }
+    }
+
+    /// The messages sent since the last call, oldest first.
+    pub(crate) fn take_steers(&self) -> Vec<Steer> {
+        self.shared.steering().waiting.drain(..).collect()
+    }
+
+    /// Take no more messages, unless one is waiting to be read: then the turn
+    /// goes on, and this is `false`.
+    pub(crate) fn close_steering(&self) -> bool {
+        let mut s = self.shared.steering();
+        s.closed = s.waiting.is_empty();
+        s.closed
+    }
+
+    /// This turn's model can't be given messages while it works.
+    pub(crate) fn refuse_steering(&self) {
+        self.shared.steering().closed = true;
     }
 
     pub(crate) fn send(&self, event: Event) {
@@ -266,6 +330,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         handle.decide(&id, Decision::Allow);
         assert_eq!(waiter.join().unwrap(), Some(Decision::Allow));
+    }
+
+    #[test]
+    fn a_message_is_taken_until_the_turn_closes_and_one_waiting_keeps_it_open() {
+        let (ctl, handle) = Control::for_test();
+        let say = |id: &str| handle.steer(Steer { id: id.into(), text: "hi".into(), attachments: Vec::new() });
+        assert!(say("a") && say("b"));
+        assert!(!ctl.close_steering(), "two are still to be read");
+        assert!(say("c"));
+        assert_eq!(ctl.take_steers().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert!(ctl.close_steering());
+        assert!(!say("d"), "the turn is over");
+
+        let (_ctl, handle) = Control::for_test();
+        handle.cancel();
+        assert!(!handle.control().steer(Steer { id: "e".into(), text: "hi".into(), attachments: Vec::new() }));
     }
 
     #[test]

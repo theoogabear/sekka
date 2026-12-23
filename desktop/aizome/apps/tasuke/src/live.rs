@@ -121,6 +121,12 @@ impl Live {
         self.handle.decide(&agent::CallId::new(call), decision_to_agent(d));
     }
 
+    /// Give the turn another message. `false` when it can't take one.
+    pub fn steer(&self, id: String, text: String, attachments: &[crate::attachments::Attachment]) -> bool {
+        let attachments = attachments.iter().map(crate::attachments::Attachment::to_agent).collect();
+        self.handle.steer(agent::Steer { id, text, attachments })
+    }
+
     pub fn cancel(&self) {
         self.handle.cancel();
     }
@@ -202,6 +208,12 @@ pub fn map(e: agent::Event) -> Event {
                 ended: a.ended.map(millis),
             },
         },
+        agent::Event::Steered { id, text, attachments, at } => Event::Steered {
+            id,
+            text,
+            attachments: attachments.into_iter().map(crate::attachments::Attachment::from_agent).collect(),
+            at: millis(at),
+        },
         agent::Event::MemoryChanged => Event::MemoryChanged,
         agent::Event::Notice { level, text } => Event::Notice {
             level: match level {
@@ -260,6 +272,12 @@ pub fn load(t: &mut Tasuke) {
         .and_then(|w| w.get("collapsed_projects"))
         .and_then(|v| v.clone().try_into().ok())
         .unwrap_or_default();
+    t.queue_follow_ups = config
+        .other
+        .get("window")
+        .and_then(|w| w.get("queue_follow_ups"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
     t.completed_open = config
         .other
         .get("window")
@@ -726,6 +744,9 @@ struct SavedMessage {
     text: String,
     #[serde(default)]
     attachments: Vec<agent::Attachment>,
+    /// The name it was given to the running turn by, if it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steer: Option<String>,
 }
 
 fn queue_path(s: &agent::Session) -> std::path::PathBuf {
@@ -747,6 +768,7 @@ pub fn save_queue(s: &agent::Session, q: &crate::queue::Queue) {
             .map(|q| SavedMessage {
                 text: q.text.clone(),
                 attachments: q.attachments.iter().map(crate::attachments::Attachment::to_agent).collect(),
+                steer: q.steer.as_ref().map(|s| s.id.clone()),
             })
             .collect();
         std::fs::create_dir_all(s.files_dir())
@@ -765,6 +787,11 @@ pub(crate) fn load_queue(s: &agent::Session, running: bool) -> crate::queue::Que
         std::fs::read(queue_path(s)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     for m in saved {
         q.push(m.text, m.attachments.into_iter().map(crate::attachments::Attachment::from_agent).collect());
+        // Whether it was read shows in the transcript.
+        if let (Some(id), Some(last)) = (m.steer, q.items.last_mut()) {
+            let state = if running { crate::queue::Steer::Taken } else { crate::queue::Steer::Unread };
+            last.steer = Some(crate::queue::Steering { id, state });
+        }
     }
     q.held = !running && !q.items.is_empty();
     q
@@ -1013,6 +1040,50 @@ pub fn daemon_cancel(session_id: agent::SessionId) {
             .with_timeout(std::time::Duration::from_secs(2))
             .cancel(session_id);
     });
+}
+
+/// Give the turn running in the background service, here or on `machine`, a
+/// message. An error means it stays with the sender.
+pub fn background_steer(
+    machine: Option<String>,
+    session_id: &str,
+    id: String,
+    text: String,
+    attachments: &[crate::attachments::Attachment],
+) -> Result<(), String> {
+    use std::time::Duration;
+    let sid = agent::SessionId::parse(session_id).ok_or_else(|| format!("invalid session id {session_id:?}"))?;
+    let (client, attachments) = match machine {
+        Some(address) => {
+            let client = tasuke_daemon::DaemonClient::machine(&address).with_timeout(Duration::from_secs(10));
+            let uploaded = upload_attachments(&client, &sid, attachments)?;
+            (client, uploaded)
+        }
+        None => (
+            tasuke_daemon::DaemonClient::default_user().with_timeout(Duration::from_secs(5)),
+            attachments.iter().map(crate::attachments::Attachment::to_agent).collect(),
+        ),
+    };
+    client.steer(sid, id, text, attachments).map_err(|e| e.to_string())
+}
+
+fn upload_attachments(
+    client: &tasuke_daemon::DaemonClient,
+    sid: &agent::SessionId,
+    attachments: &[crate::attachments::Attachment],
+) -> Result<Vec<agent::Attachment>, String> {
+    attachments
+        .iter()
+        .map(|att| {
+            let raw = std::fs::read(&att.path).map_err(|e| format!("Couldn't read {}: {e}", att.name))?;
+            if raw.len() > tasuke_daemon::MAX_ATTACHMENT_UPLOAD_BYTES {
+                return Err(format!("{} exceeds the 10 MiB remote attachment limit.", att.name));
+            }
+            client
+                .upload_attachment(sid.clone(), &att.name, &att.mime, agent::encode_base64(&raw))
+                .map_err(|e| format!("Couldn't upload {} to peer: {e}", att.name))
+        })
+        .collect()
 }
 
 pub fn daemon_decide(session_id: agent::SessionId, call_id: String, decision: Decision) {
@@ -1694,7 +1765,7 @@ pub fn start_remote(
             },
             None => None,
         };
-        let mut uploaded = Vec::with_capacity(local_atts.len());
+        let mut uploaded = Vec::new();
         if !local_atts.is_empty() {
             let sid = match sid_opt.take() {
                 Some(existing) => existing,
@@ -1703,22 +1774,10 @@ pub fn start_remote(
                     Err(e) => return Msg::RemoteTurnStarted { conv_id: id, result: Err(format!("Couldn't create remote session for attachment: {e}")) },
                 },
             };
-            for att in &local_atts {
-                let raw = match std::fs::read(&att.path) {
-                    Ok(b) => b,
-                    Err(e) => return Msg::RemoteTurnStarted { conv_id: id, result: Err(format!("Couldn't read {}: {e}", att.name)) },
-                };
-                if raw.len() > tasuke_daemon::MAX_ATTACHMENT_UPLOAD_BYTES {
-                    return Msg::RemoteTurnStarted {
-                        conv_id: id,
-                        result: Err(format!("{} exceeds the 10 MiB remote attachment limit.", att.name)),
-                    };
-                }
-                match client.upload_attachment(sid.clone(), &att.name, &att.mime, agent::encode_base64(&raw)) {
-                    Ok(staged) => uploaded.push(staged),
-                    Err(e) => return Msg::RemoteTurnStarted { conv_id: id, result: Err(format!("Couldn't upload {} to peer: {e}", att.name)) },
-                }
-            }
+            uploaded = match upload_attachments(&client, &sid, &local_atts) {
+                Ok(staged) => staged,
+                Err(e) => return Msg::RemoteTurnStarted { conv_id: id, result: Err(e) },
+            };
             sid_opt = Some(sid);
         }
         let overrides = tasuke_daemon::TurnOverrides {
@@ -2935,6 +2994,19 @@ pub fn save_collapsed_projects(env: &Env, groups: &std::collections::BTreeSet<St
         .ok_or("Cannot save sidebar: invalid [window] configuration")?;
     window.insert("collapsed_projects".into(), toml::Value::try_from(groups).map_err(|e| e.to_string())?);
     cfg.save(&env.paths).map_err(|e| format!("Could not save sidebar: {e}"))
+}
+
+/// Whether Return, while a turn runs, queues the message instead of sending it in.
+pub fn save_queue_follow_ups(env: &Env, on: bool) -> Result<(), String> {
+    let mut cfg = env.load_config_checked()?;
+    let window = cfg
+        .other
+        .entry("window".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or("invalid [window] configuration")?;
+    window.insert("queue_follow_ups".into(), toml::Value::Boolean(on));
+    cfg.save(&env.paths).map_err(|e| e.to_string())
 }
 
 pub fn save_completed_open(env: &Env, open: bool) -> Result<(), String> {

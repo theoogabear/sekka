@@ -63,6 +63,47 @@ struct ClaudeOut<'a> {
     pending: Option<Event>,
     resolved_model: Option<String>,
     lock: Option<SessionTurnLock>,
+    /// The messages sent while Claude worked, each with how much it had said.
+    steered: Vec<(usize, String)>,
+}
+
+/// A message written to Claude while it works, until it says it has read it.
+struct SentSteer {
+    uuid: String,
+    id: String,
+    text: String,
+    attachments: Vec<crate::chat::Attachment>,
+}
+
+/// The message Claude says it has just taken in. `command_lifecycle` comes at
+/// once; the replay (`--replay-user-messages`) can trail what Claude streams.
+fn taken_in(msg: &Value) -> Option<&str> {
+    match msg.get("type").and_then(Value::as_str)? {
+        "command_lifecycle" if msg.get("state").and_then(Value::as_str) == Some("started") => {
+            msg.get("command_uuid").and_then(Value::as_str)
+        }
+        "user" if msg.get("isReplay").and_then(Value::as_bool) == Some(true) => msg.get("uuid").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+/// The conversation this turn adds: what was asked, and what Claude said
+/// before and after each message sent while it worked.
+fn spoken(first: Message, said: &str, steered: &[(usize, String)]) -> Vec<Message> {
+    let mut messages = vec![first];
+    let mut from = 0;
+    let say = |messages: &mut Vec<Message>, part: &str| {
+        if !part.trim().is_empty() {
+            messages.push(Message::assistant(part.trim().to_owned()));
+        }
+    };
+    for (at, text) in steered {
+        say(&mut messages, &said[from..*at]);
+        messages.push(Message::user(text.clone()));
+        from = *at;
+    }
+    say(&mut messages, &said[from..]);
+    messages
 }
 
 impl ClaudeOut<'_> {
@@ -493,7 +534,7 @@ pub(crate) fn run(
         }
     };
     let agents = crate::subagents::Watch::new(&options.data_dir, session.id());
-    let mut out = ClaudeOut { ctl, agents, writer, turn, pending: None, resolved_model: None, lock };
+    let mut out = ClaudeOut { ctl, agents, writer, turn, pending: None, resolved_model: None, lock, steered: Vec::new() };
     let attachments = crate::session::stage_attachments(&session.files_dir(), turn, &options.attachments);
     let mut options = options;
     options.attachments = attachments.clone();
@@ -527,8 +568,9 @@ pub(crate) fn run(
             }
             Message::new(crate::chat::Role::User, crate::chat::Content::Parts(parts))
         };
-        out.record(&Record::Message { message: user_msg });
-        out.record(&Record::Message { message: Message::assistant(assistant_text) });
+        for message in spoken(user_msg, &assistant_text, &std::mem::take(&mut out.steered)) {
+            out.record(&Record::Message { message });
+        }
     }
     out.finish(reason, usage);
 }
@@ -573,6 +615,7 @@ fn build_turn_args(
         "stream-json".into(),
         "--verbose".into(),
         "--include-partial-messages".into(),
+        "--replay-user-messages".into(),
         "--permission-prompt-tool".into(),
         "stdio".into(),
         "--permission-prompts".into(),
@@ -889,6 +932,10 @@ fn run_attempt(
     // when, and what its replies so far cost.
     let mut between_replies: Option<Instant> = None;
     let mut earlier_replies = Usage::default();
+    // Written to Claude, but not yet read by it. One that arrives as Claude
+    // finishes is read after that reply's `result`, and gets a reply of its own.
+    let mut unread: Vec<SentSteer> = Vec::new();
+    let mut steers = 0;
     let mut warned_overage = false;
     let mut emitted_any = false;
     let mut cancel_deadline: Option<Instant> = None;
@@ -897,6 +944,26 @@ fn run_attempt(
 
     let reason = loop {
         out.poll_agents();
+        // Not before Claude has said something: until then this attempt may
+        // be given up for another, which would never hear of it.
+        if emitted_any && cancel_deadline.is_none() && !ctl.cancelled() {
+            for s in ctl.take_steers() {
+                steers += 1;
+                let attachments =
+                    crate::session::stage_steered(&session.files_dir(), out.turn, steers, &s.attachments);
+                let uuid = random_uuid();
+                let mut message = user_message(&s.text, &attachments, None);
+                message["uuid"] = json!(uuid);
+                if let Err(e) = proc.write_json(&message) {
+                    log::warn!("tasuke(claude): sending a message to the running turn: {e}");
+                    break;
+                }
+                unread.push(SentSteer { uuid, id: s.id, text: s.text, attachments });
+                if between_replies.is_some() {
+                    between_replies = Some(Instant::now());
+                }
+            }
+        }
         if let Some(since) = between_replies {
             if ctl.cancelled() {
                 // Nothing is being written, so nothing would answer an interrupt.
@@ -966,6 +1033,16 @@ fn run_attempt(
         };
 
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(uuid) = taken_in(&msg) {
+            if let Some(at) = unread.iter().position(|s| s.uuid == uuid) {
+                let s = unread.remove(at);
+                between_replies = None;
+                let words = if s.text.trim().is_empty() { "See the attached file(s).".to_owned() } else { s.text.clone() };
+                out.steered.push((assistant_text.len(), words));
+                out.send(Event::Steered { id: s.id, text: s.text, attachments: s.attachments, at: Timestamp::now() });
+            }
+            continue;
+        }
         if let Some(call) = agents::owner(&msg).map(str::to_owned) {
             emitted_any = true;
             if let Some(agent) = subagents.message(&call, &msg) {
@@ -1257,7 +1334,9 @@ fn run_attempt(
                     assistant_text.push_str(res_text);
                     out.send(Event::TextDelta { text: res_text.to_owned() });
                 }
-                if subagents.any_in_background() && cancel_deadline.is_none() {
+                if cancel_deadline.is_none()
+                    && (subagents.any_in_background() || !unread.is_empty() || !ctl.close_steering())
+                {
                     earlier_replies = add_usage(earlier_replies, usage);
                     between_replies = Some(Instant::now());
                     continue;
@@ -1288,6 +1367,7 @@ fn run_attempt(
 
     if reason == FinishReason::Answered
         && !acp_pool_disabled()
+        && unread.is_empty()
         && let Some(sid) = known_sid
         && proc.is_alive()
     {
@@ -1676,17 +1756,18 @@ fn send_interrupt(proc: &mut ClaudeProcess) {
 }
 
 fn build_user_message(text: &str, options: &Options) -> Value {
-    let base_text = if text.trim().is_empty() && !options.attachments.is_empty() {
-        "See the attached file(s)."
-    } else {
-        text
-    };
-    let has_preflight = options.screen_vision
-        && options.vision
-        && options.vision_policy != crate::vision::VisionPolicy::Off
-        && options.preflight_frame.is_some();
+    let sees = options.screen_vision && options.vision && options.vision_policy != crate::vision::VisionPolicy::Off;
+    user_message(text, &options.attachments, options.preflight_frame.as_ref().filter(|_| sees).map(|f| (&**f, options)))
+}
 
-    if options.attachments.is_empty() && !has_preflight {
+fn user_message(
+    text: &str,
+    attachments: &[crate::chat::Attachment],
+    screen: Option<(&crate::vision::CapturedFrame, &Options)>,
+) -> Value {
+    let base_text = if text.trim().is_empty() && !attachments.is_empty() { "See the attached file(s)." } else { text };
+
+    if attachments.is_empty() && screen.is_none() {
         return json!({
             "type": "user",
             "message": {
@@ -1697,7 +1778,7 @@ fn build_user_message(text: &str, options: &Options) -> Value {
     }
 
     let mut blocks = vec![json!({ "type": "text", "text": base_text })];
-    for att in &options.attachments {
+    for att in attachments {
         if att.is_image() {
             match std::fs::read(&att.path) {
                 Ok(bytes) => {
@@ -1750,8 +1831,7 @@ fn build_user_message(text: &str, options: &Options) -> Value {
         }
     }
 
-    if has_preflight
-        && let Some(frame) = &options.preflight_frame
+    if let Some((frame, options)) = screen
         && let Ok(encoded) = frame.encode_overview(options.vision_max_width, crate::vision::DEFAULT_JPEG_QUALITY)
     {
         blocks.push(json!({
@@ -1771,6 +1851,11 @@ fn build_user_message(text: &str, options: &Options) -> Value {
             "content": blocks,
         }
     })
+}
+
+fn random_uuid() -> String {
+    let h = crate::ids::random_hex(16);
+    format!("{}-{}-4{}-a{}-{}", &h[..8], &h[8..12], &h[13..16], &h[17..20], &h[20..32])
 }
 
 /// Normalize a Claude Code tool invocation into `(title, kind, detail, read_only)`
@@ -2084,6 +2169,33 @@ while IFS= read -r line; do
           printf '%s\n' "$reply" >> "{log}"
           printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","result":"Did it","usage":{{"input_tokens":1,"output_tokens":1}}}}'
           ;;
+        *'STEER_MID'*)
+          printf '%s\n' '{{"type":"command_lifecycle","command_uuid":"first","state":"started"}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Starting."}}}},"parent_tool_use_id":null}}'
+          IFS= read -r steer
+          printf '%s\n' "$steer" >> "{log}"
+          uuid=$(printf '%s' "$steer" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+          printf '{{"type":"user","message":{{"role":"user","content":"x"}},"isReplay":true,"uuid":"%s"}}\n' "$uuid"
+          printf '{{"type":"command_lifecycle","command_uuid":"%s","state":"started"}}\n' "$uuid"
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Changed course."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":10,"output_tokens":1}}}}'
+          ;;
+        *'STEER_LATE'*)
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"First answer."}}}},"parent_tool_use_id":null}}'
+          IFS= read -r steer
+          printf '%s\n' "$steer" >> "{log}"
+          uuid=$(printf '%s' "$steer" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":10,"output_tokens":1}}}}'
+          printf '{{"type":"command_lifecycle","command_uuid":"%s","state":"started"}}\n' "$uuid"
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Second answer."}}}},"parent_tool_use_id":null}}'
+          printf '{{"type":"user","message":{{"role":"user","content":"x"}},"isReplay":true,"uuid":"%s"}}\n' "$uuid"
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":20,"output_tokens":2}}}}'
+          ;;
+        *'STEER_UNREAD'*)
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Working."}}}},"parent_tool_use_id":null}}'
+          IFS= read -r steer
+          printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"cc-sess-42","result":"boom"}}'
+          ;;
         *'IN_BACKGROUND'*)
           printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m1","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
           printf '%s\n' '{{"type":"assistant","message":{{"id":"m1","model":"claude-opus-5-5","content":[{{"type":"tool_use","id":"toolu_a","name":"Agent","input":{{"description":"Review the parser","prompt":"p","run_in_background":true}}}}]}},"parent_tool_use_id":null}}'
@@ -2150,6 +2262,19 @@ done
     /// Run one turn against the mock, answering what asks with `decide`.
     /// Returns its events and what was written to Claude.
     fn mock_turn(name: &str, prompt: &str, act: bool, decide: impl Fn(&ToolCall) -> Decision) -> (Vec<Event>, String) {
+        let (events, seen, _) = mock_steered(name, prompt, act, decide, None);
+        (events, seen)
+    }
+
+    /// As [`mock_turn`], sending `steer` once Claude has said something, and
+    /// returning the conversation as another model would continue it.
+    fn mock_steered(
+        name: &str,
+        prompt: &str,
+        act: bool,
+        decide: impl Fn(&ToolCall) -> Decision,
+        mut steer: Option<&str>,
+    ) -> (Vec<Event>, String, Vec<Message>) {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("tasuke-agent-claude-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2173,17 +2298,70 @@ done
             {
                 handle.decide(id, decide(call));
             }
+            if matches!(ev, Event::TextDelta { .. })
+                && let Some(text) = steer.take()
+            {
+                assert!(handle.steer(crate::Steer { id: "s1".into(), text: text.into(), attachments: Vec::new() }));
+            }
             events.push(ev);
         }
+        assert!(!handle.steer(crate::Steer { id: "late".into(), text: "late".into(), attachments: Vec::new() }));
         handle.join();
         shutdown_warm_claude();
+        let (history, _) = session.history().unwrap();
         match prev {
             Some(v) => unsafe { std::env::set_var("TASUKE_CLAUDE_BIN", v) },
             None => unsafe { std::env::remove_var("TASUKE_CLAUDE_BIN") },
         }
         let seen = fs::read_to_string(root.join("claude-seen.jsonl")).unwrap();
         let _ = fs::remove_dir_all(&root);
-        (events, seen)
+        (events, seen, history)
+    }
+
+    /// What was said by whom, in order, with the person's words in brackets.
+    fn said(events: &[Event]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TextDelta { text } => Some(text.clone()),
+                Event::Steered { id, text, .. } => Some(format!(" [{id}: {text}] ")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_message_sent_mid_turn_is_read_in_the_same_turn() {
+        let (events, seen, history) =
+            mock_steered("steer-mid", "STEER_MID", true, |c| panic!("{c:?}"), Some("go left"));
+        assert!(seen.contains(r#""content":"go left""#), "{seen}");
+        assert_eq!(said(&events), "Starting. [s1: go left] Changed course.");
+        let Some(Event::TurnFinished { reason, usage, .. }) = events.last() else { panic!() };
+        assert_eq!((*reason, usage.prompt_tokens.0), (FinishReason::Answered, 10));
+        let history: Vec<String> = history.iter().map(|m| m.content.text()).collect();
+        assert_eq!(history, ["STEER_MID", "Starting.", "go left", "Changed course."]);
+    }
+
+    #[test]
+    fn a_message_that_arrives_as_claude_finishes_is_answered_before_the_turn_ends() {
+        let (events, _, _) = mock_steered("steer-late", "STEER_LATE", true, |c| panic!("{c:?}"), Some("and?"));
+        assert_eq!(said(&events), "First answer. [s1: and?] Second answer.");
+        let Some(Event::TurnFinished { reason, usage, .. }) = events.last() else { panic!() };
+        assert_eq!((*reason, usage.prompt_tokens.0), (FinishReason::Answered, 30), "both replies are counted");
+    }
+
+    #[test]
+    fn a_message_claude_never_read_isnt_said_to_be_read() {
+        let (events, _, _) = mock_steered("steer-unread", "STEER_UNREAD", true, |c| panic!("{c:?}"), Some("hey"));
+        assert!(!events.iter().any(|e| matches!(e, Event::Steered { .. })), "{events:?}");
+        assert!(matches!(events.last(), Some(Event::TurnFinished { reason: FinishReason::Failed, .. })));
+    }
+
+    #[test]
+    fn uuids_are_well_formed() {
+        let u = random_uuid();
+        let lens: Vec<usize> = u.split('-').map(str::len).collect();
+        assert_eq!(lens, [8, 4, 4, 4, 12], "{u}");
     }
 
     #[test]

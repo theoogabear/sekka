@@ -1190,6 +1190,27 @@ fn route_api(req: &ParsedRequest, ctx: &WebContext, caller: &AuthCaller) -> Resu
             )?;
             Ok(ApiReply::Json(serde_json::json!({ "ok": true })))
         }
+        ("POST", ["machines", host, "sessions", sid_raw, "steer"]) => {
+            let target = ctx.resolve_target(host)?;
+            let sid = parse_session_id(sid_raw)?;
+            #[derive(Deserialize)]
+            struct SteerBody {
+                id: String,
+                #[serde(default)]
+                text: String,
+                #[serde(default)]
+                attachments: Vec<tasuke_agent::Attachment>,
+            }
+            let body: SteerBody = serde_json::from_slice(&req.body)
+                .map_err(|e| HttpErr::new(400, "Bad Request", format!("invalid JSON: {e}")))?;
+            ctx.call_target(
+                &target,
+                Request::Steer { session_id: sid, id: body.id, text: body.text, attachments: body.attachments },
+                caller,
+                Duration::from_secs(5),
+            )?;
+            Ok(ApiReply::Json(serde_json::json!({ "ok": true })))
+        }
         ("POST", ["machines", host, "sessions", sid_raw, "cancel"]) => {
             let target = ctx.resolve_target(host)?;
             let sid = parse_session_id(sid_raw)?;

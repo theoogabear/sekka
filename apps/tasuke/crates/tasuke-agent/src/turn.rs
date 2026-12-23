@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use crate::agent::Control;
-use crate::chat::{Content, Message, Part, RawTurn, Role, WireCall};
+use crate::chat::{Attachment, Content, Message, Part, RawTurn, Role, WireCall};
 use crate::context;
 use crate::desktop::Desktop;
 use crate::event::{Approval, Decision, Event, FinishReason, Level, ToolCall, ToolOutput, ToolStatus, Usage};
@@ -306,45 +306,7 @@ impl<'a> Loop<'a> {
         // file. Otherwise the persisted prefix differs from what was sent to the
         // model, breaking Anthropic's signed thinking blocks and prompt cache on
         // the next turn.
-        let mut user_msg = Message::user(user_prompt);
-        if !o.attachments.is_empty() {
-            let mut parts = vec![Part::Text { text: user_msg.content.text() }];
-            let mut warned_no_vision = false;
-            for att in &o.attachments {
-                if att.is_image() {
-                    if o.vision {
-                        parts.push(Part::Text {
-                            text: format!("[Attached image: {} ({}, {} bytes) at {}]", att.name, att.mime, att.bytes, att.path.display()),
-                        });
-                        parts.push(Part::Image { path: att.path.clone() });
-                    } else {
-                        if !warned_no_vision {
-                            warned_no_vision = true;
-                            out.send(Event::Notice {
-                                level: Level::Warning,
-                                text: "The current model doesn't support images; sent the file name and path instead. Choose a vision model in Models to let it see pictures.".into(),
-                            });
-                        }
-                        parts.push(Part::Text {
-                            text: format!(
-                                "[Attached image (not shown because this model has no vision): {} ({}, {} bytes) at {}]",
-                                att.name,
-                                att.mime,
-                                att.bytes,
-                                att.path.display()
-                            ),
-                        });
-                    }
-                } else {
-                    parts.push(Part::File {
-                        path: att.path.clone(),
-                        name: att.name.clone(),
-                        mime: att.mime.clone(),
-                    });
-                }
-            }
-            user_msg.content = Content::Parts(parts);
-        }
+        let mut user_msg = self.user_message(user_prompt, &o.attachments, out);
         if o.desktop_control && o.act {
             let obs = self.desktop.observe();
             let mut parts = match std::mem::take(&mut user_msg.content) {
@@ -361,9 +323,10 @@ impl<'a> Loop<'a> {
         } else if o.screen_vision && o.vision && o.vision_policy != crate::vision::VisionPolicy::Off {
             self.prepare_screen_vision(user_text, &mut user_msg);
         }
-        let user_attached_images = user_msg.content.images();
+        let mut user_attached_images = user_msg.content.images();
         out.message(history, user_msg);
         let mut live = std::borrow::Cow::Borrowed(o);
+        let mut steered = 0;
         loop {
             self.ctl.refresh_mode(&mut live);
             let o = live.as_ref();
@@ -382,6 +345,21 @@ impl<'a> Loop<'a> {
             {
                 out.send(Event::Notice { level: Level::Warning, text: "Stopped at this request's time limit.".into() });
                 return (FinishReason::TimeLimit, tps);
+            }
+            // Here every call has its result, so a message can follow.
+            for s in self.ctl.take_steers() {
+                steered += 1;
+                let attachments = crate::session::stage_steered(&self.files_dir, out.turn, steered, &s.attachments);
+                out.send(Event::Steered {
+                    id: s.id,
+                    text: s.text.clone(),
+                    attachments: attachments.clone(),
+                    at: Timestamp::now(),
+                });
+                let text = if s.text.trim().is_empty() { "See the attached file(s).".to_owned() } else { s.text };
+                let message = self.user_message(text, &attachments, out);
+                user_attached_images += message.content.images();
+                out.message(history, message);
             }
 
             // Keep inside the context: drop old screenshots always, trim
@@ -647,6 +625,9 @@ impl<'a> Loop<'a> {
                 if content.trim().is_empty() && reply.generated_images.is_empty() {
                     out.send(Event::Error { text: "The model gave an empty answer.".into(), retryable: true });
                     return (FinishReason::Failed, tps);
+                }
+                if !self.ctl.close_steering() {
+                    continue;
                 }
                 return (FinishReason::Answered, tps);
             }
@@ -924,6 +905,47 @@ impl<'a> Loop<'a> {
         }
     }
 
+    /// The person's words with what they attached, as this model can take it.
+    fn user_message(&self, text: String, attachments: &[Attachment], out: &mut Out<'_>) -> Message {
+        let mut message = Message::user(text);
+        if attachments.is_empty() {
+            return message;
+        }
+        let mut parts = vec![Part::Text { text: message.content.text() }];
+        let mut warned_no_vision = false;
+        for att in attachments {
+            if att.is_image() {
+                if self.options.vision {
+                    parts.push(Part::Text {
+                        text: format!("[Attached image: {} ({}, {} bytes) at {}]", att.name, att.mime, att.bytes, att.path.display()),
+                    });
+                    parts.push(Part::Image { path: att.path.clone() });
+                } else {
+                    if !warned_no_vision {
+                        warned_no_vision = true;
+                        out.send(Event::Notice {
+                            level: Level::Warning,
+                            text: "The current model doesn't support images; sent the file name and path instead. Choose a vision model in Models to let it see pictures.".into(),
+                        });
+                    }
+                    parts.push(Part::Text {
+                        text: format!(
+                            "[Attached image (not shown because this model has no vision): {} ({}, {} bytes) at {}]",
+                            att.name,
+                            att.mime,
+                            att.bytes,
+                            att.path.display()
+                        ),
+                    });
+                }
+            } else {
+                parts.push(Part::File { path: att.path.clone(), name: att.name.clone(), mime: att.mime.clone() });
+            }
+        }
+        message.content = Content::Parts(parts);
+        message
+    }
+
     fn screen_size(&self) -> (u32, u32) {
         self.desktop
             .vision_overview_size()
@@ -1113,6 +1135,15 @@ mod tests {
     /// A server that answers each chat request with the next scripted SSE
     /// body (404 to anything else) and returns the request bodies it saw.
     fn serve(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        serve_noting(replies, |_| {})
+    }
+
+    /// As [`serve`], calling `asked` with each request's number while the
+    /// turn waits for its reply.
+    fn serve_noting(
+        replies: Vec<String>,
+        asked: impl Fn(usize) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
@@ -1142,6 +1173,7 @@ mod tests {
                     continue;
                 }
                 seen.push(String::from_utf8(body).unwrap());
+                asked(seen.len());
                 let Some(reply) = replies.next() else {
                     let _ =
                         s.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno");
@@ -1658,6 +1690,54 @@ mod tests {
             event: Event::TurnStarted { provider: None, model: Some(id), .. }, ..
         } if id == &expected_model)));
         assert!(transcript.len() < 12, "deltas are coalesced: {}", transcript.len());
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn a_message_sent_mid_turn_follows_the_tools_result() {
+        fn steer(turn: &crate::TurnControl, id: &str, text: &str) -> bool {
+            turn.steer(crate::Steer { id: id.into(), text: text.into(), attachments: Vec::new() })
+        }
+        let control = Arc::new(std::sync::OnceLock::<crate::TurnControl>::new());
+        let theirs = control.clone();
+        // While the model asks for a tool, and while it writes what looks like its last answer.
+        let (url, server) = serve_noting(
+            vec![
+                sse_call("run_command", serde_json::json!({"command": "echo looked", "purpose": "look"})),
+                sse_text("Went left."),
+                sse_text("And then right."),
+            ],
+            move |request| match request {
+                1 => assert!(steer(theirs.wait(), "s1", "go left")),
+                2 => assert!(steer(theirs.wait(), "s2", "then right")),
+                _ => {}
+            },
+        );
+        let (o, dir) = options(&url);
+        let session = Session::create(&dir).unwrap();
+        let turn = crate::Agent::start(&session, "check things", o);
+        assert!(control.set(turn.control()).is_ok());
+        let events: Vec<Event> = turn.events().iter().collect();
+        let said: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Steered { id, .. } => Some(id.clone()),
+                Event::TextDelta { text } => Some(text.clone()),
+                Event::TurnFinished { reason, .. } => Some(format!("{reason:?}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, ["s1", "Went left.", "s2", "And then right.", "Answered"]);
+        assert!(!steer(&turn.control(), "s3", "too late"));
+        let seen = server.join().unwrap();
+        assert!(!seen[0].contains("go left"));
+        let (result, message) = (seen[1].find("looked\\n").or(seen[1].rfind("looked")).unwrap(), seen[1].find("go left").unwrap());
+        assert!(result < message, "a call's result comes before anything else");
+        let (history, last) = Session::load(&dir, session.id()).unwrap().history().unwrap();
+        assert_eq!(last, TurnNumber(1), "it's still one turn");
+        assert_eq!(history.iter().filter(|m| m.role == Role::User).count(), 3);
+        let handoff = session.handoff_transcript_between(TurnNumber(0), TurnNumber(2), 9000).unwrap();
+        assert!(handoff.contains("Went left.\n\n[The person added: then right]"), "{handoff}");
         std::fs::remove_dir_all(dir.path()).ok();
     }
 

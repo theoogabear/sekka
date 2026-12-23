@@ -31,6 +31,8 @@ pub enum Body {
         text: String,
         attachments: Vec<Attachment>,
         at: Millis,
+        /// Read during the turn, not what began it: the name it was sent by.
+        steered: Option<String>,
     },
     Answer(Answer),
     Reasoning(Reasoning),
@@ -359,30 +361,32 @@ impl Transcript {
         self.end_reasoning(at);
         self.close_answer();
         self.model = None;
-        self.push(Body::User { text: text.to_owned(), attachments, at });
+        self.push(Body::User { text: text.to_owned(), attachments, at, steered: None });
         self.revision += 1;
     }
 
-    /// The person's last message: what Retry sends again.
-    pub fn last_prompt(&self) -> Option<&str> {
-        self.items.iter().rev().find_map(|i| match &i.body {
-            Body::User { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
+    /// Whether the model read the message steered by this name.
+    pub fn has_read(&self, name: &str) -> bool {
+        self.items.iter().rev().any(|i| matches!(&i.body, Body::User { steered: Some(s), .. } if s == name))
     }
 
-    /// The person's last message and its attachments: what Retry sends again.
+    /// What began the last turn: what Retry sends again.
+    pub fn last_prompt(&self) -> Option<&str> {
+        self.last_user().map(|(text, _)| text)
+    }
+
+    /// As [`Transcript::last_prompt`], with its attachments.
     pub fn last_user(&self) -> Option<(&str, &[Attachment])> {
         self.items.iter().rev().find_map(|i| match &i.body {
-            Body::User { text, attachments, .. } => Some((text.as_str(), attachments.as_slice())),
+            Body::User { text, attachments, steered: None, .. } => Some((text.as_str(), attachments.as_slice())),
             _ => None,
         })
     }
 
-    /// Timestamp of the person's most recent message, if any.
+    /// When the message that began the last turn was sent.
     pub fn last_user_at(&self) -> Option<Millis> {
         self.items.iter().rev().find_map(|i| match &i.body {
-            Body::User { at, .. } => Some(*at),
+            Body::User { at, steered: None, .. } => Some(*at),
             _ => None,
         })
     }
@@ -578,6 +582,11 @@ impl Transcript {
                         None => t.agents.push(Worker::new(agent)),
                     }
                 }
+            }
+            Event::Steered { id, text, attachments, at: sent } => {
+                self.end_reasoning(at);
+                self.close_answer();
+                self.push(Body::User { text, attachments, at: sent.max(1), steered: Some(id) });
             }
             Event::MemoryChanged => self.memory_changed = true,
             Event::Notice { level, text } => {

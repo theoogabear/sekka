@@ -167,6 +167,16 @@ pub enum Request {
         act: bool,
         permission_mode: tasuke_models::PermissionMode,
     },
+    /// Give the running turn another message, for the model to read at its
+    /// next step. An error means it can't take one: the message is still the
+    /// sender's. `id` comes back in `Event::Steered` once it has been read.
+    Steer {
+        session_id: SessionId,
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<tasuke_agent::Attachment>,
+    },
     /// Cancel a running turn (including voice barge-in).
     Cancel {
         session_id: SessionId,
@@ -620,6 +630,14 @@ mod tests {
             act: true,
             permission_mode: tasuke_models::PermissionMode::Auto,
         });
+        let steer = WireRequest::new(Request::Steer {
+            session_id: SessionId::parse("s-1").unwrap(),
+            id: "m1".into(),
+            text: "go left".into(),
+            attachments: Vec::new(),
+        });
+        let raw_st = serde_json::to_string(&steer).unwrap();
+        assert_eq!(serde_json::from_str::<WireRequest>(&raw_st).unwrap(), steer);
         let raw_sm = serde_json::to_string(&set_mode).unwrap();
         assert_eq!(serde_json::from_str::<WireRequest>(&raw_sm).unwrap(), set_mode);
 

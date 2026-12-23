@@ -1,12 +1,20 @@
-//! Messages written while a turn runs: they wait their turn above the
-//! composer, and go one at a time as each turn ends well. A turn that was
-//! stopped or failed holds the rest until the person says to go on, since
-//! what they'd say next may have changed. "Send now" stops the turn first.
+//! Messages written while a turn runs.
+//!
+//! One is *steered*: given to the turn, whose model reads it at its next
+//! step. Or it is *queued*: they wait above the composer, and go one at a
+//! time as each turn ends well. A turn that was stopped or failed holds the
+//! rest until the person says to go on, since what they'd say next may have
+//! changed.
+//!
+//! A steered message stays in the queue until the transcript shows it was
+//! read ([`crate::agent::Event::Steered`]), so one the turn never read is
+//! simply next in line. "Send now" steers, or stops the turn first where it
+//! can't be steered.
 
 use aizome_kit::prelude::*;
 
 use crate::agent::FinishReason;
-use crate::app::{ConvId, Conversation, Msg, Tasuke};
+use crate::app::{ConvId, Conversation, Msg, Tasuke, Turn};
 use crate::attachments::Attachment;
 
 /// How long to wait for the background service to say a finished turn's
@@ -18,6 +26,30 @@ pub struct Queued {
     pub id: u64,
     pub text: String,
     pub attachments: Vec<Attachment>,
+    pub steer: Option<Steering>,
+}
+
+impl Queued {
+    /// Given to the running turn, and not to be changed any more.
+    pub fn on_its_way(&self) -> bool {
+        self.steer.as_ref().is_some_and(|s| s.state != Steer::Unread)
+    }
+}
+
+/// A message given to a running turn, under a name no other window uses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Steering {
+    pub id: String,
+    pub state: Steer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Steer {
+    /// The turn hasn't said whether it takes it.
+    Asking,
+    Taken,
+    /// It wasn't taken, or the turn ended first: queued like any other.
+    Unread,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,7 +70,30 @@ pub struct Queue {
 impl Queue {
     pub fn push(&mut self, text: String, attachments: Vec<Attachment>) {
         self.next += 1;
-        self.items.push(Queued { id: self.next, text, attachments });
+        self.items.push(Queued { id: self.next, text, attachments, steer: None });
+    }
+
+    /// Whether a message may already be with a turn that hasn't answered:
+    /// sending it again now could send it twice.
+    fn asking(&self) -> bool {
+        self.items.iter().any(|q| q.steer.as_ref().is_some_and(|s| s.state == Steer::Asking))
+    }
+
+    fn steered(&mut self, id: &str, state: Steer) {
+        if let Some(s) = self.items.iter_mut().filter_map(|q| q.steer.as_mut()).find(|s| s.id == id) {
+            s.state = state;
+        }
+    }
+
+    /// Drop the messages `transcript` shows were read. Whether there were any.
+    fn forget_read(&mut self, transcript: &crate::transcript::Transcript) -> bool {
+        if self.items.iter().all(|q| q.steer.is_none()) {
+            return false;
+        }
+        let before = self.items.len();
+        self.items.retain(|q| q.steer.as_ref().is_none_or(|s| !transcript.has_read(&s.id)));
+        self.held &= !self.items.is_empty();
+        self.items.len() < before
     }
 
     fn take(&mut self, id: u64) -> Option<Queued> {
@@ -51,6 +106,9 @@ impl Queue {
         let well = matches!(reason, Some(FinishReason::Done | FinishReason::Length));
         self.held = !self.items.is_empty() && !well && !self.sending_now;
         self.sending_now = false;
+        for s in self.items.iter_mut().filter_map(|q| q.steer.as_mut()).filter(|s| s.state == Steer::Taken) {
+            s.state = Steer::Unread;
+        }
     }
 }
 
@@ -59,11 +117,40 @@ impl Conversation {
     pub fn must_wait(&self) -> bool {
         self.is_busy() || self.transcript.busy || self.queue.settling
     }
+
+    /// Whether the running turn may be given messages. It can still say no.
+    pub fn can_steer(&self) -> bool {
+        use crate::app::ModelChoice;
+        // Antigravity takes one prompt at a time.
+        let one_at_a_time =
+            matches!(&self.turn_model, Some(ModelChoice::Cloud(r)) if r.provider == tasuke_models::CloudProvider::Google);
+        let reachable = match &self.remote {
+            Some(r) => r.session_id.is_some(),
+            #[cfg(feature = "live")]
+            None => self.session.is_some(),
+            #[cfg(not(feature = "live"))]
+            None => false,
+        };
+        !one_at_a_time && !self.queue.settling && (self.turn.is_some() || self.daemon_running && reachable)
+    }
+
+    /// Whether "Send now" gives this message to the turn. One the turn has
+    /// already declined has to stop it instead.
+    pub fn steers_now(&self, item: u64) -> bool {
+        self.can_steer() && self.queue.items.iter().any(|q| q.id == item && q.steer.is_none())
+    }
 }
 
 impl Tasuke {
-    /// Send what the person wrote, or line it up behind the turn running.
-    pub(crate) fn send_or_queue(&mut self, id: ConvId, text: String, attachments: Vec<Attachment>, cx: &mut Cx<Msg>) {
+    /// Send what the person wrote: into the turn running, or in line behind it.
+    pub(crate) fn send_or_queue(
+        &mut self,
+        id: ConvId,
+        text: String,
+        attachments: Vec<Attachment>,
+        steer: bool,
+        cx: &mut Cx<Msg>,
+    ) {
         let Some(c) = self.conversation_mut(id) else { return };
         if text.trim().is_empty() && attachments.is_empty() {
             return;
@@ -75,15 +162,77 @@ impl Tasuke {
         }
         c.queue.push(text.trim().to_owned(), attachments);
         c.clear_draft();
+        if steer && c.can_steer() {
+            let item = c.queue.next;
+            self.steer(id, item, cx);
+        }
         self.save_queue(id);
+    }
+
+    /// Give the running turn a message from the queue.
+    fn steer(&mut self, id: ConvId, item: u64, cx: &mut Cx<Msg>) {
+        let Some(c) = self.conversation_mut(id) else { return };
+        let Some(q) = c.queue.items.iter_mut().find(|q| q.id == item) else { return };
+        let nanos = std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+        let name = format!("w{}-{nanos:x}-{item}", std::process::id());
+        let (text, attachments) = (q.text.clone(), q.attachments.clone());
+        q.steer = Some(Steering { id: name.clone(), state: Steer::Asking });
+        match c.turn.as_mut() {
+            Some(Turn::Script(p)) => {
+                p.steer(name.clone(), text, attachments);
+                c.queue.steered(&name, Steer::Taken);
+            }
+            #[cfg(feature = "live")]
+            Some(Turn::Live(l)) => {
+                let taken = l.steer(name.clone(), text, &attachments);
+                c.queue.steered(&name, if taken { Steer::Taken } else { Steer::Unread });
+            }
+            None => {
+                #[cfg(feature = "live")]
+                {
+                    let to = match &c.remote {
+                        Some(r) => r.session_id.clone().map(|s| (Some(r.address.clone()), s)),
+                        None => c.session.as_ref().map(|s| (None, s.id().as_str().to_owned())),
+                    };
+                    let Some((machine, session)) = to else {
+                        c.queue.steered(&name, Steer::Unread);
+                        return;
+                    };
+                    cx.spawn(move || {
+                        let taken = crate::live::background_steer(machine, &session, name.clone(), text, &attachments);
+                        if let Err(e) = &taken {
+                            log::info!("a message waits for the turn to end: {e}");
+                        }
+                        Msg::SteerAnswered(id, name.clone(), taken.is_ok())
+                    });
+                }
+            }
+        }
+        let _ = cx;
+    }
+
+    pub(crate) fn steer_answered(&mut self, id: ConvId, name: &str, taken: bool) {
+        if let Some(c) = self.conversation_mut(id) {
+            // The turn it was taken by may have ended meanwhile.
+            let state = if taken && c.is_busy() { Steer::Taken } else { Steer::Unread };
+            c.queue.steered(name, state);
+        }
     }
 
     /// Send each conversation's next message, where one can go.
     pub(crate) fn drain_queues(&mut self, cx: &mut Cx<Msg>) {
+        let read: Vec<ConvId> = self
+            .conversations
+            .iter_mut()
+            .filter_map(|c| c.queue.forget_read(&c.transcript).then_some(c.id))
+            .collect();
+        for id in read {
+            self.save_queue(id);
+        }
         let ready: Vec<ConvId> = self
             .conversations
             .iter()
-            .filter(|c| !c.queue.items.is_empty() && !c.queue.held && !c.must_wait())
+            .filter(|c| !c.queue.items.is_empty() && !c.queue.held && !c.must_wait() && !c.queue.asking())
             .map(|c| c.id)
             .collect();
         for id in ready {
@@ -113,6 +262,11 @@ impl Tasuke {
 
     pub(crate) fn queue_send_now(&mut self, id: ConvId, item: u64, cx: &mut Cx<Msg>) {
         let Some(c) = self.conversation_mut(id) else { return };
+        if c.steers_now(item) {
+            self.steer(id, item, cx);
+            self.save_queue(id);
+            return;
+        }
         let Some(q) = c.queue.take(item) else { return };
         c.queue.items.insert(0, q);
         c.queue.held = false;
@@ -204,10 +358,34 @@ mod tests {
         let back = crate::live::load_queue(&session, false);
         assert_eq!(back.items, queue().items);
         assert!(back.held);
+        // One given to a turn is still known by its name, so it isn't sent twice.
+        let mut q = queue();
+        q.items[0].steer = Some(Steering { id: "w1".into(), state: Steer::Taken });
+        crate::live::save_queue(&session, &q);
+        let mut back = crate::live::load_queue(&session, false);
+        assert!(!back.items[0].on_its_way() && !back.asking());
+        let mut t = crate::transcript::Transcript::new();
+        assert!(!back.forget_read(&t));
+        t.apply(crate::agent::Event::Steered { id: "w1".into(), text: "one".into(), attachments: Vec::new(), at: 1 }, 1);
+        assert!(back.forget_read(&t));
+        assert_eq!(back.items.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["two"]);
+        assert!(crate::live::load_queue(&session, true).items[0].on_its_way());
         assert!(!crate::live::load_queue(&session, true).held, "its turn is still going in the background");
         crate::live::save_queue(&session, &Queue::default());
         assert_eq!(crate::live::load_queue(&session, false), Queue::default());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_message_the_turn_never_read_is_next_in_line() {
+        let mut q = queue();
+        q.items[0].steer = Some(Steering { id: "a".into(), state: Steer::Taken });
+        q.items[1].steer = Some(Steering { id: "b".into(), state: Steer::Asking });
+        q.turn_ended(Some(FinishReason::Done));
+        assert!(!q.items[0].on_its_way());
+        assert!(q.asking(), "the other may have been taken: it has to be known first");
+        q.steered("b", Steer::Unread);
+        assert!(!q.asking() && q.items.len() == 2);
     }
 
     #[test]

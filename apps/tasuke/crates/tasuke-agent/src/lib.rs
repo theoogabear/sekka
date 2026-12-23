@@ -66,7 +66,7 @@ pub mod worktree;
 
 pub use acp::shutdown_warm_acp;
 pub use claude_cli::shutdown_warm_claude;
-pub use agent::{Agent, TurnControl, TurnHandle};
+pub use agent::{Agent, Steer, TurnControl, TurnHandle};
 pub use chat::{Attachment, Part};
 pub use context::{PromptPart, added_to_prompt};
 pub use event::{

@@ -49,6 +49,15 @@ pub enum Event {
     Subagent {
         agent: Subagent,
     },
+    /// The model has taken in a message the person sent while the turn ran
+    /// ([`crate::TurnHandle::steer`]). What follows was written knowing it.
+    Steered {
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<crate::chat::Attachment>,
+        at: crate::ids::Timestamp,
+    },
     /// A note was remembered or forgotten.
     MemoryChanged,
     /// Something the person should know: the model is loading, the context

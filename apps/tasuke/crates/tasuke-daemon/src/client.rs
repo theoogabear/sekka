@@ -264,6 +264,20 @@ impl DaemonClient {
         }
     }
 
+    /// Give the running turn another message. An error means it didn't take it.
+    pub fn steer(
+        &self,
+        session_id: SessionId,
+        id: String,
+        text: String,
+        attachments: Vec<tasuke_agent::Attachment>,
+    ) -> io::Result<()> {
+        match self.exchange(Request::Steer { session_id, id, text, attachments })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
     pub fn cancel(&self, session_id: SessionId) -> io::Result<()> {
         match self.exchange(Request::Cancel { session_id })? {
             ResponseData::Accepted => Ok(()),

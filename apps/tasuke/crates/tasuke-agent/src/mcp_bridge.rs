@@ -19,9 +19,11 @@
 //!   `ToolsConfig.generic.*` toggles, `act`, `clipboard`, and `screen_vision`
 //!   gates stay single-sourced.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 
@@ -63,8 +65,17 @@ pub const BRIDGED_TOOL_NAMES: &[&str] = &[
     "machine_session",
     "list_agents",
     "delegate_task",
+    ASK_AGENT,
     "pr_failed_logs",
 ];
+
+/// `delegate_task` for a job that changes nothing. Claude Code runs one MCP
+/// call at a time unless its tool says it only reads, and `delegate_task`
+/// can't truthfully say so; this one can, so several run at once.
+const ASK_AGENT: &str = "ask_agent";
+
+/// Delegated tasks one server runs at a time. Each can be a CLI of its own.
+const MAX_AGENTS: usize = 6;
 
 /// Locate the `tasuke` CLI executable used to run `tasuke mcp-serve`.
 ///
@@ -201,28 +212,113 @@ pub fn bridged_mcp_tools(options: &Options) -> Vec<Value> {
                 .get("parameters")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            Some(json!({
+            let tool = json!({
                 "name": name,
                 "description": description,
                 "inputSchema": input_schema,
-            }))
+            });
+            let ask = (name == "delegate_task").then(|| ask_agent_tool(&tool));
+            Some(std::iter::once(tool).chain(ask))
         })
+        .flatten()
         .collect()
+}
+
+fn ask_agent_tool(delegate_task: &Value) -> Value {
+    let mut tool = delegate_task.clone();
+    tool["name"] = json!(ASK_AGENT);
+    tool["description"] = json!(
+        "Ask another connected local or cloud model (`anthropic/<id>`, `openai/<id>`, `google/<id>`, or `local/<id>`) to research, review or check something without changing anything. It receives only `task` (no parent history). To have several work at once, call this several times in one message. Use `delegate_task` instead when files should be changed. Only call another provider/model when the user asks or a distinct specialist review genuinely helps."
+    );
+    tool["annotations"] = json!({ "readOnlyHint": true });
+    if let Some(p) = tool.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut) {
+        p.remove("act");
+        p.remove("isolation");
+    }
+    tool
 }
 
 /// Serve MCP JSON-RPC 2.0 over stdin/stdout until EOF.
 pub fn serve_stdio(options: Options) -> io::Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    serve_reader_writer(options, stdin.lock(), stdout.lock())
+    serve_reader_writer(options, io::stdin().lock(), io::stdout())
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The delegated tasks under way, by request id (as JSON).
+#[derive(Default)]
+struct Agents {
+    calls: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    running: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Agents {
+    fn cancel(&self, id: &str) {
+        if let Some(c) = locked(&self.calls).get(id) {
+            c.store(true, Ordering::SeqCst);
+        }
+        self.freed.notify_all();
+    }
+
+    fn cancel_all(&self) {
+        for c in locked(&self.calls).values() {
+            c.store(true, Ordering::SeqCst);
+        }
+        self.freed.notify_all();
+    }
+
+    /// Wait for one of the [`MAX_AGENTS`] places. `false` when cancelled first.
+    fn enter(&self, cancel: &AtomicBool) -> bool {
+        let mut running = locked(&self.running);
+        while *running >= MAX_AGENTS && !cancel.load(Ordering::SeqCst) {
+            running = self.freed.wait_timeout(running, std::time::Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        let go = !cancel.load(Ordering::SeqCst);
+        *running += usize::from(go);
+        go
+    }
+
+    fn leave(&self) {
+        *locked(&self.running) -= 1;
+        self.freed.notify_all();
+    }
+}
+
+fn delegates(msg: &Value) -> bool {
+    msg.get("method").and_then(Value::as_str) == Some("tools/call")
+        && matches!(msg.pointer("/params/name").and_then(Value::as_str), Some("delegate_task" | ASK_AGENT))
 }
 
 /// Serve MCP JSON-RPC 2.0 over arbitrary `BufRead` / `Write` streams (used by
 /// [`serve_stdio`] and unit tests).
-pub fn serve_reader_writer<R: BufRead, W: Write>(options: Options, reader: R, mut writer: W) -> io::Result<()> {
+///
+/// Delegated tasks each run on their own thread, answered as they end, so
+/// they neither wait for each other nor hold up the other tools. The rest are
+/// quick or share the screen, and go one at a time. When the reader ends,
+/// whoever asked is gone: the tasks still running are stopped.
+pub fn serve_reader_writer<R: BufRead, W: Write + Send>(options: Options, reader: R, writer: W) -> io::Result<()> {
+    let agents = Agents::default();
+    let writer = Mutex::new(writer);
+    std::thread::scope(|scope| {
+        let served = serve_lines(&options, reader, &writer, &agents, scope);
+        agents.cancel_all();
+        served
+    })
+}
+
+fn serve_lines<'scope, R: BufRead, W: Write + Send>(
+    options: &'scope Options,
+    reader: R,
+    writer: &'scope Mutex<W>,
+    agents: &'scope Agents,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+) -> io::Result<()> {
     let cancel = AtomicBool::new(false);
     let shots_dir = options.data_dir.path().join("mcp-shots");
-    let mut desktop = Desktop::new(&options, &cancel, shots_dir);
+    let mut desktop = Desktop::new(options, &cancel, shots_dir.clone());
 
     for line in reader.lines() {
         let line = line?;
@@ -234,7 +330,7 @@ pub fn serve_reader_writer<R: BufRead, W: Write>(options: Options, reader: R, mu
             Ok(v) => v,
             Err(e) => {
                 write_json(
-                    &mut writer,
+                    &mut *locked(writer),
                     &json!({
                         "jsonrpc": "2.0",
                         "id": Value::Null,
@@ -244,8 +340,36 @@ pub fn serve_reader_writer<R: BufRead, W: Write>(options: Options, reader: R, mu
                 continue;
             }
         };
-        if let Some(reply) = handle_message(&msg, &options, &mut desktop, &cancel) {
-            write_json(&mut writer, &reply)?;
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            if let Some(id) = msg.pointer("/params/requestId") {
+                agents.cancel(&id.to_string());
+            }
+            continue;
+        }
+        if delegates(&msg)
+            && let Some(id) = msg.get("id").map(Value::to_string)
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            locked(&agents.calls).insert(id.clone(), stop.clone());
+            let shots = shots_dir.clone();
+            scope.spawn(move || {
+                if agents.enter(&stop) {
+                    let reply = handle_message(&msg, options, &mut Desktop::new(options, &stop, shots), &stop);
+                    agents.leave();
+                    // Whoever cancelled it isn't waiting for an answer.
+                    if let Some(reply) = reply
+                        && !stop.load(Ordering::SeqCst)
+                        && let Err(e) = write_json(&mut *locked(writer), &reply)
+                    {
+                        log::warn!("tasuke mcp: answering a delegated task: {e}");
+                    }
+                }
+                locked(&agents.calls).remove(&id);
+            });
+            continue;
+        }
+        if let Some(reply) = handle_message(&msg, options, &mut desktop, &cancel) {
+            write_json(&mut *locked(writer), &reply)?;
         }
     }
     Ok(())
@@ -331,10 +455,18 @@ fn execute_mcp_tool_call(params: &Value, options: &Options, desktop: &mut Deskto
     if !offered.iter().any(|n| n == name) {
         return mcp_error(format!("Tool {name:?} is disabled for this conversation."));
     }
-    let args_val = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let mut args_val = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let mut runs = name;
+    if name == ASK_AGENT {
+        runs = "delegate_task";
+        if let Some(args) = args_val.as_object_mut() {
+            args.insert("act".into(), json!(false));
+            args.remove("isolation");
+        }
+    }
     let args_str = serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".into());
 
-    let call = tools::parse(name, &args_str, &offered, desktop);
+    let call = tools::parse(runs, &args_str, &offered, desktop);
     if let crate::event::ToolCall::Invalid { error, .. } = &call {
         return mcp_error(format!("Invalid arguments for {name}: {error}"));
     }
@@ -736,5 +868,138 @@ mod tests {
             None => unsafe { std::env::remove_var("TASUKE_MCP_BIN") },
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `claude` whose every task takes a second, noting when it starts and
+    /// ends, behind a server being talked to as a harness would.
+    fn with_slow_agents(name: &str, talk: impl FnOnce(&mut dyn FnMut(Value), &mut dyn FnMut() -> Value)) -> Vec<String> {
+        use std::io::BufReader;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        let _guard = crate::harness::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["cfg", "work"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let log = root.join("log");
+        let bin = root.join("claude");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$req_id" ;;
+    *'"type":"user"'*)
+      echo start >> "LOG"
+      sleep 1
+      echo end >> "LOG"
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"c","result":"Looked"}' ;;
+  esac
+done
+"#;
+        std::fs::write(&bin, script.replace("LOG", &log.display().to_string())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = ["TASUKE_CLAUDE_BIN", "XDG_CONFIG_HOME"].map(|k| (k, std::env::var_os(k)));
+        // SAFETY: guarded by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var("TASUKE_CLAUDE_BIN", &bin);
+            std::env::set_var("XDG_CONFIG_HOME", root.join("cfg"));
+        }
+        tasuke_models::claude_cli::set_linked(&tasuke_models::Paths::from_env(), true).unwrap();
+        let mut o = Options::new("", "gemma-4-26b");
+        o.data_dir = DataDir::new(root.join("data"));
+        o.working_dir = Some(root.join("work"));
+        o.act = true;
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+        let server = std::thread::spawn(move || {
+            serve_reader_writer(o, BufReader::new(theirs.try_clone().unwrap()), theirs).unwrap();
+        });
+        let mut to = ours.try_clone().unwrap();
+        let mut from = BufReader::new(ours.try_clone().unwrap()).lines();
+        talk(&mut |v| writeln!(to, "{v}").unwrap(), &mut || serde_json::from_str(&from.next().unwrap().unwrap()).unwrap());
+        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        server.join().unwrap();
+
+        crate::claude_cli::shutdown_warm_claude();
+        for (k, v) in before {
+            match v {
+                Some(v) => unsafe { std::env::set_var(k, v) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+        let seen = std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_owned).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        seen
+    }
+
+    fn call(id: u32, tool: &str, args: Value) -> Value {
+        let mut arguments = json!({"target": "anthropic/claude-haiku-5-5", "task": format!("Job {id}")});
+        arguments.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+    }
+
+    #[test]
+    fn agents_asked_together_work_together_and_hold_nothing_up() {
+        let log = with_slow_agents("together", |send, next| {
+            for id in 1..=3 {
+                // Asking for more than looking gets it nothing.
+                send(call(id, ASK_AGENT, json!({"act": true, "isolation": "worktree"})));
+            }
+            send(json!({"jsonrpc": "2.0", "id": 9, "method": "ping"}));
+            assert_eq!(next()["id"], 9, "the ping doesn't wait for them");
+            let mut ids = Vec::new();
+            for _ in 0..3 {
+                let reply = next();
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap().to_owned();
+                assert!(text.contains("Looked") && !text.contains("Worktree:"), "{text}");
+                ids.push(reply["id"].as_u64().unwrap());
+            }
+            ids.sort();
+            assert_eq!(ids, [1, 2, 3]);
+        });
+        assert_eq!(log[..3], ["start", "start", "start"], "{log:?}");
+    }
+
+    #[test]
+    fn agents_changing_the_same_folder_take_turns() {
+        let log = with_slow_agents("turns", |send, next| {
+            send(call(1, "delegate_task", json!({"act": true})));
+            send(call(2, "delegate_task", json!({"act": true})));
+            for _ in 0..2 {
+                assert_eq!(next()["result"]["isError"], false);
+            }
+        });
+        assert_eq!(log, ["start", "end", "start", "end"]);
+    }
+
+    #[test]
+    fn a_cancelled_agent_stops_unanswered_and_the_rest_stop_when_the_caller_goes() {
+        let started = std::time::Instant::now();
+        let log = with_slow_agents("cancel", |send, next| {
+            send(call(1, ASK_AGENT, json!({})));
+            send(call(2, ASK_AGENT, json!({})));
+            send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}));
+            assert_eq!(next()["id"], 2, "the cancelled one isn't answered");
+            for id in 3..=20 {
+                send(call(id, ASK_AGENT, json!({})));
+            }
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(8), "{:?} {log:?}", started.elapsed());
+    }
+
+    #[test]
+    fn only_the_tool_that_cannot_change_anything_says_so() {
+        let mut o = Options::new("", "gemma-4-26b");
+        o.act = true;
+        let tools = bridged_mcp_tools(&o);
+        let says: Vec<&str> =
+            tools.iter().filter(|t| t.get("annotations").is_some()).map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(says, [ASK_AGENT]);
+        let ask = tools.iter().find(|t| t["name"] == ASK_AGENT).unwrap();
+        assert!(ask.pointer("/inputSchema/properties/act").is_none(), "{ask}");
     }
 }

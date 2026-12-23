@@ -566,6 +566,7 @@ pub fn permitted(req: &Request) -> Result<(), String> {
         | Request::Decide { .. }
         | Request::SetTurnMode { .. }
         | Request::Cancel { .. }
+        | Request::Steer { .. }
         | Request::SetSessionProject { .. }
         | Request::SetSessionWorktree { .. }
         | Request::RunTool { .. }

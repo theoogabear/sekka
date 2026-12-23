@@ -80,6 +80,11 @@ struct ActiveTurn {
     /// Pending approval `Event::ToolCall`, replayed to late-subscribing GUIs
     /// (e.g., when a user opens Tasuke after seeing "Needs approval" on the HUD).
     pending_approval: Option<Event>,
+    /// Started from another machine, so within what those may do. Only such a
+    /// turn may be steered from one: any other can have root, the desktop, …
+    remote: bool,
+    /// Set to Bypass since it started, by the person at this machine.
+    bypass: bool,
 }
 
 const PENDING_TOOL_TTL: Duration = Duration::from_secs(300);
@@ -1460,15 +1465,18 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
             }
         }
         Request::SetTurnMode { session_id, act, permission_mode } => {
-            let ctl = {
-                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_turns.get(&session_id).map(|t| t.control.clone())
-            };
             let allow_bypass = inner.remote_allow_bypass.load(Ordering::Relaxed);
             let mode = if origin.is_remote() && !allow_bypass && permission_mode == tasuke_models::PermissionMode::Bypass {
                 tasuke_models::PermissionMode::Auto
             } else {
                 permission_mode
+            };
+            let ctl = {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_turns.get_mut(&session_id).map(|t| {
+                    t.bypass = mode == tasuke_models::PermissionMode::Bypass;
+                    t.control.clone()
+                })
             };
             match ctl {
                 Some(c) => {
@@ -1476,6 +1484,12 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                     Response::ok(ResponseData::Accepted)
                 }
                 None => Response::err(format!("no active turn on session {session_id}")),
+            }
+        }
+        Request::Steer { session_id, id, text, attachments } => {
+            match steer_turn(inner, &session_id, id, text, attachments, origin) {
+                Ok(()) => Response::ok(ResponseData::Accepted),
+                Err(e) => Response::err(e),
             }
         }
         Request::Cancel { session_id } => {
@@ -1782,6 +1796,39 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
             Response::ok(ResponseData::Accepted)
         }
         Request::Subscribe { .. } => unreachable!("handled before dispatch"),
+    }
+}
+
+fn steer_turn(
+    inner: &Inner,
+    session_id: &SessionId,
+    id: String,
+    text: String,
+    attachments: Vec<tasuke_agent::Attachment>,
+    origin: &Origin,
+) -> Result<(), String> {
+    if text.trim().is_empty() && attachments.is_empty() {
+        return Err("empty message".into());
+    }
+    let (control, remote, bypass) = {
+        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let turn =
+            st.active_turns.get(session_id).ok_or_else(|| format!("no active turn on session {session_id}"))?;
+        (turn.control.clone(), turn.remote, turn.bypass)
+    };
+    if origin.is_remote() {
+        if !remote || (bypass && !inner.remote_allow_bypass.load(Ordering::Relaxed)) {
+            return Err("This turn was started on that machine, so it can only be steered there. Send your message when it ends.".into());
+        }
+        if !attachments.is_empty() {
+            let session = Session::load(&inner.config.data_dir, session_id).map_err(|e| format!("reading {session_id}: {e}"))?;
+            validate_remote_attachments(&session, &attachments)?;
+        }
+    }
+    if control.steer(tasuke_agent::Steer { id, text, attachments }) {
+        Ok(())
+    } else {
+        Err("This turn can't take another message. Send it when the turn ends.".into())
     }
 }
 
@@ -2199,7 +2246,7 @@ fn start_turn_inner(
         let approval_ctl = control.clone();
         st.active_turns.insert(
             sid.clone(),
-            ActiveTurn { turn_id, control, source, pending_approval: None },
+            ActiveTurn { turn_id, control, source, pending_approval: None, remote, bypass: false },
         );
         drop(st);
 
@@ -4691,5 +4738,100 @@ mod tests {
             }
         });
         format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn a_running_turn_takes_messages_but_from_another_machine_only_if_it_was_started_there() {
+        let root = temp_root("steer");
+        let slow = || {
+            "<tool_call>{\"name\": \"run_command\", \"arguments\": {\"command\": \"sleep 1\", \"purpose\": \"wait\"}}</tool_call>".to_owned()
+        };
+        let (base_url, seen) = spawn_fake_llm(vec![slow(), "One.".into(), slow(), "Two.".into()]);
+        let mut opts = Options::new(base_url, "test-model");
+        opts.data_dir = DataDir::new(root.join("data"));
+        let tailnet = remote::tests::FakeTailnet {
+            own: vec!["100.64.0.1".parse().unwrap()],
+            owner: "me@example.com".into(),
+            peers: vec![(
+                "127.0.0.1".parse().unwrap(),
+                remote::Identity { login: "me@example.com".into(), machine: "tower".into(), tagged: false },
+            )],
+        };
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: Some(RemoteListen {
+                settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
+                tailnet: Arc::new(tailnet),
+                bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                bind_web: None,
+                models_upstream: None,
+            }),
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.remote_addrs().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let here = daemon.client();
+        let there = DaemonClient::machine(&daemon.remote_addrs()[0].to_string()).with_timeout(Duration::from_secs(10));
+        let overrides = || TurnOverrides {
+            act: Some(true),
+            permission_mode: Some(tasuke_models::PermissionMode::Bypass),
+            ..TurnOverrides::default()
+        };
+        // Start a turn from `by`, let `during` act while its command runs, and
+        // return the messages the turn said it read.
+        let watch = |by: &DaemonClient, during: &dyn Fn(&SessionId)| {
+            let mut sub = here.subscribe(None).unwrap();
+            sub.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let (sid, _) = by.start_turn(None, "wait", TurnSource::Chat, overrides(), None).unwrap();
+            let mut read = Vec::new();
+            loop {
+                if let DaemonEvent::TurnEvent { session_id, event, .. } = sub.next_event().unwrap().unwrap()
+                    && session_id == sid
+                {
+                    match event {
+                        Event::ToolStarted { .. } => during(&sid),
+                        Event::Steered { id, text, .. } => read.push(format!("{id}: {text}")),
+                        Event::TurnFinished { .. } => return (sid, read),
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let steer = |c: &DaemonClient, sid: &SessionId, id: &str| c.steer(sid.clone(), id.into(), "go left".into(), Vec::new());
+
+        let (sid, read) = watch(&here, &|sid| {
+            let no = steer(&there, sid, "far").unwrap_err().to_string();
+            assert!(no.contains("started on that machine"), "{no}");
+            steer(&here, sid, "near").unwrap();
+        });
+        assert_eq!(read, ["near: go left"]);
+        assert!(steer(&here, &sid, "late").is_err(), "nothing is running");
+        assert!(seen.lock().unwrap()[1].to_string().contains("go left"));
+
+        let (_, read) = watch(&there, &|sid| {
+            let file = tasuke_agent::Attachment {
+                path: "/etc/hosts".into(),
+                name: "hosts".into(),
+                mime: "text/plain".into(),
+                bytes: 1,
+            };
+            assert!(there.steer(sid.clone(), "file".into(), String::new(), vec![file]).is_err());
+            steer(&there, sid, "far").unwrap();
+        });
+        assert_eq!(read, ["far: go left"]);
+
+        here.shutdown().unwrap();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
     }
 }

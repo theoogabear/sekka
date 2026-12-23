@@ -179,11 +179,21 @@ pub struct Player {
     waiting: Option<String>,
     /// Bumped when it's stopped, so timers already set don't play on.
     pub generation: u64,
+    /// Messages given to it, read before its next event.
+    steered: Vec<Event>,
 }
 
 impl Player {
     pub fn new(script: Script) -> Player {
-        Player { script, waiting: None, generation: 0 }
+        Player { script, waiting: None, generation: 0, steered: Vec::new() }
+    }
+
+    pub fn steer(&mut self, id: String, text: String, attachments: Vec<crate::attachments::Attachment>) {
+        self.steered.push(Event::Steered { id, text, attachments, at: 0 });
+    }
+
+    pub fn read_steered(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.steered)
     }
 
     /// How long until the next event; `None` when it waits for a

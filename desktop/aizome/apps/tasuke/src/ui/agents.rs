@@ -188,7 +188,7 @@ pub(super) fn dock(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> {
     )
 }
 
-/// The messages waiting for the turn to end.
+/// The messages on their way into the turn, and those waiting for it to end.
 pub(super) fn queue(c: &Conversation) -> Option<Element<Msg>> {
     let q = &c.queue;
     if q.items.is_empty() {
@@ -211,7 +211,9 @@ pub(super) fn queue(c: &Conversation) -> Option<Element<Msg>> {
             .into(),
         );
     }
-    parts.extend(q.items.iter().map(|m| queued(c, m)));
+    // What the turn reads next, then what follows it.
+    let (going, waiting): (Vec<_>, Vec<_>) = q.items.iter().partition(|m| m.on_its_way());
+    parts.extend(going.into_iter().chain(waiting).map(|m| queued(c, m)));
     Some(
         container(column_of(parts).spacing(2.0).width(Fill))
             .padding([5.0, 6.0, 5.0, 12.0])
@@ -229,7 +231,9 @@ fn queued(c: &Conversation, m: &Queued) -> Element<Msg> {
         1 => "1 file".to_owned(),
         n => format!("{n} files"),
     };
-    let now_tip = if c.transcript.running_agents().next().is_some() {
+    let now_tip = if c.steers_now(item) {
+        "Send now: this turn reads it at its next step"
+    } else if c.transcript.running_agents().next().is_some() {
         "Send now: stops this turn and its agents first"
     } else if c.is_busy() {
         "Send now: stops this turn first"
@@ -238,11 +242,21 @@ fn queued(c: &Conversation, m: &Queued) -> Element<Msg> {
     };
     let words = if m.text.is_empty() { files.clone() } else { m.text.split_whitespace().collect::<Vec<_>>().join(" ") };
     let mut items: Vec<Element<Msg>> = vec![
-        icon(Icon::Clock).size(13.0).role(Role::Text3).into(),
+        icon(if m.on_its_way() { Icon::ArrowUp } else { Icon::Clock }).size(13.0).role(Role::Text3).into(),
         text(brief_line(&words, 240)).size(12.5).role(Role::Text2).width(Fill).into(),
     ];
     if !m.text.is_empty() && !files.is_empty() {
         items.push(text(files).size(11.5).role(Role::Text3).into());
+    }
+    if m.on_its_way() {
+        // The turn has it: it can't be changed or taken back.
+        let when = if c.needs_you() { "Read once you've answered" } else { "Read at its next step" };
+        items.push(text(when).size(11.5).role(Role::Text3).id(format!("steering-{item}")).into());
+        return container(row_of(items).spacing(6.0).align(Align::Center).width(Fill))
+            .padding([5.0, 6.0, 5.0, 0.0])
+            .width(Fill)
+            .key(("queued", item))
+            .into();
     }
     items.push(
         icon_button(Icon::ArrowUp)

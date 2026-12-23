@@ -696,6 +696,10 @@ impl Session {
                     let entry = turns.entry(turn.0).or_default();
                     match event {
                         Event::TextDelta { text } => entry.assistant_text.push_str(&text),
+                        Event::Steered { text, attachments, .. } => {
+                            entry.attachments.extend(attachments.into_iter().map(|a| a.name));
+                            entry.assistant_text.push_str(&format!("\n\n[The person added: {}]\n\n", text.trim()));
+                        }
                         Event::ToolCall { id, call, .. } => {
                             pending_calls.insert((turn.0, id.as_str().to_owned()), call.summary());
                         }
@@ -922,6 +926,7 @@ pub fn search(dir: &DataDir, query: &str, exclude: Option<&SessionId>, limit: us
         for r in records {
             match r {
                 Record::User { text, .. } => asked.push(text),
+                Record::Event { event: Event::Steered { text, .. }, .. } => asked.push(text),
                 Record::Event { event: Event::TextDelta { text }, .. } => said.push_str(&text),
                 Record::Event { event: Event::ToolCall { id, call, needs }, .. } if needs.asks() => {
                     asking.insert(id, call.summary());
@@ -1093,6 +1098,16 @@ pub(crate) fn make_title_with_attachments(text: &str, attachments: &[Attachment]
 /// so they remain readable across restarts and are cleaned up when the session is deleted.
 /// Regular user files on disk keep their original path so tools know where they live.
 pub(crate) fn stage_attachments(files_dir: &Path, turn: TurnNumber, attachments: &[Attachment]) -> Vec<Attachment> {
+    stage(files_dir, &format!("t{}", turn.0), attachments)
+}
+
+/// As [`stage_attachments`], for the turn's `nth` message sent while it runs:
+/// its files mustn't replace the first message's.
+pub(crate) fn stage_steered(files_dir: &Path, turn: TurnNumber, nth: usize, attachments: &[Attachment]) -> Vec<Attachment> {
+    stage(files_dir, &format!("t{}-s{nth}", turn.0), attachments)
+}
+
+fn stage(files_dir: &Path, tag: &str, attachments: &[Attachment]) -> Vec<Attachment> {
     let runtime_drafts = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(|d| PathBuf::from(d).join("tasuke").join("drafts"));
@@ -1117,7 +1132,7 @@ pub(crate) fn stage_attachments(files_dir: &Path, turn: TurnNumber, attachments:
                 .collect();
             let clean = clean.trim_matches('.');
             let clean = if clean.is_empty() { "attachment" } else { clean };
-            let dest = files_dir.join(format!("attach-t{}-{}-{clean}", turn.0, idx + 1));
+            let dest = files_dir.join(format!("attach-{tag}-{}-{clean}", idx + 1));
             if std::fs::copy(&att.path, &dest).is_ok() {
                 let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(att.bytes);
                 Attachment { path: dest, name: att.name.clone(), mime: att.mime.clone(), bytes }

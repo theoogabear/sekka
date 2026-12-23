@@ -1147,14 +1147,25 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         .on_send(has_content.then_some(Msg::Send(id)))
         .accessible_label("Message");
     let action: Element<Msg> = if busy && has_content {
-        row![
-            icon_button(Icon::Square).on_press(Msg::Stop(id)).label("Stop").tooltip("Stop this turn (❖.)"),
+        let steers = c.can_steer();
+        let send = if steers && !app.queue_follow_ups {
+            button("Send")
+                .icon(Icon::ArrowUp)
+                .tooltip("Return sends it into this turn, which reads it at its next step · ❖↩ waits for the turn to end")
+                .id("composer-steer")
+        } else {
             button("Queue")
                 .icon(Icon::Clock)
-                .primary()
-                .on_press(Msg::Send(id))
-                .tooltip("Return sends it when this turn ends")
-                .id("composer-queue"),
+                .tooltip(if steers {
+                    "Return sends it when this turn ends · ❖↩ sends it into this turn"
+                } else {
+                    "Return sends it when this turn ends"
+                })
+                .id("composer-queue")
+        };
+        row![
+            icon_button(Icon::Square).on_press(Msg::Stop(id)).label("Stop").tooltip("Stop this turn (❖.)"),
+            send.primary().on_press(Msg::Send(id)),
         ]
         .spacing(6.0)
         .align(Align::Center)

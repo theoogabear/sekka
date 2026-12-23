@@ -546,6 +546,8 @@ pub(crate) fn run(
     ctl: &Control,
     lock: Option<SessionTurnLock>,
 ) {
+    // ACP has one prompt at a time.
+    ctl.refuse_steering();
     let (_history, last) = session.history().unwrap_or_else(|_| (Vec::new(), TurnNumber(0)));
     let turn = last.next();
     let writer = match Writer::open(session) {
@@ -1464,7 +1466,7 @@ pub(crate) fn build_appended_context(options: &Options, mcp_attached: bool) -> S
         }
         if options.tools.generic.subagents && options.delegation_depth < options.max_delegation_depth {
             note.push_str(
-                " Local cross-model delegation tools (`list_agents`, `delegate_task`) are also attached to invoke another connected local or cloud model on an isolated subtask; only delegate across providers when the person asks or a distinct specialist review genuinely helps.",
+                " Local cross-model delegation tools (`list_agents`, `ask_agent`, `delegate_task`) are also attached to invoke another connected local or cloud model on an isolated subtask: `ask_agent` to look into something (several calls in one message run at once), `delegate_task` to change files; only delegate across providers when the person asks or a distinct specialist review genuinely helps.",
             );
         }
         sections.push(note);
@@ -1844,7 +1846,7 @@ fn mcp_detail_summary(tool_name: &str, raw_input: Option<&Value>) -> String {
                 .unwrap_or("");
             if arg.is_empty() { format!("[{machine}]") } else { format!("[{machine}] {arg}") }
         }
-        "delegate_task" => {
+        "delegate_task" | "ask_agent" => {
             let target = str_field(v, &["target"]).unwrap_or("agent");
             let task = str_field(v, &["task", "toolSummary"]).unwrap_or("");
             if task.is_empty() { target.to_owned() } else { format!("{target}: {task}") }

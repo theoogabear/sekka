@@ -759,6 +759,10 @@ fn format_transcript_summary(entries: &[TranscriptEntry]) -> String {
             TranscriptEntry::Event { event, .. } => match event {
                 Event::TextDelta { text } => assistant.push_str(text),
                 Event::ReasoningDelta { .. } => {}
+                Event::Steered { text, .. } => {
+                    flush_assistant(&mut assistant, &mut out);
+                    out.push_str(&format!("[User, while it worked] {}\n", text.trim()));
+                }
                 Event::ToolCall { call, needs, .. } => {
                     flush_assistant(&mut assistant, &mut out);
                     let note = if needs.asks() { " (needs approval)" } else { "" };

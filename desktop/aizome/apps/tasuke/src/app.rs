@@ -507,7 +507,7 @@ pub struct Conversation {
     /// A successful background reply not yet opened in this window.
     pub unseen_reply: bool,
     /// Identity captured before dispatch, for filtering late status updates.
-    turn_model: Option<ModelChoice>,
+    pub(crate) turn_model: Option<ModelChoice>,
     /// When the active turn began: keeps "Working" ordered newest-to-oldest
     /// instead of jumping on every streamed event.
     pub turn_started: Option<Millis>,
@@ -1791,7 +1791,14 @@ pub enum Msg {
     /// A suggestion pressed: sent as written.
     Suggest(ConvId, String),
     Stop(ConvId),
-    /// Stop the turn, then send this queued message.
+    /// [`Msg::Send`], doing what Return doesn't while a turn runs: queueing
+    /// where it would steer, and steering where it would queue.
+    SendOther(ConvId),
+    /// Whether Return queues while a turn runs, instead of steering.
+    QueueFollowUps(bool),
+    /// Whether the turn took the message steered by this name.
+    SteerAnswered(ConvId, String, bool),
+    /// Give the turn this queued message, or stop it to send the message.
     QueueSendNow(ConvId, u64),
     QueueEdit(ConvId, u64),
     QueueRemove(ConvId, u64),
@@ -2305,6 +2312,8 @@ pub struct Tasuke {
     pub collapsed_projects: BTreeSet<String>,
     /// Whether the sidebar's Completed section is expanded (collapsed by default).
     pub completed_open: bool,
+    /// Return queues a message while a turn runs, instead of steering it.
+    pub queue_follow_ups: bool,
     pub sidebar_error: Option<String>,
     /// Slug of the last project started or interacted with, used as the
     /// default when starting a new conversation and persisted in `config.toml`.
@@ -2483,6 +2492,7 @@ impl Tasuke {
             projects: Vec::new(),
             collapsed_projects: BTreeSet::new(),
             completed_open: false,
+            queue_follow_ups: false,
             sidebar_error: None,
             last_project: None,
             last_project_rev: 0,
@@ -4852,8 +4862,21 @@ impl Program for Tasuke {
                     );
                 }
             }
-            file =
-                file.separator().item(MenuItem::new("Stop", Msg::Stop(id)).shortcut(Shortcut::cmd('.')).enabled(busy));
+            let written = conv.is_some_and(|c| !c.draft.text().trim().is_empty() || !c.draft_attachments.is_empty());
+            let steers = conv.is_some_and(Conversation::can_steer);
+            let other = if self.queue_follow_ups { "Send Into This Turn" } else { "Send After This Turn" };
+            file = file
+                .separator()
+                .item(
+                    MenuItem::new(other, Msg::SendOther(id))
+                        .shortcut(Shortcut::cmd_key(ShortcutKey::Enter))
+                        .enabled(busy && written && (steers || !self.queue_follow_ups)),
+                )
+                .item(
+                    MenuItem::new("Return Waits for the Turn to End", Msg::QueueFollowUps(!self.queue_follow_ups))
+                        .checked(self.queue_follow_ups),
+                )
+                .item(MenuItem::new("Stop", Msg::Stop(id)).shortcut(Shortcut::cmd('.')).enabled(busy));
         }
         // Whatever is being written on the page, the note or the row or the prompt.
         let save = match self.page {
@@ -5574,8 +5597,25 @@ impl Tasuke {
                     .conversation(id)
                     .map(|c| (c.draft.text(), c.draft_attachments.clone()))
                     .unwrap_or_default();
-                self.send_or_queue(id, text, atts, cx);
+                self.send_or_queue(id, text, atts, !self.queue_follow_ups, cx);
             }
+            Msg::SendOther(id) => {
+                let (text, atts) = self
+                    .conversation(id)
+                    .map(|c| (c.draft.text(), c.draft_attachments.clone()))
+                    .unwrap_or_default();
+                self.send_or_queue(id, text, atts, self.queue_follow_ups, cx);
+            }
+            Msg::QueueFollowUps(on) => {
+                self.queue_follow_ups = on;
+                #[cfg(feature = "live")]
+                if let Backend::Live(env) = &self.backend
+                    && let Err(e) = crate::live::save_queue_follow_ups(env, on)
+                {
+                    log::warn!("saving what Return does while a turn runs: {e}");
+                }
+            }
+            Msg::SteerAnswered(id, name, taken) => self.steer_answered(id, &name, taken),
             Msg::QueueSendNow(id, item) => self.queue_send_now(id, item, cx),
             Msg::QueueEdit(id, item) => self.queue_edit(id, item, cx),
             Msg::QueueRemove(id, item) => self.queue_remove(id, item),
@@ -6108,7 +6148,8 @@ impl Tasuke {
                 if p.generation != generation {
                     return;
                 }
-                let events: Vec<Event> = p.advance().into_iter().collect();
+                let mut events = p.read_steered();
+                events.extend(p.advance());
                 self.apply(id, events, cx);
                 self.schedule(id, cx);
             }

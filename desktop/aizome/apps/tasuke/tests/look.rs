@@ -1167,6 +1167,24 @@ fn gear_menu_and_git_activity_in_night_and_day() {
     }
 }
 
+/// A message on its way into the turn, over one waiting for it to end.
+#[test]
+fn a_steered_and_a_queued_message_in_night_and_day() {
+    use aizome_kit::EditorAction;
+    use tasuke_window::app::{Msg, Page};
+    for (theme, name) in THEMES {
+        let mut h =
+            Harness::with(Tasuke::fixture("agents").unwrap(), Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        let Page::Conversation(id) = h.program().page else { panic!() };
+        h.send(Msg::Edit(id, EditorAction::Insert("Leave the photos script alone".into())));
+        h.send(Msg::Send(id));
+        h.send(Msg::Edit(id, EditorAction::Insert("And keep a copy".into())));
+        h.settle(Duration::from_millis(500), |_| false);
+        assert_golden(&mut h, w, format!("tests/snapshots/steering-{name}.png"), 1.0);
+    }
+}
+
 /// A conversation's changes, and messages held after a turn was stopped.
 #[test]
 fn changes_and_a_held_queue_in_night_and_day() {

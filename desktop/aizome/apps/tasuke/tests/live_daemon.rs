@@ -224,8 +224,17 @@ fn window_turn_runs_on_local_daemon_streams_to_watcher_and_approves_card() {
     // Written while the turn runs: it goes once the daemon has let go of the
     // conversation, which is after it says the turn finished.
     h.send(Msg::Edit(conv_id, EditorAction::Insert("And then this".into())));
-    h.send(Msg::Send(conv_id));
+    h.send(Msg::SendOther(conv_id));
     assert_eq!(h.program().conversation(conv_id).unwrap().queue.items.len(), 1);
+    // And this one goes into the turn itself.
+    h.send(Msg::Edit(conv_id, EditorAction::Insert("Name it after today".into())));
+    h.send(Msg::Send(conv_id));
+    let taken = h.settle(Duration::from_secs(5), |t| {
+        t.conversation(conv_id).is_some_and(|c| {
+            c.queue.items.iter().any(|q| q.steer.as_ref().is_some_and(|s| s.state == tasuke_window::queue::Steer::Taken))
+        })
+    });
+    assert!(taken, "{:?}", h.program().conversation(conv_id).unwrap().queue);
     assert!(h.click_text(w, "Run"), "clicked Run on local daemon approval card");
 
     let finished = h.settle(Duration::from_secs(15), |t| {
@@ -239,6 +248,16 @@ fn window_turn_runs_on_local_daemon_streams_to_watcher_and_approves_card() {
     assert!(!conv.local_daemon_turn);
     assert_eq!(conv.sent, 2, "originating window must not double-count echoed TurnPrompt");
     assert!(conv.queue.items.is_empty());
+    let from_me: Vec<(&str, bool)> = conv
+        .transcript
+        .items
+        .iter()
+        .filter_map(|i| match &i.body {
+            Body::User { text, steered, .. } => Some((text.as_str(), steered.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(from_me, [("Create the local marker", false), ("Name it after today", true), ("And then this", false)]);
     assert!(
         !conv.transcript.items.iter().any(|i| matches!(i.body, Body::Error { .. })),
         "the queued message was refused: {:?}",
