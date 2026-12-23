@@ -37,6 +37,10 @@ impl ClaudeAgents {
         self.background.iter().any(|id| self.agents.get(id).is_some_and(Subagent::is_running))
     }
 
+    pub(crate) fn in_background(&self, call: &str) -> bool {
+        self.background.contains(call)
+    }
+
     fn start(&mut self, call: &str, title: Option<&str>) -> Subagent {
         let a = Subagent {
             id: call.to_owned(),

@@ -19,7 +19,7 @@ use tasuke_models::{
     ApiKey, Catalog, CloudProvider, Config, DownloadEvent, Entry, Hardware, ModelId, Paths, Preferences, Store, secrets,
 };
 
-use crate::agent::{Approval, Decision, Event, FinishReason, Level, Outcome, ToolCall, ToolOutput, Usage};
+use crate::agent::{AgentStatus, Approval, Decision, Event, FinishReason, Level, Outcome, Subagent, ToolCall, ToolOutput, Usage};
 use crate::app::{
     Account, Backend, Chip, ConvId, DownloadNews, MachineEntry, MachinesSnapshot, MachinesTelemetryUpdate, ModelState,
     Msg, Note, ProjectItem, ProjectPathItem, RemoteConv, RemoteSessionItem, SnapshotItem, StateItem, TableItem, Tasuke,
@@ -118,15 +118,19 @@ impl Live {
     }
 
     pub fn decide(&self, call: &str, d: Decision) {
-        let d = match d {
-            Decision::Allow => agent::Decision::Allow,
-            Decision::Deny { note } => agent::Decision::Deny { note },
-        };
-        self.handle.decide(&agent::CallId::new(call), d);
+        self.handle.decide(&agent::CallId::new(call), decision_to_agent(d));
     }
 
     pub fn cancel(&self) {
         self.handle.cancel();
+    }
+}
+
+fn decision_to_agent(d: Decision) -> agent::Decision {
+    match d {
+        Decision::Allow => agent::Decision::Allow,
+        Decision::Deny { note } => agent::Decision::Deny { note },
+        Decision::Answer { answers } => agent::Decision::Answer { answers },
     }
 }
 
@@ -180,6 +184,24 @@ pub fn map(e: agent::Event) -> Event {
                 },
             }
         }
+        agent::Event::Subagent { agent: a } => Event::Subagent {
+            agent: Subagent {
+                id: a.id,
+                call: a.call.as_str().to_owned(),
+                title: a.title,
+                provider: a.provider,
+                model: a.model,
+                status: match a.status {
+                    agent::SubagentStatus::Running => AgentStatus::Running,
+                    agent::SubagentStatus::Done => AgentStatus::Done,
+                    agent::SubagentStatus::Failed => AgentStatus::Failed,
+                    agent::SubagentStatus::Stopped => AgentStatus::Stopped,
+                },
+                activity: a.activity,
+                started: millis(a.started),
+                ended: a.ended.map(millis),
+            },
+        },
         agent::Event::MemoryChanged => Event::MemoryChanged,
         agent::Event::Notice { level, text } => Event::Notice {
             level: match level {
@@ -549,6 +571,7 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
             c.pinned = s.is_pinned();
             c.transcript = transcript;
             c.daemon_running = running;
+            c.queue = load_queue(&s, running);
             c.session = Some(s);
             if running {
                 active_daemon_conv = Some(id);
@@ -692,9 +715,98 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
         conv.pinned = session.is_pinned();
         conv.transcript = transcript;
         conv.daemon_running = running;
+        conv.queue = load_queue(&session, running);
         conv.session = Some(session);
     }
     Some(id)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedMessage {
+    text: String,
+    #[serde(default)]
+    attachments: Vec<agent::Attachment>,
+}
+
+fn queue_path(s: &agent::Session) -> std::path::PathBuf {
+    s.files_dir().join("queue.json")
+}
+
+/// Keep the messages waiting to be sent, so closing the window loses none.
+pub fn save_queue(s: &agent::Session, q: &crate::queue::Queue) {
+    let path = queue_path(s);
+    let done = if q.items.is_empty() {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        let saved: Vec<SavedMessage> = q
+            .items
+            .iter()
+            .map(|q| SavedMessage {
+                text: q.text.clone(),
+                attachments: q.attachments.iter().map(crate::attachments::Attachment::to_agent).collect(),
+            })
+            .collect();
+        std::fs::create_dir_all(s.files_dir())
+            .and_then(|()| std::fs::write(&path, serde_json::to_vec(&saved).unwrap_or_default()))
+    };
+    if let Err(e) = done {
+        log::warn!("saving the messages waiting in a conversation: {e}");
+    }
+}
+
+/// The messages left waiting when the window closed. They're held unless
+/// the turn they wait for is still going: nothing sends itself on opening.
+pub(crate) fn load_queue(s: &agent::Session, running: bool) -> crate::queue::Queue {
+    let mut q = crate::queue::Queue::default();
+    let saved: Vec<SavedMessage> =
+        std::fs::read(queue_path(s)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    for m in saved {
+        q.push(m.text, m.attachments.into_iter().map(crate::attachments::Attachment::from_agent).collect());
+    }
+    q.held = !running && !q.items.is_empty();
+    q
+}
+
+/// What the checkout holding `dir` has changed. Runs git: not on the window's thread.
+pub fn changes(
+    dir: &std::path::Path,
+    scope: crate::review::Scope,
+    base: Option<&str>,
+) -> Result<crate::review::Changes, String> {
+    use agent::changes as from;
+    use crate::review as to;
+    let scope = match scope {
+        to::Scope::Uncommitted => from::Scope::Uncommitted,
+        to::Scope::Branch => from::Scope::Branch,
+    };
+    let c = from::read(dir, scope, base)?;
+    Ok(to::Changes {
+        branch: c.branch,
+        base: c.base,
+        more: c.more,
+        files: c
+            .files
+            .into_iter()
+            .map(|f| to::FileChange {
+                path: f.path,
+                from: f.from,
+                kind: match f.kind {
+                    from::Kind::Added => to::Kind::Added,
+                    from::Kind::Modified => to::Kind::Modified,
+                    from::Kind::Deleted => to::Kind::Deleted,
+                    from::Kind::Renamed => to::Kind::Renamed,
+                },
+                added: f.added,
+                removed: f.removed,
+                binary: f.binary,
+                diff: f.diff,
+                cut: f.cut,
+            })
+            .collect(),
+    })
 }
 
 fn focus_if_blank(t: &mut Tasuke, id: ConvId) {
@@ -703,6 +815,15 @@ fn focus_if_blank(t: &mut Tasuke, id: ConvId) {
     if on_blank {
         t.page = crate::app::Page::Conversation(id);
     }
+}
+
+/// Subscribing sends the waiting approvals again, and the conversation read
+/// from disk (or from the peer) already has them. Only a call that has its
+/// card is a repeat: Claude names a call first and asks about it after, under
+/// one id, and dropping the second would leave the turn waiting on nothing.
+fn repeats_a_card(t: &Tasuke, conv: ConvId, event: &agent::Event) -> bool {
+    matches!(event, agent::Event::ToolCall { id, .. }
+        if t.conversation(conv).and_then(|c| c.transcript.tool(id.as_str())).is_some_and(|tool| tool.gate.is_some()))
 }
 
 pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut Cx<Msg>) {
@@ -782,11 +903,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                     c.completed = false;
                 }
             }
-            // Deduplicate pending approval ToolCall replays from subscribe snapshots
-            // when the same call was already loaded from the session file on disk.
-            if let agent::Event::ToolCall { id: call_id, .. } = &event
-                && t.conversation(id).is_some_and(|c| c.transcript.tool(call_id.as_str()).is_some())
-            {
+            if repeats_a_card(t, id, &event) {
                 if asks_approval {
                     focus_if_blank(t, id);
                 }
@@ -820,6 +937,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                     c.turn_started.get_or_insert_with(|| c.transcript.last_user_at().unwrap_or(now));
                 } else {
                     c.turn_started = None;
+                    c.queue.settling = false;
                 }
             }
             if need_reload
@@ -898,10 +1016,7 @@ pub fn daemon_cancel(session_id: agent::SessionId) {
 }
 
 pub fn daemon_decide(session_id: agent::SessionId, call_id: String, decision: Decision) {
-    let d = match decision {
-        Decision::Allow => agent::Decision::Allow,
-        Decision::Deny { note } => agent::Decision::Deny { note },
-    };
+    let d = decision_to_agent(decision);
     let _ = std::thread::Builder::new().name("tasuke-gui-decide".into()).spawn(move || {
         let _ = tasuke_daemon::DaemonClient::default_user()
             .with_timeout(std::time::Duration::from_secs(2))
@@ -1429,11 +1544,7 @@ pub fn on_remote_daemon_event(
                 c.daemon_running = true;
                 c.turn_started.get_or_insert_with(|| c.transcript.last_user_at().unwrap_or(now));
             }
-            // Deduplicate pending approval ToolCall replays from subscribe snapshots
-            // when the call is already present from GetTranscript.
-            if let agent::Event::ToolCall { id: call_id, .. } = &event
-                && t.conversation(id).is_some_and(|c| c.transcript.tool(call_id.as_str()).is_some())
-            {
+            if repeats_a_card(t, id, &event) {
                 return;
             }
             t.apply(id, vec![map(event)], cx);
@@ -1462,6 +1573,7 @@ pub fn on_remote_daemon_event(
                         c.turn_started.get_or_insert_with(|| c.transcript.last_user_at().unwrap_or(now));
                     } else {
                         c.turn_started = None;
+                        c.queue.settling = false;
                     }
                     if need_reload && let Some(r) = &mut c.remote {
                         r.loading = true;
@@ -1849,10 +1961,7 @@ pub fn remote_decide(
     decision: Decision,
     stream: Option<MsgSender<Msg>>,
 ) {
-    let d = match decision {
-        Decision::Allow => agent::Decision::Allow,
-        Decision::Deny { note } => agent::Decision::Deny { note },
-    };
+    let d = decision_to_agent(decision);
     let _ = std::thread::Builder::new().name("tasuke-gui-remote-decide".into()).spawn(move || {
         let Some(sid) = agent::SessionId::parse(&session_id) else { return };
         if let Err(e) = tasuke_daemon::DaemonClient::machine(&address)

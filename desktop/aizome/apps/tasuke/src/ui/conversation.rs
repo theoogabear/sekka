@@ -246,6 +246,17 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     }
     items.push(tooltip(column_of(details).width(Fill).spacing(1.0), tip).width(Fill));
     let mut actions: Vec<Element<Msg>> = Vec::new();
+    if !c.is_empty() && app.checkout(id).is_some() {
+        actions.push(
+            icon_button(Icon::FileDiff)
+                .compact()
+                .on_press(Msg::ChangesOpen(id))
+                .id("review-changes-btn")
+                .label("Review changes")
+                .tooltip("Review changes (❖⇧D)")
+                .into(),
+        );
+    }
     if !c.is_empty() && (c.worktree.is_some() || has_git_root) {
         let wt_open = app.worktree_popover.as_ref().is_some_and(|p| p.conv_id == id);
         let tip_label = if c.worktree.is_some() {
@@ -1133,9 +1144,22 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         .on_action(move |a| Msg::Edit(id, a))
         .on_paste(move |plain| Msg::Paste(id, plain))
         .on_attach(Some(Msg::AttachPick(id)))
-        .on_send((!busy && has_content).then_some(Msg::Send(id)))
+        .on_send(has_content.then_some(Msg::Send(id)))
         .accessible_label("Message");
-    let action: Element<Msg> = if busy {
+    let action: Element<Msg> = if busy && has_content {
+        row![
+            icon_button(Icon::Square).on_press(Msg::Stop(id)).label("Stop").tooltip("Stop this turn (❖.)"),
+            button("Queue")
+                .icon(Icon::Clock)
+                .primary()
+                .on_press(Msg::Send(id))
+                .tooltip("Return sends it when this turn ends")
+                .id("composer-queue"),
+        ]
+        .spacing(6.0)
+        .align(Align::Center)
+        .into()
+    } else if busy {
         button("Stop").icon(Icon::Square).on_press(Msg::Stop(id)).tooltip("Stop this turn (❖.)").into()
     } else {
         button("Send")
@@ -1242,7 +1266,11 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     }
     box_items.push(controls.into());
     let boxed = container(column_of(box_items).width(Fill)).fill(Tone::Chrome).border(Edge::Line2).bevel().width(Fill);
-    container(column![boxed].max_width(READING))
+    let mut stack: Vec<Element<Msg>> = Vec::new();
+    stack.extend(super::agents::dock(app, c).map(|e| e.key("agents")));
+    stack.extend(super::agents::queue(c).map(|e| e.key("queue")));
+    stack.push(Element::from(boxed).key("composer-box"));
+    container(column_of(stack).spacing(6.0).max_width(READING))
         .align_x(Align::Center)
         .padding([4.0, 32.0, 14.0, 32.0])
         .width(Fill)

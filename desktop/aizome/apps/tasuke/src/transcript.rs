@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use crate::agent::{Approval, Described, Event, FinishReason, Level, Outcome, ToolCall, ToolOutput, Usage};
+use crate::agent::{AgentStatus, Approval, Described, Event, FinishReason, Level, Outcome, Subagent, ToolCall, ToolOutput, Usage};
 use crate::approval::Gate;
 use crate::attachments::Attachment;
 use crate::markdown::{self, Doc};
@@ -85,6 +85,53 @@ pub struct Tool {
     pub output: Option<ToolOutput>,
     pub started: Millis,
     pub ended: Option<Millis>,
+    /// The agents it started.
+    pub agents: Vec<Worker>,
+    /// What the person answered an `ask_user` call, by question.
+    pub answers: std::collections::BTreeMap<String, String>,
+    /// A `review_plan` call's plan.
+    pub plan: Option<Arc<Doc>>,
+}
+
+/// Lines of an agent's activity kept.
+const WORKER_LOG: usize = 200;
+
+/// An agent a call started, and what it has done so far.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Worker {
+    pub now: Subagent,
+    pub log: Vec<String>,
+}
+
+impl Worker {
+    fn new(agent: Subagent) -> Worker {
+        let mut w = Worker { now: agent.clone(), log: Vec::new() };
+        w.update(agent);
+        w
+    }
+
+    fn update(&mut self, agent: Subagent) {
+        // What it reports at the end isn't a step: it's shown by itself.
+        if agent.status == AgentStatus::Running
+            && !agent.activity.is_empty()
+            && self.log.last() != Some(&agent.activity)
+        {
+            if self.log.len() == WORKER_LOG {
+                self.log.remove(0);
+            }
+            self.log.push(agent.activity.clone());
+        }
+        self.now = agent;
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.now.status == AgentStatus::Running
+    }
+
+    /// Whole seconds it has worked, or worked in all.
+    pub fn seconds(&self, now: Millis) -> i64 {
+        ((self.now.ended.unwrap_or(now) - self.now.started) / 1000).max(0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,6 +401,18 @@ impl Transcript {
         })
     }
 
+    /// The agents still working, in the order they started.
+    pub fn running_agents(&self) -> impl Iterator<Item = &Worker> {
+        self.items
+            .iter()
+            .filter_map(|i| match &i.body {
+                Body::Tool(t) => Some(&t.agents),
+                _ => None,
+            })
+            .flatten()
+            .filter(|a| a.is_running())
+    }
+
     /// The approval waiting for the person, if one is.
     pub fn pending_approval(&self) -> Option<&Tool> {
         self.items.iter().rev().find_map(|i| match &i.body {
@@ -441,11 +500,14 @@ impl Transcript {
                     Approval::Refused { reason } => (None, ToolState::Refused { reason: reason.clone() }),
                 };
                 let described = call.describe();
+                let plan = (call.name == "review_plan")
+                    .then(|| Arc::new(markdown::parse(call.args.get("plan").and_then(|p| p.as_str()).unwrap_or_default())));
                 let refused = matches!(state, ToolState::Refused { .. });
                 if let Some(existing) = self.tool_mut(&id) {
                     existing.call = call;
                     existing.described = described;
                     existing.looks = looks;
+                    existing.plan = plan;
                     if gate.is_some() || refused {
                         existing.gate = gate;
                         existing.state = state;
@@ -465,6 +527,9 @@ impl Transcript {
                     output: None,
                     started: at,
                     ended: refused.then_some(at),
+                    agents: Vec::new(),
+                    answers: Default::default(),
+                    plan,
                 })));
             }
             Event::ToolStarted { id } => {
@@ -501,6 +566,16 @@ impl Transcript {
                     t.output = Some(output);
                     if t.ended.is_none() {
                         t.ended = Some(at);
+                    }
+                }
+            }
+            // It belongs to its call, wherever that is: the answer being
+            // written meanwhile goes on.
+            Event::Subagent { agent } => {
+                if let Some(t) = self.tool_mut(&agent.call) {
+                    match t.agents.iter_mut().find(|a| a.now.id == agent.id) {
+                        Some(a) => a.update(agent),
+                        None => t.agents.push(Worker::new(agent)),
                     }
                 }
             }
@@ -551,6 +626,10 @@ impl Transcript {
                 if let Some(g) = &mut t.gate {
                     g.turn_ended();
                 }
+                for a in t.agents.iter_mut().filter(|a| a.is_running()) {
+                    a.now.status = AgentStatus::Stopped;
+                    a.now.ended = Some(at.max(a.now.started));
+                }
                 if matches!(t.state, ToolState::Waiting | ToolState::Running) {
                     t.state = ToolState::Stopped;
                     if t.ended.is_none() {
@@ -567,8 +646,10 @@ impl Transcript {
         let t = self.tool_mut(call_id)?;
         let gate = t.gate.as_mut()?;
         let sent = gate.decide(decision).ok()?;
-        if matches!(sent, crate::agent::Decision::Deny { .. }) {
-            t.state = ToolState::Denied;
+        match &sent {
+            crate::agent::Decision::Deny { .. } => t.state = ToolState::Denied,
+            crate::agent::Decision::Answer { answers } => t.answers.clone_from(answers),
+            crate::agent::Decision::Allow => {}
         }
         self.revision += 1;
         Some(sent)
@@ -660,6 +741,66 @@ mod tests {
         );
         let Body::Answer(second) = &t.items[3].body else { panic!() };
         assert!(!second.first, "only the turn's first answer carries the heading");
+    }
+
+    fn agent(status: AgentStatus, activity: &str, ended: Option<Millis>) -> Event {
+        Event::Subagent {
+            agent: Subagent {
+                id: "a1".into(),
+                call: "c1".into(),
+                title: "Read the tests".into(),
+                provider: None,
+                model: None,
+                status,
+                activity: activity.into(),
+                started: 1_000,
+                ended,
+            },
+        }
+    }
+
+    #[test]
+    fn an_agent_stays_with_its_call_while_the_answer_goes_on() {
+        let mut t = Transcript::new();
+        t.user("Look around", 0);
+        t.apply(Event::TurnStarted { turn: 1, model: None }, 0);
+        let call = ToolCall::new("delegate_task", json!({"target": "claude", "task": "Read the tests"}));
+        t.apply(Event::ToolCall { id: "c1".into(), call, needs: Approval::None }, 10);
+        t.apply(agent(AgentStatus::Running, "Reading ui.rs", None), 1_000);
+        t.apply(Event::TextDelta { text: "Mean".into() }, 1_100);
+        t.apply(agent(AgentStatus::Running, "Reading ui.rs", None), 1_200);
+        t.apply(agent(AgentStatus::Running, "Running the tests", None), 1_300);
+        t.apply(Event::TextDelta { text: "while".into() }, 1_400);
+        assert_eq!(texts(&t)[2], "answer (open): Meanwhile");
+        assert_eq!(t.running_agents().count(), 1);
+        t.apply(agent(AgentStatus::Done, "All 40 pass", Some(62_000)), 62_000);
+        let a = &t.tool("c1").unwrap().agents[0];
+        assert_eq!(a.log, ["Reading ui.rs", "Running the tests"], "each step once, without the report");
+        assert_eq!((a.now.activity.as_str(), a.seconds(99_000)), ("All 40 pass", 61));
+        assert_eq!(t.running_agents().count(), 0);
+    }
+
+    #[test]
+    fn an_agent_still_working_when_the_turn_ends_is_stopped() {
+        let mut t = Transcript::new();
+        t.apply(Event::ToolCall { id: "c1".into(), call: ToolCall::new("delegate_task", json!({})), needs: Approval::None }, 0);
+        t.apply(agent(AgentStatus::Running, "Reading", None), 1_000);
+        // A saved conversation replays with one time for all of it.
+        t.apply(finished(), 5);
+        let a = &t.tool("c1").unwrap().agents[0];
+        assert_eq!((a.now.status, a.seconds(9_000)), (AgentStatus::Stopped, 0));
+    }
+
+    #[test]
+    fn answers_are_kept_with_their_question() {
+        let mut t = Transcript::new();
+        let call = ToolCall::new("ask_user", json!({"questions": [{"question": "Tea?", "options": [{"label": "Yes"}]}]}));
+        assert_eq!(call.questions()[0].options, [("Yes".to_owned(), String::new())]);
+        t.apply(Event::ToolCall { id: "q".into(), call, needs: Approval::Ask { reason: String::new() } }, 0);
+        let answers = std::collections::BTreeMap::from([("Tea?".to_owned(), "Yes".to_owned())]);
+        assert!(t.decide("q", Decision::Answer { answers: answers.clone() }).is_some());
+        assert_eq!(t.tool("q").unwrap().answers, answers);
+        assert!(t.pending_approval().is_none());
     }
 
     #[test]

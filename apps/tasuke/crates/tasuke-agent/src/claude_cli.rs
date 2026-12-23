@@ -1441,6 +1441,9 @@ fn send_tool_results(
                     ToolStatus::Done
                 };
                 let agent = subagents.returned(&tid, status != ToolStatus::Done, b.get("content"));
+                // What comes back at once from a background agent is Claude
+                // Code's note to Claude, not a result: the agent's report follows.
+                let text = if status == ToolStatus::Done && subagents.in_background(&tid) { String::new() } else { text };
                 out.send(Event::ToolOutput {
                     id: CallId::new(tid),
                     output: ToolOutput { status, text, exit_code: None, truncated: false, image: None },
@@ -2241,6 +2244,10 @@ done
         assert_eq!(text, "Launched.\n\nIt finished.", "nothing the agent said is Claude's");
         let calls = events.iter().filter(|e| matches!(e, Event::ToolCall { .. })).count();
         assert_eq!(calls, 1, "the agent's own calls aren't the conversation's");
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ToolOutput { output, .. } if output.text.is_empty())),
+            "Claude Code's note that it launched isn't a result"
+        );
         let Some(Event::TurnFinished { reason, usage, resolved_model, .. }) = events.last() else { panic!() };
         assert_eq!((*reason, usage.prompt_tokens.0), (FinishReason::Answered, 30));
         assert_eq!(resolved_model.as_deref(), Some("claude-opus-5-5"), "not the agent's model");

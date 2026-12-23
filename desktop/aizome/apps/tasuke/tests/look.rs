@@ -1166,3 +1166,26 @@ fn gear_menu_and_git_activity_in_night_and_day() {
         assert_golden(&mut h, w, format!("tests/snapshots/git-activity-{name}.png"), 1.0);
     }
 }
+
+/// A conversation's changes, and messages held after a turn was stopped.
+#[test]
+fn changes_and_a_held_queue_in_night_and_day() {
+    use tasuke_window::app::{Msg, Page};
+    for (theme, name) in THEMES {
+        let app = common::project_threads();
+        let Page::Conversation(id) = app.page else { panic!() };
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.send(Msg::ChangesOpen(id));
+        h.settle(Duration::from_millis(500), |_| false);
+        assert_golden(&mut h, w, format!("tests/snapshots/changes-{name}.png"), 1.0);
+
+        let mut h =
+            Harness::with(Tasuke::fixture("agents").unwrap(), Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        let Page::Conversation(id) = h.program().page else { panic!() };
+        h.send(Msg::Stop(id));
+        h.settle(Duration::from_millis(500), |_| false);
+        assert_golden(&mut h, w, format!("tests/snapshots/queue-held-{name}.png"), 1.0);
+    }
+}

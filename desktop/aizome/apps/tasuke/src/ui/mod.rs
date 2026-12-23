@@ -1,10 +1,13 @@
 //! Conversations grouped by activity, project, and remote peer beside the
 //! current page; first run has the whole window to itself.
 
+pub(crate) mod agents;
+mod asking;
 mod backup;
 mod bar;
 mod brand_icons;
 mod cards;
+mod changes;
 mod cloth;
 mod compare;
 mod connect;
@@ -67,6 +70,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         Page::Tools => tools::view(app),
         Page::Issues => issues::view(app),
         Page::GitActivity => git_activity::view(app),
+        Page::Changes => changes::view(app),
     };
     let content: Element<Msg> = container(page).fill(Tone::Surface).width(Fill).height(Fill).into();
     // Keep the conversation at the same tree position while a panel is open.

@@ -124,6 +124,7 @@ pub enum Event {
     ToolCall { id: String, call: ToolCall, needs: Approval },  // Approval::None | Ask { reason } | AskRoot { reason }
     ToolStarted { id: String },
     ToolOutput { id: String, output: ToolOutput },            // text (capped), exit code, optional image path
+    Subagent { agent: Subagent },                             // an agent a call started, as it stands: replaces the last with its id
     MemoryChanged,
     Notice { level: Level, text: String },                    // context trimmed, step budget hit, model loading…
     TurnFinished { reason: FinishReason, usage: Usage, decode_tps: Option<f32>, resolved_model: Option<String> },
@@ -131,7 +132,13 @@ pub enum Event {
 }
 ```
 
-`Agent::start(session, user_text, options) -> TurnHandle` runs the turn on its own thread. `TurnHandle` has `events: Receiver<Event>`, `decide(id, Decision::{Allow, Deny { note }})`, `cancel()` and a waker hook, so the window redraws when events arrive. Sessions persist every event as it happens, so a crash loses at most the token being streamed.
+`Agent::start(session, user_text, options) -> TurnHandle` runs the turn on its own thread. `TurnHandle` has `events: Receiver<Event>`, `decide(id, Decision::{Allow, Deny { note }, Answer { answers }})`, `cancel()` and a waker hook, so the window redraws when events arrive. Sessions persist every event as it happens, so a crash loses at most the token being streamed.
+
+A call can be sent twice under one id: Claude Code names a call before it asks about it, and the second has the approval. A client drops only a repeat of a call whose card it already has.
+
+`Subagent` follows agents working for the turn: Claude Code's own (`claude_agents.rs`, sorted out of its stream by `parent_tool_use_id`) and `delegate_task`'s, which report through status files under `<data>/subagents/<parent session>/` (`subagents.rs`), because the child can be another process. A turn stays open while Claude's background agents run and until Claude has heard from them. A subagent's own subagents aren't followed.
+
+`ask_user` (Claude's `AskUserQuestion`) and `review_plan` (`ExitPlanMode`) always go to the person, whatever the permission mode. Going ahead with a plan lets the turn act, still asking before each change.
 
 ## Models (`tasuke-models`)
 
@@ -218,7 +225,10 @@ The window follows Omperor's principles (`~/work/omperor-aizome/docs/PRODUCT_DIR
   - Each tool call is a compact line (verb and command or target, then its state), opening to the full output. Looks in a row fold into "Looked at 6 things".
   - Approval cards are inline, edged in amber while they wait. They show the command in monospace, the purpose, and why approval is needed. The buttons are **Run** / **Run as administrator** and **Don't run**, with no default button, and no key answers them. Answered, a card stays in place.
   - Screenshots show as thumbnails.
-- **Composer:** two controls open over it. One says how far it may go (Look only, Ask first, Auto-run); the other what it may use besides commands (the screen, the clipboard, the mouse and keys). Under it, the project and the model with its state: loading, ready, or asleep (it loads on send), plus speed; a cloud model's says whose cloud or that its account isn't connected. Stop is there while a turn runs. It has the keyboard when the window opens, and keeps it as it moves from the first page to the window's foot.
+  - A call that started agents shows a row for each: its provider's mark, title, latest step or report, and time. A row opens to its steps. While any works, a line over the composer counts them.
+  - A question has its choices and a field for other words; a plan reads as Markdown, with **Go ahead** and **Keep planning** (and what to change).
+- **Composer:** two controls open over it. One says how far it may go (Look only, Ask first, Auto-run); the other what it may use besides commands (the screen, the clipboard, the mouse and keys). Under it, the project and the model with its state: loading, ready, or asleep (it loads on send), plus speed; a cloud model's says whose cloud or that its account isn't connected. Stop is there while a turn runs. A message sent meanwhile waits over the composer and goes when the turn ends well; after a stop or a failure the rest are held until Resume. Send now stops the turn (and its agents) first; nothing is injected into a running turn. Waiting messages are kept in the session's files (`queue.json`), and reopening the window holds them. It has the keyboard when the window opens, and keeps it as it moves from the first page to the window's foot.
+- **Changes** (❖⇧D, or the header's button in a project with a repository): every changed file's diff in the conversation's worktree or project folder, uncommitted or since the base branch. It's read again when a turn ends. Local conversations only.
 - **Settings** is one page with tabs: Model, Prompt, Voice, Permissions, Projects, Memory (❖1 to ❖6; the desktop keeps ❖⇧3 to ❖⇧5 for screenshots). ❖S saves what is being written on them.
 - **Model:**
   - The model in use, with its fit drawn in this computer's memory. With none in use, the accounts, then the model recommended here if one runs comfortably.

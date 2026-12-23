@@ -148,6 +148,7 @@ fn window_turn_runs_on_local_daemon_streams_to_watcher_and_approves_card() {
             }
         }),
         serde_json::json!({"text": "All done via local daemon."}),
+        serde_json::json!({"text": "The queued message's answer."}),
     ]);
 
     let mut opts = Options::new(llm_url, "gemma-4-12b");
@@ -220,18 +221,34 @@ fn window_turn_runs_on_local_daemon_streams_to_watcher_and_approves_card() {
         "expected approval card from local daemon: {:?}",
         h.program().conversation(conv_id).map(|c| &c.transcript.items)
     );
+    // Written while the turn runs: it goes once the daemon has let go of the
+    // conversation, which is after it says the turn finished.
+    h.send(Msg::Edit(conv_id, EditorAction::Insert("And then this".into())));
+    h.send(Msg::Send(conv_id));
+    assert_eq!(h.program().conversation(conv_id).unwrap().queue.items.len(), 1);
     assert!(h.click_text(w, "Run"), "clicked Run on local daemon approval card");
 
     let finished = h.settle(Duration::from_secs(15), |t| {
-        t.conversation(conv_id).is_some_and(|c| !c.is_busy())
+        t.conversation(conv_id).is_some_and(|c| !c.is_busy() && c.sent == 2 && !c.transcript.busy)
     });
-    assert!(finished, "local daemon turn should complete after Run");
+    assert!(finished, "both turns should complete after Run: {:?}", h.program().conversation(conv_id).map(|c| &c.transcript.items));
     assert!(marker.is_file(), "command executed via local daemon after approval");
 
     let conv = h.program().conversation(conv_id).unwrap();
     assert!(conv.turn.is_none());
     assert!(!conv.local_daemon_turn);
-    assert_eq!(conv.sent, 1, "originating window must not double-count echoed TurnPrompt");
+    assert_eq!(conv.sent, 2, "originating window must not double-count echoed TurnPrompt");
+    assert!(conv.queue.items.is_empty());
+    assert!(
+        !conv.transcript.items.iter().any(|i| matches!(i.body, Body::Error { .. })),
+        "the queued message was refused: {:?}",
+        conv.transcript.items
+    );
+    assert!(
+        matches!(conv.transcript.items.last().map(|i| &i.body), Some(Body::Answer(a)) if a.text.contains("queued message's answer")),
+        "{:?}",
+        conv.transcript.items
+    );
     assert!(
         conv.transcript
             .items
@@ -247,6 +264,25 @@ fn window_turn_runs_on_local_daemon_streams_to_watcher_and_approves_card() {
     assert!(saw_tool, "watcher saw ToolCall");
     assert!(saw_text.contains("All done via local daemon."), "watcher saw streamed TextDelta: {saw_text:?}");
     assert!(saw_done, "watcher saw TurnFinished");
+
+    // Claude names a call before it asks about it, so the same call comes
+    // twice: the second is the one with the card. A third is a repeat.
+    let session_id = conv.session.as_ref().expect("saved").id().clone();
+    let call = |needs| {
+        let call = tasuke_agent::ToolCall::RunCommand { command: "touch x".into(), purpose: String::new(), timeout_seconds: 30 };
+        Msg::DaemonEvent(Box::new(DaemonEvent::TurnEvent {
+            session_id: session_id.clone(),
+            turn_id: 9,
+            event: Event::ToolCall { id: tasuke_agent::CallId::new("twice"), call, needs },
+        }))
+    };
+    let ask = || tasuke_agent::Approval::Ask { reason: "It changes a file".into() };
+    h.send(call(tasuke_agent::Approval::None));
+    h.send(call(ask()));
+    assert!(h.program().conversation(conv_id).unwrap().needs_you(), "the card shows");
+    h.send(Msg::Decide(conv_id, "twice".into(), tasuke_window::agent::Decision::Allow));
+    h.send(call(ask()));
+    assert!(!h.program().conversation(conv_id).unwrap().needs_you(), "a repeat doesn't ask again");
 
     drop(daemon);
     let _ = std::fs::remove_dir_all(&root);

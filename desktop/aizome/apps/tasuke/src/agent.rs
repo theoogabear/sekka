@@ -38,6 +38,10 @@ pub enum Event {
         id: String,
         output: ToolOutput,
     },
+    /// An agent one of the turn's calls started, as it stands now.
+    Subagent {
+        agent: Subagent,
+    },
     /// The notes changed (`remember`, `forget`): read them again.
     MemoryChanged,
     Notice {
@@ -62,6 +66,41 @@ pub enum Event {
         text: String,
         retryable: bool,
     },
+}
+
+/// An agent working for a turn. Each event replaces the last with its id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Subagent {
+    pub id: String,
+    /// The call that started it.
+    pub call: String,
+    pub title: String,
+    pub provider: Option<tasuke_models::CloudProvider>,
+    pub model: Option<String>,
+    pub status: AgentStatus,
+    /// What it's doing; once it has ended, what it reported.
+    pub activity: String,
+    /// Milliseconds since the Unix epoch.
+    pub started: i64,
+    pub ended: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+/// One question of an `ask_user` call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Question {
+    pub question: String,
+    pub header: String,
+    /// Each choice and what it means.
+    pub options: Vec<(String, String)>,
+    pub multi: bool,
 }
 
 /// Whether a call waits for the person.
@@ -94,6 +133,8 @@ impl Approval {
 pub enum Decision {
     Allow,
     Deny { note: Option<String> },
+    /// The answers to an `ask_user` call, by question.
+    Answer { answers: std::collections::BTreeMap<String, String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -224,6 +265,24 @@ impl ToolCall {
 
     fn arg(&self, key: &str) -> Option<&str> {
         self.args.get(key).and_then(Value::as_str)
+    }
+
+    /// What an `ask_user` call asks.
+    pub fn questions(&self) -> Vec<Question> {
+        let words = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let list = |v: &Value, key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        if self.name != "ask_user" {
+            return Vec::new();
+        }
+        list(&self.args, "questions")
+            .iter()
+            .map(|q| Question {
+                question: words(q, "question"),
+                header: words(q, "header"),
+                options: list(q, "options").iter().map(|o| (words(o, "label"), words(o, "description"))).collect(),
+                multi: q.get("multi_select").and_then(Value::as_bool).unwrap_or(false),
+            })
+            .collect()
     }
 
     fn num(&self, key: &str) -> Option<f64> {
@@ -563,6 +622,11 @@ impl ToolCall {
                 let label = if task.is_empty() { target.to_owned() } else { format!("{target}: {task}") };
                 Described { kind: Kind::Command, ..d(Icon::Cloud, "Delegating to", "Delegated to", label, false) }
             }
+            "ask_user" => {
+                let first = self.questions().first().map(|q| q.question.clone()).unwrap_or_default();
+                d(Icon::CircleQuestionMark, "Asking", "Asked", first, false)
+            }
+            "review_plan" => d(Icon::ListChecks, "Showing you its plan", "Showed you its plan", String::new(), false),
             // A call the agent couldn't read: the tool it named.
             "invalid" => {
                 d(Icon::CircleAlert, "Trying", "Couldn’t use", self.arg("name").unwrap_or("a tool").to_owned(), true)

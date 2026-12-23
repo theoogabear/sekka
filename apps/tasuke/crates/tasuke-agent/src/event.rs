@@ -773,7 +773,7 @@ impl Subagent {
         self.status = status;
         self.ended = Some(crate::ids::Timestamp::now());
         if !report.trim().is_empty() {
-            self.activity = crate::subagents::clip(report);
+            self.activity = crate::subagents::clip_report(report);
         }
     }
 }

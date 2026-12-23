@@ -259,7 +259,10 @@ fn is_foldable(items: &[Item], i: usize) -> bool {
     match items.get(i).map(|it| &it.body) {
         Some(Body::Reasoning(_)) => true,
         Some(Body::Tool(t)) => {
-            t.gate.is_none() && t.call.name != "screenshot" && !matches!(t.state, ToolState::Refused { .. })
+            t.gate.is_none()
+                && t.agents.is_empty()
+                && t.call.name != "screenshot"
+                && !matches!(t.state, ToolState::Refused { .. })
         }
         _ => false,
     }

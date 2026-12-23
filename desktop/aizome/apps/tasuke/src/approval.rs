@@ -53,7 +53,7 @@ impl Gate {
     pub fn decide(&mut self, decision: Decision) -> Result<Decision, Refused> {
         let Gate::Pending { root, .. } = self else { return Err(Refused::AlreadyDecided) };
         *self = match &decision {
-            Decision::Allow => Gate::Sent { root: *root },
+            Decision::Allow | Decision::Answer { .. } => Gate::Sent { root: *root },
             Decision::Deny { note } => Gate::Denied { note: note.clone() },
         };
         Ok(decision)

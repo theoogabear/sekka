@@ -4410,3 +4410,216 @@ fn sidebar_project_filter_chips_surface_imported_projects_and_filter_threads() {
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }
+
+// Messages written while a turn runs.
+
+/// The conversation's messages from the person, in order.
+fn said(h: &Harness<Tasuke>, id: tasuke_window::app::ConvId) -> Vec<String> {
+    let items = &h.program().conversation(id).unwrap().transcript.items;
+    items
+        .iter()
+        .filter_map(|i| match &i.body {
+            Body::User { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn waiting(h: &Harness<Tasuke>, id: tasuke_window::app::ConvId) -> Vec<String> {
+    h.program().conversation(id).unwrap().queue.items.iter().map(|q| q.text.clone()).collect()
+}
+
+/// Write `words` in the composer and press Return.
+fn write(h: &mut Harness<Tasuke>, words: &str) {
+    let w = h.window();
+    let field = h.find_id(w, "composer").expect("the composer");
+    h.click(w, field.center());
+    h.type_text(w, words);
+    h.named(w, aizome_kit::sidestep_ui::NamedKey::Enter, Default::default());
+}
+
+#[test]
+fn a_message_written_during_a_turn_goes_when_it_ends() {
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    h.send(Msg::Suggest(id, "My sound stopped working".into()));
+    h.advance(Duration::from_secs(20));
+    write(&mut h, "What's a swap file?");
+    write(&mut h, "How do I share my screen?");
+    assert_eq!(waiting(&h, id), ["What's a swap file?", "How do I share my screen?"]);
+    assert_eq!(said(&h, id).len(), 1, "nothing goes while the turn waits on a card");
+    assert!(h.program().conversation(id).unwrap().needs_you(), "Return answers no card");
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "");
+
+    // A message being written isn't disturbed by one that goes.
+    let field = h.find_id(w, "composer").unwrap();
+    h.click(w, field.center());
+    h.type_text(w, "and also");
+    assert!(h.click_text(w, "Run"));
+    h.advance(Duration::from_secs(60));
+    assert_eq!(said(&h, id), ["My sound stopped working", "What's a swap file?", "How do I share my screen?"]);
+    assert!(waiting(&h, id).is_empty());
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "and also");
+}
+
+#[test]
+fn stopping_holds_the_queue_until_resumed() {
+    let mut h = harness("diagnose");
+    let w = h.window();
+    let id = current(&h);
+    write(&mut h, "What's a swap file?");
+    h.send(Msg::Stop(id));
+    h.advance(Duration::from_secs(5));
+    assert_eq!(waiting(&h, id), ["What's a swap file?"], "a stopped turn sends nothing by itself");
+    assert_eq!(said(&h, id).len(), 1);
+    assert!(h.click_text(w, "Resume"));
+    h.advance(Duration::from_secs(20));
+    assert_eq!(said(&h, id).last().unwrap(), "What's a swap file?");
+    assert!(waiting(&h, id).is_empty());
+}
+
+#[test]
+fn send_now_stops_the_turn_and_goes_first() {
+    let mut h = harness("diagnose");
+    let w = h.window();
+    let id = current(&h);
+    write(&mut h, "How do I share my screen?");
+    write(&mut h, "What's a swap file?");
+    let second = h.program().conversation(id).unwrap().queue.items[1].id;
+    let at = h.find_id(w, &format!("queue-send-{second}")).expect("its button");
+    h.click(w, at.center());
+    assert_eq!(said(&h, id).last().unwrap(), "What's a swap file?", "the one chosen, not the first");
+    assert_eq!(waiting(&h, id), ["How do I share my screen?"]);
+    assert!(h.program().conversation(id).unwrap().is_busy());
+    h.advance(Duration::from_secs(40));
+    assert_eq!(said(&h, id).last().unwrap(), "How do I share my screen?", "the rest follow");
+}
+
+#[test]
+fn a_queued_message_can_be_edited_or_removed() {
+    let mut h = harness("diagnose");
+    let w = h.window();
+    let id = current(&h);
+    write(&mut h, "first");
+    write(&mut h, "second");
+    let ids: Vec<u64> = h.program().conversation(id).unwrap().queue.items.iter().map(|q| q.id).collect();
+    let at = h.find_id(w, &format!("queue-remove-{}", ids[0])).unwrap();
+    h.click(w, at.center());
+    assert_eq!(waiting(&h, id), ["second"]);
+    let field = h.find_id(w, "composer").unwrap();
+    h.click(w, field.center());
+    h.type_text(w, "third");
+    let at = h.find_id(w, &format!("queue-edit-{}", ids[1])).unwrap();
+    h.click(w, at.center());
+    assert!(waiting(&h, id).is_empty());
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "second\n\nthird");
+}
+
+// Questions and plans.
+
+#[test]
+fn a_question_is_answered_once_every_part_has_an_answer() {
+    let mut h = harness("question");
+    let w = h.window();
+    let id = current(&h);
+    let press = |h: &mut Harness<Tasuke>, name: &str| {
+        let at = h.find_id(w, name).unwrap_or_else(|| panic!("{name} isn't there"));
+        h.click(w, at.center());
+    };
+    press(&mut h, "ask-0-1");
+    press(&mut h, "ask-answer");
+    assert!(h.program().conversation(id).unwrap().needs_you(), "the second question has no answer yet");
+    press(&mut h, "ask-1-0");
+    press(&mut h, "ask-1-1");
+    // Their own words take the place of a single choice.
+    press(&mut h, "ask-words-0");
+    h.type_text(w, "The NAS");
+    press(&mut h, "ask-answer");
+    let answers = &h.program().conversation(id).unwrap().transcript.tool("q1").unwrap().answers;
+    assert_eq!(answers["Where should the backups go?"], "The NAS");
+    assert_eq!(answers["Which folders?"], "Pictures, Videos");
+    h.advance(Duration::from_secs(10));
+    let shown = h.texts(w);
+    assert!(shown.iter().any(|t| t == "You answered") && shown.iter().any(|t| t == "The NAS"), "{shown:?}");
+    assert!(!h.program().conversation(id).unwrap().is_busy());
+}
+
+#[test]
+fn a_question_can_be_skipped() {
+    let mut h = harness("question");
+    let w = h.window();
+    let id = current(&h);
+    assert!(h.click_text(w, "Skip"));
+    h.advance(Duration::from_secs(10));
+    assert!(h.program().conversation(id).unwrap().transcript.tool("q1").unwrap().answers.is_empty());
+    assert!(h.texts(w).iter().any(|t| t == "You skipped this"));
+}
+
+#[test]
+fn going_ahead_with_a_plan_lets_the_conversation_act_and_still_asks() {
+    let mut h = harness("plan");
+    let w = h.window();
+    let id = current(&h);
+    assert!(!h.program().conversation(id).unwrap().act);
+    assert!(h.click_text(w, "Go ahead"));
+    let c = h.program().conversation(id).unwrap();
+    assert!(c.act);
+    assert_eq!(c.permission_mode, tasuke_models::PermissionMode::Manual);
+}
+
+#[test]
+fn keeping_on_planning_says_what_to_change_and_allows_nothing() {
+    let mut h = harness("plan");
+    let w = h.window();
+    let id = current(&h);
+    let at = h.find_id(w, "plan-note").unwrap();
+    h.click(w, at.center());
+    h.type_text(w, "Leave the videos out");
+    assert!(h.click_text(w, "Keep planning"));
+    let c = h.program().conversation(id).unwrap();
+    assert!(!c.act);
+    let gate = c.transcript.tool("p1").unwrap().gate.clone();
+    assert_eq!(gate, Some(tasuke_window::approval::Gate::Denied { note: Some("Leave the videos out".into()) }));
+}
+
+// Agents at work.
+
+#[test]
+fn working_agents_are_counted_and_open_to_what_they_did() {
+    let mut h = harness("agents");
+    let w = h.window();
+    let id = current(&h);
+    let shown = h.texts(w);
+    assert!(shown.iter().any(|t| t == "2 active agents"), "{shown:?}");
+    assert!(shown.iter().any(|t| t == "41s"), "the one that finished says how long it took: {shown:?}");
+    assert!(!shown.iter().any(|t| t == "Reading backup-photos.sh"), "earlier steps wait to be opened");
+    // The transcript's row, not the list over the composer.
+    assert!(h.click_text(w, "Rewrite the scripts as one"));
+    assert!(h.texts(w).iter().any(|t| t == "Reading backup-photos.sh"), "{:?}", h.texts(w));
+    h.send(Msg::Stop(id));
+    assert_eq!(h.program().conversation(id).unwrap().transcript.running_agents().count(), 0);
+    assert!(!h.texts(w).iter().any(|t| t.ends_with("active agents")));
+}
+
+// What a conversation changed.
+
+#[test]
+fn changes_open_from_the_conversation_and_come_back_to_it() {
+    let mut h = Harness::with(common::project_threads(), Appearance::default(), false);
+    let w = h.window();
+    let id = current(&h);
+    let at = h.find_id(w, "review-changes-btn").expect("in a project with a repository");
+    h.click(w, at.center());
+    assert_eq!(h.program().page, Page::Changes);
+    let shown = h.texts(w);
+    assert!(shown.iter().any(|t| t == "3 files") && shown.iter().any(|t| t == "scripts/backup.sh"), "{shown:?}");
+    assert!(h.program().review.open.contains("scripts/backup.sh"), "a small change starts open");
+    assert!(h.click_text(w, "scripts/backup.sh"));
+    assert!(!h.program().review.open.contains("scripts/backup.sh"));
+    h.send(Msg::ChangesScope(tasuke_window::review::Scope::Branch));
+    assert!(h.texts(w).iter().any(|t| t == "scripts/backup-old.sh"));
+    assert!(!h.program().review.open.contains("scripts/backup.sh"), "what was closed stays closed");
+    h.send(Msg::PageBack);
+    assert_eq!(current(&h), id);
+}

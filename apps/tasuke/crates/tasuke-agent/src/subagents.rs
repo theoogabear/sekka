@@ -18,12 +18,22 @@ use crate::ids::{CallId, SessionId, Timestamp};
 use crate::options::DataDir;
 
 const POLL_EVERY: Duration = Duration::from_millis(250);
-const REPORT_CHARS: usize = 600;
+const STEP_CHARS: usize = 600;
+const REPORT_CHARS: usize = 8000;
 
-/// `text` short enough for a status row and its opened details.
+/// What an agent is doing, short enough to send with every step.
 pub(crate) fn clip(text: &str) -> String {
+    cut(text, STEP_CHARS)
+}
+
+/// What it reported, sent once.
+pub(crate) fn clip_report(text: &str) -> String {
+    cut(text, REPORT_CHARS)
+}
+
+fn cut(text: &str, chars: usize) -> String {
     let text = text.trim();
-    match text.char_indices().nth(REPORT_CHARS) {
+    match text.char_indices().nth(chars) {
         Some((at, _)) => format!("{}…", text[..at].trim_end()),
         None => text.to_owned(),
     }
@@ -312,6 +322,6 @@ mod tests {
         assert_eq!(title_for(None, "\n  Look at it\nthen say"), "Look at it");
         assert_eq!(title_for(Some(" "), "x"), "x");
         assert_eq!(title_for(Some(&"é".repeat(90)), "").chars().count(), 81);
-        assert_eq!(clip(&"é".repeat(700)).chars().count(), REPORT_CHARS + 1);
+        assert_eq!(clip(&"é".repeat(700)).chars().count(), STEP_CHARS + 1);
     }
 }

@@ -23,6 +23,8 @@ pub mod markdown;
 pub mod memory;
 pub mod models;
 pub mod prompt;
+pub mod queue;
+pub mod review;
 pub mod script;
 pub mod search;
 pub mod server;

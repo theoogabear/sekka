@@ -23,17 +23,17 @@ use crate::widgets::prose::prose;
 use crate::widgets::tap::tap;
 
 /// Where a step's details start, under its glyph.
-const INDENT: f64 = 22.0;
+pub(super) const INDENT: f64 = 22.0;
 /// The most lines of output shown: the head and the tail.
 const HEAD: usize = 40;
 const TAIL: usize = 20;
 
-fn chevron(open: bool) -> Element<Msg> {
+pub(super) fn chevron(open: bool) -> Element<Msg> {
     icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }).size(13.0).role(Role::Faint).into()
 }
 
 /// A line that opens and closes.
-fn opener(line: impl Into<Element<Msg>>, conv: ConvId, key: u64) -> Element<Msg> {
+pub(super) fn opener(line: impl Into<Element<Msg>>, conv: ConvId, key: u64) -> Element<Msg> {
     Element::from(tap(line, Msg::Toggle(conv, key)).bleed(6.0)).width(Fill)
 }
 
@@ -156,7 +156,7 @@ fn output_text(t: &Tool) -> String {
 }
 
 /// What a call printed, and why it was run, under its line.
-fn details(
+pub(super) fn details(
     key: u64,
     t: &Tool,
     hl: Option<&ActiveHighlights>,
@@ -261,7 +261,14 @@ pub fn tool(
     active_y: Option<Rc<Cell<Option<f64>>>>,
 ) -> Element<Msg> {
     if let Some(g) = &t.gate {
-        return approval(c, key, t, g);
+        return match t.call.name.as_str() {
+            "ask_user" => super::asking::questions(c, t, g),
+            "review_plan" => super::asking::plan(app, c, t, g),
+            _ => approval(c, key, t, g),
+        };
+    }
+    if !t.agents.is_empty() {
+        return super::agents::rows(app, c, key, t, hl, active_y);
     }
     if t.call.name == "screenshot" {
         return screenshot(app, c, key, t);
@@ -470,7 +477,7 @@ pub fn looked(
 }
 
 /// A diff, its lines coloured by what they do.
-fn diff_box(d: &str) -> Element<Msg> {
+pub(super) fn diff_box(d: &str) -> Element<Msg> {
     let mut spans = Vec::new();
     for (i, l) in d.lines().enumerate() {
         if i > 0 {

@@ -16,7 +16,7 @@ use tasuke_models::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::agent::Approval;
+use crate::agent::{AgentStatus, Approval, Event, Subagent, ToolCall};
 use crate::app::{Note, SnapshotItem, StateItem, TableItem, Tasuke};
 use crate::memory::{Cell, Contents, Row, Rows, TableView};
 use crate::script::{Builder, Script};
@@ -611,6 +611,139 @@ pub fn unscripted() -> Script {
         )
         .finish(68.0)
         .build()
+}
+
+fn agent(id: &str, title: &str, provider: CloudProvider, status: AgentStatus, activity: &str, ago: Millis, took: Option<Millis>) -> Event {
+    let started = CLOCK.now - ago;
+    Event::Subagent {
+        agent: Subagent {
+            id: format!("agent-{id}"),
+            call: id.into(),
+            title: title.into(),
+            provider: Some(provider),
+            model: None,
+            status,
+            activity: activity.into(),
+            started,
+            ended: took.map(|t| started + t),
+        },
+    }
+}
+
+/// Three agents at work, one of them done.
+pub fn agents() -> Script {
+    let task = |id: &str, target: &str, task: &str| Event::ToolCall {
+        id: id.into(),
+        call: ToolCall::new("delegate_task", json!({"target": target, "task": task})),
+        needs: Approval::None,
+    };
+    use AgentStatus::{Done, Running};
+    use CloudProvider::{Anthropic, Google, OpenAi};
+    Builder::new()
+        .start()
+        .say("I'll split this up: one agent finds what uses the old scripts, one rewrites them, one checks the timers.")
+        .event(100, task("a1", "claude", "Find what still calls the old backup scripts"))
+        .event(10, Event::ToolStarted { id: "a1".into() })
+        .event(10, agent("a1", "Find what uses the old scripts", Anthropic, Running, "Searching ~/bin and the user units", 80_500, None))
+        .event(100, task("a2", "openai", "Rewrite the scripts as one"))
+        .event(10, Event::ToolStarted { id: "a2".into() })
+        .event(10, agent("a2", "Rewrite the scripts as one", OpenAi, Running, "Reading backup-photos.sh", 78_500, None))
+        .event(10, agent("a2", "Rewrite the scripts as one", OpenAi, Running, "Editing backup.sh", 78_500, None))
+        .event(100, task("a3", "google", "Check the timers"))
+        .event(10, Event::ToolStarted { id: "a3".into() })
+        .event(10, agent("a3", "Check the timers", Google, Running, "Running systemctl --user list-timers", 76_500, None))
+        .event(10, agent("a1", "Find what uses the old scripts", Anthropic, Done, "Two callers: a user timer and an alias in ~/.bashrc. Neither passes any arguments.", 80_500, Some(41_000)))
+        .build()
+}
+
+pub fn question() -> Script {
+    Builder::new()
+        .start()
+        .say("Two things to settle before I set this up.")
+        .ask(
+            "q1",
+            "ask_user",
+            json!({"questions": [
+                {"question": "Where should the backups go?", "header": "Where", "multi_select": false, "options": [
+                    {"label": "The USB disk", "description": "1.4 TB free. Only runs while it's plugged in."},
+                    {"label": "The second SSD", "description": "320 GB free. Always there, but in the same computer."}
+                ]},
+                {"question": "Which folders?", "header": "Folders", "multi_select": true, "options": [
+                    {"label": "Pictures", "description": "84 GB"},
+                    {"label": "Videos", "description": "212 GB"}
+                ]}
+            ]}),
+            Approval::Ask { reason: "It needs your answer".into() },
+        )
+        .runs("q1", "Answered.", None, 40)
+        .say("Thanks. I'll write the backup job for that.")
+        .finish(68.0)
+        .otherwise("q1")
+        .say("All right, I'll leave it there.")
+        .finish(68.0)
+        .then()
+        .build()
+}
+
+pub fn plan() -> Script {
+    Builder::new()
+        .start()
+        .ask(
+            "p1",
+            "review_plan",
+            json!({"plan": "# Move the photos\n\n1. Copy `~/Pictures` to `/mnt/photos` with **rsync**, keeping dates.\n2. Compare the two copies by checksum.\n3. Point `~/Pictures` at the new disk.\n\nThe old copy stays until you say to delete it."}),
+            Approval::Ask { reason: "It has a plan for you to read".into() },
+        )
+        .runs("p1", "Approved.", None, 40)
+        .say("Starting with the copy.")
+        .finish(68.0)
+        .otherwise("p1")
+        .say("I'll keep planning.")
+        .finish(68.0)
+        .then()
+        .build()
+}
+
+/// A checkout's changes, for the Changes page.
+pub fn changes(scope: crate::review::Scope) -> crate::review::Changes {
+    use crate::review::{Changes, FileChange, Kind, Scope};
+    let file = |path: &str, kind, added, removed, diff: &str| FileChange {
+        path: path.into(),
+        from: None,
+        kind,
+        added,
+        removed,
+        binary: false,
+        diff: diff.into(),
+        cut: 0,
+    };
+    let mut files = vec![
+        file(
+            "scripts/backup.sh",
+            Kind::Modified,
+            3,
+            2,
+            "@@ -4,7 +4,8 @@ set -euo pipefail\n \n src=\"$HOME/Pictures\"\n-dest=/mnt/usb/photos\n-cp -r \"$src\" \"$dest\"\n+dest=\"${BACKUP_DEST:-/mnt/usb/photos}\"\n+mkdir -p \"$dest\"\n+rsync -a --delete \"$src/\" \"$dest/\"\n \n echo \"done\"\n",
+        ),
+        file(
+            "scripts/backup.timer",
+            Kind::Added,
+            5,
+            0,
+            "@@ -0,0 +1,5 @@\n+[Timer]\n+OnCalendar=daily\n+Persistent=true\n+[Install]\n+WantedBy=timers.target\n",
+        ),
+        FileChange { binary: true, ..file("docs/disk.png", Kind::Added, 0, 0, "") },
+    ];
+    if scope == Scope::Branch {
+        files.push(file(
+            "scripts/backup-old.sh",
+            Kind::Deleted,
+            0,
+            2,
+            "@@ -1,2 +0,0 @@\n-#!/bin/sh\n-tar czf /mnt/usb/photos.tgz \"$HOME/Pictures\"\n",
+        ));
+    }
+    Changes { branch: Some("feat/backups".into()), base: Some("main".into()), files, more: 0 }
 }
 
 /// Inspect systemd journal usage on `sekka-5090` and ask to vacuum old logs.

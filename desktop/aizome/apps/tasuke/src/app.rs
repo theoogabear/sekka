@@ -142,6 +142,8 @@ pub enum Page {
     Issues,
     /// Full-pane Git Activity overview across projects (PRs, commits, changes, branches).
     GitActivity,
+    /// What a conversation's checkout has changed, file by file.
+    Changes,
 }
 
 /// Metadata binding a window conversation to a peer `tasuke-daemon` across the
@@ -424,6 +426,22 @@ pub struct WorktreePopoverState {
     pub clean: Option<bool>,
 }
 
+/// What's in the composer, set aside.
+pub(crate) struct Draft {
+    text: EditorContent,
+    attachments: Vec<Attachment>,
+    notice: Option<String>,
+}
+
+/// An answer being put together.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Asking {
+    /// The options picked, by their place.
+    pub picked: std::collections::BTreeSet<usize>,
+    /// An answer in the person's own words.
+    pub words: String,
+}
+
 pub struct Conversation {
     pub id: ConvId,
     pub title: String,
@@ -439,6 +457,12 @@ pub struct Conversation {
     pub draft: EditorContent,
     /// Photos and files staged to send with the next message.
     pub draft_attachments: Vec<Attachment>,
+    /// Messages waiting for the turn to end.
+    pub queue: crate::queue::Queue,
+    /// What's picked so far on a question's card, by call and question.
+    pub asking: HashMap<(String, usize), Asking>,
+    /// The list of working agents above the composer is open.
+    pub agents_open: bool,
     /// Inline feedback when a paste/drop/attach skipped a folder or failed.
     pub draft_notice: Option<String>,
     /// Where it was read to, for when it shows again.
@@ -556,6 +580,9 @@ impl Conversation {
             transcript: Transcript::new(),
             draft: EditorContent::new(""),
             draft_attachments: Vec::new(),
+            queue: crate::queue::Queue::default(),
+            asking: HashMap::new(),
+            agents_open: false,
             draft_notice: None,
             reading: Reading::default(),
             sent: 0,
@@ -591,6 +618,50 @@ impl Conversation {
 
     pub fn is_remote(&self) -> bool {
         self.remote.is_some()
+    }
+
+    pub(crate) fn clear_draft(&mut self) {
+        self.take_draft();
+    }
+
+    pub(crate) fn take_draft(&mut self) -> Draft {
+        Draft {
+            text: std::mem::replace(&mut self.draft, EditorContent::new("")),
+            attachments: std::mem::take(&mut self.draft_attachments),
+            notice: self.draft_notice.take(),
+        }
+    }
+
+    pub(crate) fn put_draft(&mut self, d: Draft) {
+        self.draft = d.text;
+        self.draft_attachments = d.attachments;
+        self.draft_notice = self.draft_notice.take().or(d.notice);
+    }
+
+    /// `text` back in the composer, before what's there.
+    pub(crate) fn prepend_draft(&mut self, text: &str, mut attachments: Vec<Attachment>) {
+        let after = self.draft.text();
+        let joined = [text, after.as_str()].into_iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+        self.draft = EditorContent::new("");
+        self.draft.perform(EditorAction::Insert(joined));
+        attachments.append(&mut self.draft_attachments);
+        self.draft_attachments = attachments;
+    }
+
+    /// The answers put together for `call`, once every question has one.
+    pub fn answers(&self, call: &crate::transcript::Tool) -> Option<std::collections::BTreeMap<String, String>> {
+        call.call
+            .questions()
+            .into_iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let a = self.asking.get(&(call.call_id.clone(), i))?;
+                let picked = a.picked.iter().filter_map(|&p| q.options.get(p)).map(|(label, _)| label.as_str());
+                let words = Some(a.words.trim()).filter(|w| !w.is_empty());
+                let all: Vec<&str> = picked.chain(words).collect();
+                (!all.is_empty()).then(|| (q.question, all.join(", ")))
+            })
+            .collect()
     }
 
     pub fn remote_machine(&self) -> Option<&str> {
@@ -1720,6 +1791,26 @@ pub enum Msg {
     /// A suggestion pressed: sent as written.
     Suggest(ConvId, String),
     Stop(ConvId),
+    /// Stop the turn, then send this queued message.
+    QueueSendNow(ConvId, u64),
+    QueueEdit(ConvId, u64),
+    QueueRemove(ConvId, u64),
+    /// Go on with the messages a stopped turn left waiting.
+    QueueResume(ConvId),
+    QueueSettled(ConvId, u64),
+    /// Pick or unpick an option of a question.
+    AskPick(ConvId, String, usize, usize),
+    AskWords(ConvId, String, usize, String),
+    AskAnswer(ConvId, String),
+    /// Show or hide the list of working agents.
+    AgentsToggle(ConvId),
+    AgentTick,
+    ChangesOpen(ConvId),
+    ChangesScope(crate::review::Scope),
+    ChangesRefresh,
+    ChangesRead(u64, Box<Result<crate::review::Changes, String>>),
+    /// Open or close one file's diff, or all of them.
+    ChangesToggle(Option<String>),
     Retry(ConvId),
     Decide(ConvId, String, Decision),
     /// Open or close an item or run of the transcript.
@@ -2241,6 +2332,9 @@ pub struct Tasuke {
     pub git_rail: crate::git::GitRailState,
     pub git_activity: crate::git::GitActivityState,
     pub issues: crate::issues::IssuesState,
+    pub review: crate::review::Review,
+    /// A tick for the working agents' times is on its way.
+    agent_tick: bool,
     pub settings_menu_open: bool,
     pub return_page: Option<Page>,
     prev_rail_open: bool,
@@ -2331,6 +2425,9 @@ pub const FIXTURES: &[&str] = &[
     "prompt",
     "voice",
     "machines",
+    "agents",
+    "question",
+    "plan",
 ];
 
 impl Tasuke {
@@ -2407,6 +2504,8 @@ impl Tasuke {
             git_rail: crate::git::GitRailState::default(),
             git_activity: crate::git::GitActivityState::default(),
             issues: crate::issues::IssuesState::default(),
+            review: crate::review::Review::default(),
+            agent_tick: false,
             settings_menu_open: false,
             return_page: None,
             prev_rail_open: false,
@@ -2561,6 +2660,30 @@ impl Tasuke {
                 act: true,
                 desktop: false,
             }),
+            "agents" => all.push(fixture::Conversation {
+                title: "Tidy the backup scripts",
+                at: n - 82_000,
+                text: "Tidy the backup scripts, and check nothing else uses the old ones",
+                script: fixture::agents(),
+                act: true,
+                desktop: false,
+            }),
+            "question" => all.push(fixture::Conversation {
+                title: "Back up my photos every night",
+                at: n - 30_000,
+                text: "Back up my photos every night",
+                script: fixture::question(),
+                act: true,
+                desktop: false,
+            }),
+            "plan" => all.push(fixture::Conversation {
+                title: "Move my photos to the new disk",
+                at: n - 30_000,
+                text: "Plan how to move my photos to the new disk",
+                script: fixture::plan(),
+                act: false,
+                desktop: false,
+            }),
             _ => {}
         }
         for c in all {
@@ -2592,7 +2715,7 @@ impl Tasuke {
                 }
             }
             conv.updated = at.min(fixture::CLOCK.now);
-            if !player.is_done() {
+            if !player.is_done() || conv.transcript.busy {
                 conv.turn = Some(Turn::Script(player));
             }
             if let Some(tps) = conv.transcript.decode_tps {
@@ -2618,6 +2741,22 @@ impl Tasuke {
                 t.chip.state = ModelState::Off;
                 t.models.server = "Stopped · it starts when you send something".into();
                 Page::Conversation(by_title(&t, "Is my graphics card running hot?").expect("in the fixture"))
+            }
+            "agents" => {
+                t.chip.state = ModelState::Ready;
+                let id = by_title(&t, "Tidy the backup scripts").expect("in the fixture");
+                let c = t.conversation_mut(id).expect("just found");
+                c.queue.push("Then show me what changed".into(), Vec::new());
+                c.agents_open = true;
+                Page::Conversation(id)
+            }
+            "question" => {
+                t.chip.state = ModelState::Ready;
+                Page::Conversation(by_title(&t, "Back up my photos every night").expect("in the fixture"))
+            }
+            "plan" => {
+                t.chip.state = ModelState::Ready;
+                Page::Conversation(by_title(&t, "Move my photos to the new disk").expect("in the fixture"))
             }
             "models-8gb" | "models-32gb" | "models-unified" | "models-laptop" => Page::Models,
             "compare" => {
@@ -3025,7 +3164,7 @@ impl Tasuke {
     }
 
     fn set_conversation_completed(&mut self, id: ConvId, completed: bool) {
-        let is_live = matches!(self.backend, Backend::Live(_));
+        let is_live = !self.backend.is_fixture();
         let stream = self.stream.clone();
         let Some(c) = self.conversation_mut(id) else { return };
         if c.is_empty() && !c.is_remote() {
@@ -3070,7 +3209,7 @@ impl Tasuke {
     }
 
     fn set_conversation_pinned(&mut self, id: ConvId, pinned: bool) {
-        let is_live = matches!(self.backend, Backend::Live(_));
+        let is_live = !self.backend.is_fixture();
         let stream = self.stream.clone();
         let Some(c) = self.conversation_mut(id) else { return };
         if c.is_empty() && !c.is_remote() {
@@ -3663,7 +3802,8 @@ impl Tasuke {
         self.projects.iter().find(|p| is_git_proj(p)).map(|p| p.id.clone())
     }
 
-    fn enter_issues(&mut self, project: Option<String>, number: Option<u64>, cx: &mut Cx<Msg>) {
+    /// Show a page that takes the whole pane, and comes Back from it.
+    pub(crate) fn enter_page(&mut self, page: Page) {
         self.composer_panel = None;
         self.models.show_origins = false;
         self.project_picker = None;
@@ -3673,11 +3813,17 @@ impl Tasuke {
             self.return_page = Some(self.page);
             self.prev_rail_open = self.git_rail.open;
             self.git_rail.open = false;
-        } else if self.page != Page::Issues && self.git_rail.open {
+        } else if self.page != page && self.git_rail.open {
             self.prev_rail_open = true;
             self.git_rail.open = false;
         }
+        self.page = page;
+    }
+
+    fn enter_issues(&mut self, project: Option<String>, number: Option<u64>, cx: &mut Cx<Msg>) {
+        // Before leaving the conversation: its project is the one shown.
         self.issues.project = self.resolve_issues_project(project);
+        self.enter_page(Page::Issues);
         if let Some(num) = number {
             self.issues.selected = Some(num);
             self.issues.query.clear();
@@ -3695,29 +3841,15 @@ impl Tasuke {
                 crate::issues::IssueFilter::Open
             };
         }
-        self.page = Page::Issues;
         #[cfg(feature = "live")]
         self.spawn_git_issues_refresh(false, cx);
     }
 
     fn enter_git_activity(&mut self, project: Option<String>, cx: &mut Cx<Msg>) {
-        self.composer_panel = None;
-        self.models.show_origins = false;
-        self.project_picker = None;
-        self.composer_menu = None;
-        self.settings_menu_open = false;
-        if matches!(self.page, Page::Conversation(_)) {
-            self.return_page = Some(self.page);
-            self.prev_rail_open = self.git_rail.open;
-            self.git_rail.open = false;
-        } else if self.page != Page::GitActivity && self.git_rail.open {
-            self.prev_rail_open = true;
-            self.git_rail.open = false;
-        }
+        self.enter_page(Page::GitActivity);
         if let Some(pid) = project {
             self.git_activity.project = Some(pid);
         }
-        self.page = Page::GitActivity;
         #[cfg(feature = "live")]
         {
             let force = self.git_rail.repos.is_empty()
@@ -3832,6 +3964,7 @@ impl Tasuke {
         let Some(c) = self.conversation_mut(id) else { return };
         let mut finished = false;
         let mut finished_done = false;
+        let mut ended = None;
         // The model answering (thinking, writing, asking for a tool) means
         // it's loaded.
         let mut answering = false;
@@ -3855,6 +3988,10 @@ impl Tasuke {
             }
             if matches!(e, Event::TurnFinished { .. } | Event::Error { .. }) {
                 finished = true;
+                ended = match &e {
+                    Event::TurnFinished { reason, .. } => Some(*reason),
+                    _ => None,
+                };
                 c.unseen_reply = matches!(e, Event::TurnFinished { reason: crate::agent::FinishReason::Done, .. });
             }
             if matches!(
@@ -3878,11 +4015,19 @@ impl Tasuke {
             && !c.title_manual
             && !c.title_generated
             && !c.title_in_flight;
+        let in_background = c.turn.is_none() && c.daemon_running;
         let finish_git_refresh = finished && c.remote.is_none() && c.project.is_some();
         if finished {
             c.turn = None;
             c.local_daemon_turn = false;
             c.turn_started = None;
+            c.queue.turn_ended(ended);
+            if in_background {
+                self.settle(id, cx);
+            }
+            if self.page == Page::Changes && self.review.conversation == Some(id) {
+                self.read_changes(cx);
+            }
         }
         for snap in rate_limit_updates {
             self.models.rate_limits.upsert(snap);
@@ -4186,7 +4331,7 @@ impl Tasuke {
         }
     }
 
-    fn send(&mut self, id: ConvId, text: String, attachments: Vec<Attachment>, cx: &mut Cx<Msg>) {
+    pub(crate) fn send(&mut self, id: ConvId, text: String, attachments: Vec<Attachment>, cx: &mut Cx<Msg>) {
         let text = text.trim().to_owned();
         if text.is_empty() && attachments.is_empty() {
             return;
@@ -4747,6 +4892,12 @@ impl Program for Tasuke {
             .item(MenuItem::new("Previous Match", Msg::FindPrev).enabled(self.transcript_find.open))
             .separator()
             .item(MenuItem::new(rail_label, Msg::GitRailToggle).shortcut(Shortcut::cmd(']')));
+        if let Page::Conversation(id) = self.page
+            && self.checkout(id).is_some()
+        {
+            view_menu =
+                view_menu.item(MenuItem::new("Review Changes", Msg::ChangesOpen(id)).shortcut(Shortcut::cmd('D').shift()));
+        }
         if !self.projects.is_empty() {
             view_menu = view_menu.item(MenuItem::new("Refresh Git Status", Msg::GitRailRefresh));
         }
@@ -4756,6 +4907,8 @@ impl Program for Tasuke {
     fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         let page = self.page;
         self.handle(msg, cx);
+        self.drain_queues(cx);
+        self.tick_agents(cx);
         if page != self.page || self.search_palette.is_some() || self.project_picker.is_some() || self.connect.is_some() {
             self.composer_panel = None;
             self.worktree_popover = None;
@@ -4785,6 +4938,7 @@ impl Program for Tasuke {
         let shown_again = self.suspended && !state.suspended;
         self.suspended = state.suspended;
         if shown_again {
+            self.tick_agents(cx);
             cx.send(Msg::Poll);
         }
     }
@@ -4828,7 +4982,9 @@ impl Tasuke {
         if let Some(item) = c.transcript.items.iter().find(|it| it.id == item_id)
             && matches!(item.body, crate::transcript::Body::Reasoning(_) | crate::transcript::Body::Tool(_))
         {
-            c.open.insert(item_id);
+            // A call that started agents opens by its agents' rows.
+            let agents = matches!(&item.body, crate::transcript::Body::Tool(t) if !t.agents.is_empty());
+            c.open.insert(if agents { crate::ui::agents::row_key(item_id, 0) } else { item_id });
         }
     }
 
@@ -4987,6 +5143,7 @@ impl Tasuke {
             (_, Page::Tools) => Some("Permissions".to_owned()),
             (_, Page::Issues) => Some("Issues".to_owned()),
             (_, Page::GitActivity) => Some("Git Activity".to_owned()),
+            (_, Page::Changes) => Some("Changes".to_owned()),
             (_, Page::Compare) => Some("Compare Models".to_owned()),
             (_, Page::Conversation(id)) => self.conversation(id).and_then(|c| {
                 if !c.title.is_empty() {
@@ -5000,6 +5157,67 @@ impl Tasuke {
         match page {
             Some(p) => format!("{p} — {name}"),
             None => name.to_owned(),
+        }
+    }
+
+    pub(crate) fn stop(&mut self, id: ConvId, _cx: &mut Cx<Msg>) {
+        let now = self.now();
+        let stream = self.stream.clone();
+        let Some(c) = self.conversation_mut(id) else { return };
+        match c.turn.as_mut() {
+            Some(Turn::Script(p)) => {
+                let events = p.cancel();
+                for e in events {
+                    c.transcript.apply(e, now);
+                }
+                c.turn = None;
+                c.turn_started = None;
+                    c.queue.turn_ended(Some(crate::agent::FinishReason::Cancelled));
+            }
+            #[cfg(feature = "live")]
+            Some(Turn::Live(l)) => l.cancel(),
+            None => {
+                if let Some(r) = c.remote.as_mut() {
+                    if c.daemon_running {
+                        #[cfg(feature = "live")]
+                        if let Some(sid) = r.session_id.clone() {
+                            crate::live::remote_cancel(id, r.address.clone(), sid, stream);
+                        } else {
+                            r.starting = false;
+                            c.daemon_running = false;
+                            c.turn_started = None;
+                        }
+                        #[cfg(not(feature = "live"))]
+                        {
+                            let _ = (r, stream);
+                        }
+                    }
+                } else {
+                    #[cfg(feature = "live")]
+                    if c.daemon_running
+                        && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
+                    {
+                        crate::live::daemon_cancel(sid);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn backend_is_fixture(&self) -> bool {
+        self.backend.is_fixture()
+    }
+
+    /// While the conversation shown has agents working, their times go up
+    /// every second.
+    fn tick_agents(&mut self, cx: &mut Cx<Msg>) {
+        let Page::Conversation(id) = self.page else { return };
+        if self.agent_tick || self.suspended {
+            return;
+        }
+        if self.conversation(id).is_some_and(|c| c.is_busy() && c.transcript.running_agents().next().is_some()) {
+            self.agent_tick = true;
+            cx.after(Duration::from_secs(1), Msg::AgentTick);
         }
     }
 
@@ -5131,7 +5349,7 @@ impl Tasuke {
                     self.rename_error = Some("Use 1–100 characters on one line.".into());
                     return;
                 }
-                let is_live = matches!(self.backend, Backend::Live(_));
+                let is_live = !self.backend.is_fixture();
                 let stream = self.stream.clone();
                 let remote_target = self
                     .conversation(id)
@@ -5356,8 +5574,66 @@ impl Tasuke {
                     .conversation(id)
                     .map(|c| (c.draft.text(), c.draft_attachments.clone()))
                     .unwrap_or_default();
-                self.send(id, text, atts, cx);
+                self.send_or_queue(id, text, atts, cx);
             }
+            Msg::QueueSendNow(id, item) => self.queue_send_now(id, item, cx),
+            Msg::QueueEdit(id, item) => self.queue_edit(id, item, cx),
+            Msg::QueueRemove(id, item) => self.queue_remove(id, item),
+            Msg::QueueResume(id) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.queue.held = false;
+                }
+            }
+            Msg::QueueSettled(id, wait) => self.settled(id, wait),
+            Msg::AskPick(id, call, question, option) => {
+                let Some(c) = self.conversation_mut(id) else { return };
+                let multi = c
+                    .transcript
+                    .tool(&call)
+                    .and_then(|t| t.call.questions().get(question).map(|q| q.multi))
+                    .unwrap_or(false);
+                let a = c.asking.entry((call, question)).or_default();
+                if multi {
+                    if !a.picked.remove(&option) {
+                        a.picked.insert(option);
+                    }
+                } else {
+                    a.picked = [option].into();
+                    a.words.clear();
+                }
+            }
+            Msg::AskWords(id, call, question, words) => {
+                let Some(c) = self.conversation_mut(id) else { return };
+                let multi = c
+                    .transcript
+                    .tool(&call)
+                    .and_then(|t| t.call.questions().get(question).map(|q| q.multi))
+                    .unwrap_or(false);
+                let a = c.asking.entry((call, question)).or_default();
+                // One answer: their words instead of the option.
+                if !multi && !words.trim().is_empty() {
+                    a.picked.clear();
+                }
+                a.words = words;
+            }
+            Msg::AskAnswer(id, call) => {
+                let answers =
+                    self.conversation(id).and_then(|c| c.transcript.tool(&call).and_then(|t| c.answers(t)));
+                if let Some(answers) = answers {
+                    self.handle(Msg::Decide(id, call, Decision::Answer { answers }), cx);
+                }
+            }
+            Msg::AgentsToggle(id) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.agents_open = !c.agents_open;
+                }
+            }
+            Msg::AgentTick => self.agent_tick = false,
+            Msg::ChangesOpen(id) => self.enter_changes(id, cx),
+            Msg::ChangesScope(scope) => self.changes_scope(scope, cx),
+            Msg::ChangesRefresh => self.read_changes(cx),
+            Msg::ChangesRead(read, result) => self.changes_read(read, *result),
+            Msg::ChangesToggle(path) => self.changes_toggle(path),
             Msg::Suggest(id, text) => self.send(id, text, Vec::new(), cx),
             Msg::ComposerMenu(which) => {
                 if which.is_some() {
@@ -5566,48 +5842,7 @@ impl Tasuke {
                 cx.focus("session-search-input");
             }
             Msg::SidebarProjectFilter(filter) => self.sidebar_project_filter = filter,
-            Msg::Stop(id) => {
-                let now = self.now();
-                let stream = self.stream.clone();
-                let Some(c) = self.conversation_mut(id) else { return };
-                match c.turn.as_mut() {
-                    Some(Turn::Script(p)) => {
-                        let events = p.cancel();
-                        for e in events {
-                            c.transcript.apply(e, now);
-                        }
-                        c.turn = None;
-                        c.turn_started = None;
-                    }
-                    #[cfg(feature = "live")]
-                    Some(Turn::Live(l)) => l.cancel(),
-                    None => {
-                        if let Some(r) = c.remote.as_mut() {
-                            if c.daemon_running {
-                                #[cfg(feature = "live")]
-                                if let Some(sid) = r.session_id.clone() {
-                                    crate::live::remote_cancel(id, r.address.clone(), sid, stream);
-                                } else {
-                                    r.starting = false;
-                                    c.daemon_running = false;
-                                    c.turn_started = None;
-                                }
-                                #[cfg(not(feature = "live"))]
-                                {
-                                    let _ = (r, stream);
-                                }
-                            }
-                        } else {
-                            #[cfg(feature = "live")]
-                            if c.daemon_running
-                                && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
-                            {
-                                crate::live::daemon_cancel(sid);
-                            }
-                        }
-                    }
-                }
-            }
+            Msg::Stop(id) => self.stop(id, cx),
             Msg::Retry(id) => {
                 let choice = self.models.current_choice();
                 let Some((text, atts)) = self
@@ -5683,6 +5918,17 @@ impl Tasuke {
                 let (sent, active_project, is_remote) = {
                     let Some(c) = self.conversation_mut(id) else { return };
                     let Some(sent) = c.transcript.decide(&call, decision) else { return };
+                    c.asking.retain(|(asked, _), _| *asked != call);
+                    // Carrying out a plan takes commands: the turn may ask
+                    // to run them from here on (the agent does the same).
+                    if sent == Decision::Allow
+                        && !c.act
+                        && c.transcript.tool(&call).is_some_and(|t| t.call.name == "review_plan")
+                    {
+                        c.act = true;
+                        c.permission_mode = PermissionMode::Manual;
+                        c.auto_approve = false;
+                    }
                     (sent, c.project.clone(), c.is_remote())
                 };
                 if !is_remote && let Some(pid) = active_project {
@@ -7519,6 +7765,7 @@ impl Tasuke {
                             c.draft = EditorContent::new(&text);
                             c.draft_attachments = attachments;
                             c.draft_notice = Some(format!("Couldn't create worktree: {e}"));
+                            c.queue.turn_ended(None);
                         }
                     }
                 }

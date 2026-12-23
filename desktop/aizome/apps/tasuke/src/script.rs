@@ -226,7 +226,7 @@ impl Player {
         }
         self.waiting = None;
         let more = match decision {
-            Decision::Allow => self.script.on_allow.remove(id),
+            Decision::Allow | Decision::Answer { .. } => self.script.on_allow.remove(id),
             Decision::Deny { .. } => self.script.on_deny.remove(id),
         };
         if let Some(more) = more {
