@@ -4678,6 +4678,28 @@ fn working_agents_are_counted_and_open_to_what_they_did() {
     assert!(!h.texts(w).iter().any(|t| t.ends_with("active agents")));
 }
 
+#[test]
+fn a_match_in_an_agents_report_opens_its_row() {
+    use tasuke_window::agent::{Event, ToolOutput};
+    let mut app = Tasuke::fixture("agents").unwrap();
+    let Page::Conversation(id) = app.page else { panic!("{:?}", app.page) };
+    let now = app.now();
+    let c = app.conversations.iter_mut().find(|c| c.id == id).unwrap();
+    let report = "The alias passes a quixotic flag.";
+    c.transcript.apply(
+        Event::ToolOutput { id: "a1".into(), output: ToolOutput { text: report.into(), ..ToolOutput::default() } },
+        now,
+    );
+    let mut h = harness_from(app);
+    let w = h.window();
+    assert!(!h.texts(w).iter().any(|t| t.contains(report)), "closed until it's opened");
+    h.send(Msg::FindOpen);
+    h.send(Msg::FindQuery("quixotic".into()));
+    let shown = h.texts(w);
+    assert!(shown.iter().any(|t| t == "1 / 1"), "{shown:?}");
+    assert!(shown.iter().any(|t| t.contains(report)), "{shown:?}");
+}
+
 // What a conversation changed.
 
 #[test]

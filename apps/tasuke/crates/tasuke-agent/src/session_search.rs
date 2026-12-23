@@ -515,6 +515,14 @@ fn parse_session_file(path: &Path, stamp: FileStamp) -> Option<ParsedSession> {
                 }
             }
             Record::Event { turn, event } => match event {
+                Event::Steered { text, .. } => {
+                    flush_thought(&mut open_thought, &mut chunks, &mut ordinal);
+                    flush_answer(&mut open_answer, &mut chunks, &mut ordinal);
+                    if !text.trim().is_empty() {
+                        chunks.push(ParsedChunk { turn: turn.0, ordinal, role: SearchRole::User, text });
+                        ordinal += 1;
+                    }
+                }
                 Event::TextDelta { text } => {
                     flush_thought(&mut open_thought, &mut chunks, &mut ordinal);
                     match &mut open_answer {
@@ -1238,6 +1246,37 @@ mod tests {
         let res2 = SessionSearchIndex::search(&dir, &SessionSearchQuery::new("pipewire")).unwrap();
         assert_eq!(res2.total_sessions, 2);
 
+        fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn a_message_sent_into_a_running_turn_is_found_as_the_persons() {
+        let dir = temp_dir();
+        let s = Session::create_in_project(&dir, Some("sekka")).unwrap();
+        let mut w = Writer::open(&s).unwrap();
+        let turn = TurnNumber(1);
+        let say = |text: &str| Record::Event { turn, event: Event::TextDelta { text: text.into() } };
+        w.append(&Record::User { turn, text: "Move the photos".into(), attachments: vec![], at: Timestamp(100) }).unwrap();
+        w.append(&say("Copying them ")).unwrap();
+        w.append(&Record::Event {
+            turn,
+            event: Event::Steered {
+                id: "s1".into(),
+                text: "leave out the quixotic folder".into(),
+                attachments: vec![],
+                at: Timestamp(200),
+            },
+        })
+        .unwrap();
+        w.append(&say("without it.")).unwrap();
+
+        let found = SessionSearchIndex::search(&dir, &SessionSearchQuery::new("quixotic")).unwrap();
+        assert_eq!(found.total_sessions, 1);
+        assert_eq!(found.sessions[0].title, "Move the photos", "the title stays the first message's");
+        assert!(found.sessions[0].hits.iter().all(|h| h.role == SearchRole::User), "{:?}", found.sessions[0].hits);
+        // What was said before it and after it are two answers.
+        let across = SessionSearchIndex::search(&dir, &SessionSearchQuery::new("them without")).unwrap();
+        assert!(across.sessions.iter().flat_map(|s| &s.hits).all(|h| !h.snippet.contains("them without")));
         fs::remove_dir_all(dir.path()).ok();
     }
 
