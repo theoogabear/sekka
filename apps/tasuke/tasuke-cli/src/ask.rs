@@ -646,6 +646,9 @@ fn clip(s: &str, n: usize) -> String {
 
 /// Ask on the terminal: the exact command, its purpose, why it asks.
 fn ask_tty(call: &ToolCall, needs: &Approval) -> Decision {
+    if let ToolCall::AskUser { questions } = call {
+        return ask_questions(questions);
+    }
     let reason = match needs {
         Approval::Ask { reason } | Approval::AskRoot { reason } => reason.as_str(),
         _ => "",
@@ -695,10 +698,17 @@ fn ask_tty(call: &ToolCall, needs: &Approval) -> Decision {
                 eprintln!("    {line}");
             }
         }
+        ToolCall::ReviewPlan { plan } => {
+            for line in plan.lines() {
+                eprintln!("    {line}");
+            }
+        }
         other => eprintln!("    {}", other.summary()),
     }
     eprintln!("  {reason}");
-    let prompt = if matches!(needs, Approval::AskRoot { .. }) { "Run as administrator?" } else { "Run it?" };
+    let prompt = if matches!(call, ToolCall::ReviewPlan { .. }) {
+        "Go ahead with this plan?"
+    } else if matches!(needs, Approval::AskRoot { .. }) { "Run as administrator?" } else { "Run it?" };
     eprint!("  {prompt} [y/N, or say why not] ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
@@ -713,6 +723,37 @@ fn ask_tty(call: &ToolCall, needs: &Approval) -> Decision {
     }
 }
 
+/// Each question with its choices by number; anything else typed is the answer.
+fn ask_questions(questions: &[tasuke_agent::UserQuestion]) -> Decision {
+    let mut answers = std::collections::BTreeMap::new();
+    for q in questions {
+        eprintln!("\n  {}", q.question);
+        for (i, o) in q.options.iter().enumerate() {
+            let about = if o.description.is_empty() { String::new() } else { format!(" ({})", o.description) };
+            eprintln!("    {}. {}{about}", i + 1, o.label);
+        }
+        let how = if q.multi_select { "numbers, or your own words" } else { "a number, or your own words" };
+        eprint!("  [{how}; nothing skips] ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() || line.trim().is_empty() {
+            return Decision::Deny { note: None };
+        }
+        answers.insert(q.question.clone(), chosen(q, line.trim()));
+    }
+    Decision::Answer { answers }
+}
+
+fn chosen(q: &tasuke_agent::UserQuestion, line: &str) -> String {
+    let label = |n: &str| {
+        let n: usize = n.trim().parse().ok()?;
+        Some(q.options.get(n.checked_sub(1)?)?.label.clone())
+    };
+    let picked: Option<Vec<String>> =
+        if q.multi_select { line.split([',', ' ']).filter(|n| !n.is_empty()).map(label).collect() } else { label(line).map(|l| vec![l]) };
+    picked.map_or_else(|| line.to_owned(), |p| p.join(", "))
+}
+
 trait ReadLossy {
     fn read_to_string_lossy(&mut self, out: &mut String);
 }
@@ -722,5 +763,21 @@ impl<R: std::io::Read> ReadLossy for R {
         let mut bytes = Vec::new();
         let _ = self.read_to_end(&mut bytes);
         out.push_str(&String::from_utf8_lossy(&bytes));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn questions_are_answered_by_number_or_in_words() {
+        let options = ["Tea", "Coffee"].map(|l| tasuke_agent::UserOption { label: l.into(), ..Default::default() });
+        let mut q = tasuke_agent::UserQuestion { options: options.into(), ..Default::default() };
+        assert_eq!(chosen(&q, "2"), "Coffee");
+        assert_eq!(chosen(&q, "3"), "3");
+        assert_eq!(chosen(&q, "just water"), "just water");
+        q.multi_select = true;
+        assert_eq!(chosen(&q, "1, 2"), "Tea, Coffee");
     }
 }

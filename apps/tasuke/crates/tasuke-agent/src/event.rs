@@ -43,6 +43,12 @@ pub enum Event {
         id: CallId,
         output: ToolOutput,
     },
+    /// An agent working for this turn (Claude Code's own subagents, or a
+    /// `delegate_task` child) started, moved on, or ended. Each one replaces
+    /// the last with the same id.
+    Subagent {
+        agent: Subagent,
+    },
     /// A note was remembered or forgotten.
     MemoryChanged,
     /// Something the person should know: the model is loading, the context
@@ -420,6 +426,9 @@ pub enum ToolCall {
     DelegateTask {
         target: String,
         task: String,
+        /// A few words naming the job, for the person watching it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
         #[serde(default)]
@@ -435,6 +444,15 @@ pub enum ToolCall {
     PrFailedLogs {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pr: Option<String>,
+    },
+    /// The model asks the person to choose (Claude Code's `AskUserQuestion`).
+    /// Answered with [`Decision::Answer`].
+    AskUser {
+        questions: Vec<UserQuestion>,
+    },
+    /// The model has a plan ready and waits for a yes (Claude Code's `ExitPlanMode`).
+    ReviewPlan {
+        plan: String,
     },
     /// A call that can't run as written: an unknown tool, or arguments that
     /// don't fit its schema. The model is told why.
@@ -499,6 +517,8 @@ impl ToolCall {
             ToolCall::ListAgents => "list_agents",
             ToolCall::DelegateTask { .. } => "delegate_task",
             ToolCall::PrFailedLogs { .. } => "pr_failed_logs",
+            ToolCall::AskUser { .. } => "ask_user",
+            ToolCall::ReviewPlan { .. } => "review_plan",
             ToolCall::Invalid { name, .. } => name,
         }
     }
@@ -599,6 +619,10 @@ impl ToolCall {
             }
             ToolCall::PrFailedLogs { pr: Some(p) } => format!("Fetch failing CI logs for PR {}", first_line(p)),
             ToolCall::PrFailedLogs { pr: None } => "Fetch failing CI logs for current branch PR".into(),
+            ToolCall::AskUser { questions } => {
+                format!("Ask \"{}\"", questions.first().map(|q| first_line(&q.question)).unwrap_or_default())
+            }
+            ToolCall::ReviewPlan { .. } => "Review the plan".into(),
             ToolCall::Invalid { name, .. } => format!("{name} (not understood)"),
         }
     }
@@ -684,6 +708,74 @@ pub enum Decision {
     Deny {
         note: Option<String>,
     },
+    /// What the person chose, by question text (see [`ToolCall::AskUser`]).
+    /// Several choices are joined with ", ".
+    Answer {
+        answers: std::collections::BTreeMap<String, String>,
+    },
+}
+
+/// One question of [`ToolCall::AskUser`]. The person may also answer in
+/// their own words.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestion {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub header: String,
+    #[serde(default)]
+    pub options: Vec<UserOption>,
+    #[serde(default, alias = "multiSelect")]
+    pub multi_select: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// An agent working for a turn, as it stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subagent {
+    pub id: String,
+    /// The parent's tool call that started it.
+    pub call: CallId,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<tasuke_models::CloudProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub status: SubagentStatus,
+    /// What it's doing now; once it has ended, what it reported.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub activity: String,
+    pub started: crate::ids::Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<crate::ids::Timestamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl Subagent {
+    pub fn is_running(&self) -> bool {
+        self.status == SubagentStatus::Running
+    }
+
+    pub(crate) fn end(&mut self, status: SubagentStatus, report: &str) {
+        self.status = status;
+        self.ended = Some(crate::ids::Timestamp::now());
+        if !report.trim().is_empty() {
+            self.activity = crate::subagents::clip(report);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -585,3 +585,8 @@ button, input, textarea, select { font: inherit; color: inherit; }
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
 }
+
+.question { border: 0; margin: 0; padding: 0; display: grid; gap: 6px; }
+.question legend { font-weight: 600; margin-bottom: 4px; }
+.choice { display: flex; gap: 8px; align-items: flex-start; padding: 4px 0; }
+.choice small { display: block; opacity: 0.7; }

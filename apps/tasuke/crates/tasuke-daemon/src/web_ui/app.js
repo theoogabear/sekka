@@ -707,6 +707,54 @@ function formatToolCall(call) {
   }
 }
 
+// Claude's questions: the choices, and room for an answer in one's own words.
+function questionCard(item) {
+  const qs = (item.call.questions || []).map((q, i) => {
+    const kind = q.multi_select ? 'checkbox' : 'radio';
+    const options = (q.options || []).map((o) => `<label class="choice">
+        <input type="${kind}" name="q-${i}" value="${esc(o.label)}">
+        <span>${esc(o.label)}${o.description ? `<small>${esc(o.description)}</small>` : ''}</span>
+      </label>`).join('');
+    return `<fieldset class="question" data-question="${esc(q.question)}"><legend>${esc(q.question)}</legend>
+        ${options}<input class="approval-note" type="text" data-own placeholder="Or in your own words…"></fieldset>`;
+  }).join('');
+  return `<div class="tool-card pending" data-tool-id="${esc(item.id)}">
+      <div class="tool-card-head"><span class="tool-card-badge pending">Question</span></div>
+      ${qs}
+      <div class="approval-actions">
+        <button class="btn btn-sm" type="button" data-deny="${esc(item.id)}">Skip</button>
+        <button class="btn btn-primary btn-sm" type="button" data-answer="${esc(item.id)}">Answer</button>
+      </div>
+    </div>`;
+}
+
+function planCard(item) {
+  return `<div class="tool-card pending" data-tool-id="${esc(item.id)}">
+      <div class="tool-card-head"><span class="tool-card-badge pending">Plan</span></div>
+      <div class="msg-assistant">${renderMarkdown(item.call.plan || '')}</div>
+      <div class="approval-actions">
+        <input class="approval-note" type="text" placeholder="What to change…" data-note-for="${esc(item.id)}">
+        <button class="btn btn-sm" type="button" data-deny="${esc(item.id)}">Keep planning</button>
+        <button class="btn btn-primary btn-sm" type="button" data-allow="${esc(item.id)}">Go ahead</button>
+      </div>
+    </div>`;
+}
+
+// Every question needs an answer; null until then.
+function readAnswers(card) {
+  const answers = {};
+  for (const q of card.querySelectorAll('[data-question]')) {
+    const own = q.querySelector('[data-own]').value.trim();
+    const picked = [...q.querySelectorAll('input:checked')].map((i) => i.value);
+    if (own) picked.push(own);
+    if (!picked.length) return null;
+    // One choice: words typed replace it.
+    const single = q.querySelector('input[type=radio]');
+    answers[q.dataset.question] = single ? picked[picked.length - 1] : picked.join(', ');
+  }
+  return answers;
+}
+
 function renderTranscript(scrollBottom = false) {
   const el = $('messages');
   if (!state.selected) {
@@ -750,6 +798,10 @@ function renderTranscript(scrollBottom = false) {
       parts.push(`<div class="msg-assistant ${streaming ? 'stream-cursor' : ''}">${renderMarkdown(item.text)}</div>`);
     } else if (item.kind === 'reasoning') {
       parts.push(`<details class="drawer"><summary>Thinking</summary><div class="drawer-body">${esc(item.text)}</div></details>`);
+    } else if (item.kind === 'tool' && item.pending && item.call.tool === 'ask_user') {
+      parts.push(questionCard(item));
+    } else if (item.kind === 'tool' && item.pending && item.call.tool === 'review_plan') {
+      parts.push(planCard(item));
     } else if (item.kind === 'tool' && item.pending) {
       const info = formatToolCall(item.call);
       const isRoot = item.needs && item.needs.kind === 'ask_root';
@@ -777,6 +829,13 @@ function renderTranscript(scrollBottom = false) {
   el.innerHTML = parts.join('') || `<div class="empty-state"><p>Ready on ${esc(state.selected.machine)}.</p></div>`;
   el.querySelectorAll('[data-allow]').forEach((btn) => {
     btn.addEventListener('click', () => decideTool(btn.dataset.allow, { kind: 'allow' }));
+  });
+  el.querySelectorAll('[data-answer]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const answers = readAnswers(btn.closest('.tool-card'));
+      if (answers) decideTool(btn.dataset.answer, { kind: 'answer', answers });
+      else showComposerError('Choose or type an answer to each question.');
+    });
   });
   el.querySelectorAll('[data-deny]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -958,7 +1017,7 @@ async function decideTool(callId, decision) {
     const t = state.transcript.find((i) => i.kind === 'tool' && i.id === callId);
     if (t) {
       t.pending = false;
-      t.status = decision.kind === 'allow' ? 'running' : 'denied';
+      t.status = decision.kind === 'deny' ? 'denied' : 'running';
     }
     state.pendingByKey.delete(sessionKey(state.selected.machine, state.selected.id));
     renderTranscript(false);

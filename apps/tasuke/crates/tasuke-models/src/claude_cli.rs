@@ -703,6 +703,8 @@ done
         // SAFETY: guarded by ENV_LOCK across tests in this module.
         unsafe {
             std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-api03-should-be-stripped");
+            // Set when the tests themselves are run by Claude Code.
+            std::env::remove_var("CLAUDE_CODE_ENTRYPOINT");
             std::env::set_var("TASUKE_CLAUDE_BIN", &bin);
         }
 

@@ -23,6 +23,7 @@ mod acp;
 mod agent;
 mod anthropic;
 pub mod bench;
+pub mod changes;
 pub mod chat;
 mod claude_cli;
 mod context;
@@ -52,6 +53,7 @@ pub mod root;
 pub mod session;
 pub mod session_search;
 pub mod skills;
+mod subagents;
 pub mod t3code_import;
 mod textcalls;
 pub mod title;
@@ -68,7 +70,8 @@ pub use agent::{Agent, TurnControl, TurnHandle};
 pub use chat::{Attachment, Part};
 pub use context::{PromptPart, added_to_prompt};
 pub use event::{
-    Approval, Decision, Event, FinishReason, Level, MouseButton, ScreenPoint, ToolCall, ToolOutput, ToolStatus, Usage,
+    Approval, Decision, Event, FinishReason, Level, MouseButton, ScreenPoint, Subagent, SubagentStatus, ToolCall,
+    ToolOutput, ToolStatus, Usage, UserOption, UserQuestion,
 };
 pub use fleet_bridge::{
     FleetBridge, FleetDispatchOptions, FleetDispatchResult, FleetMachineSummary, FleetSessionDetail, FleetSessionSummary,

@@ -440,6 +440,7 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
             json!({
                 "target": {"type": "string", "description": "Model target such as `anthropic/claude-opus-5-5`, `google/gemini-4-neon-high`, `openai/gpt-6.2-sol`, or `local/<id>`. Call `list_agents` first if unsure."},
                 "task": {"type": "string", "description": "Self-contained instructions and any necessary context for the child agent."},
+                "title": {"type": "string", "description": "A few words naming the job, shown to the person while it runs (e.g. `Review the parser`)."},
                 "role": {"type": "string", "enum": ["implementation", "research", "review", "test", "general"], "description": "Optional role hint."},
                 "act": {"type": "boolean", "description": "Allow non-destructive file edits/commands in the child (default false; never allowed when this chat's Act is off)."},
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "max"], "description": "Optional thinking/reasoning effort override."},
@@ -978,6 +979,7 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
             "delegate_task" => {
                 let target = need_non_empty("target")?.trim().to_owned();
                 let task = need_non_empty("task")?;
+                let title = text_arg(&args, "title").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 let role = text_arg(&args, "role").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 let act = args.get("act").and_then(Value::as_bool).unwrap_or(false);
                 let effort = text_arg(&args, "effort").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
@@ -987,7 +989,7 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
                     .unwrap_or_else(|| "shared".to_owned());
                 let timeout_seconds =
                     number_arg(&args, "timeout_seconds").map_or(180, |t| (t.round() as u32).clamp(10, 600));
-                ToolCall::DelegateTask { target, task, role, act, effort, isolation, timeout_seconds }
+                ToolCall::DelegateTask { target, task, title, role, act, effort, isolation, timeout_seconds }
             }
             other => return Err(format!("{other} isn't a tool Tasuke knows")),
         })
@@ -1633,18 +1635,9 @@ pub(crate) fn execute(
                 Err(e) => Outcome::text(ToolOutput::failed(e)),
             }
         }
-        ToolCall::DelegateTask { target, task, role, act, effort, isolation, timeout_seconds } => {
-            crate::delegate::execute_delegate_task(
-                o,
-                target,
-                task,
-                role.as_deref(),
-                *act,
-                effort.as_deref(),
-                isolation,
-                *timeout_seconds,
-                cancel,
-            )
+        ToolCall::DelegateTask { .. } => crate::delegate::execute_call(o, call, cancel),
+        ToolCall::AskUser { .. } | ToolCall::ReviewPlan { .. } => {
+            Outcome::text(ToolOutput::failed("Only Claude Code can ask this."))
         }
         call if remote_tool_spec(call).is_some() => execute_remote_tool_direct(o, call),
         ToolCall::Invalid { error, .. } => Outcome::text(ToolOutput::failed(error.clone())),

@@ -47,7 +47,16 @@ const REAPER_MIN_SLEEP: Duration = Duration::from_millis(50);
 const REAPER_MAX_SLEEP: Duration = Duration::from_secs(5);
 const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
 
+#[path = "claude_agents.rs"]
+mod agents;
+use agents::ClaudeAgents;
+
+/// How long to wait for Claude to wake after its last background agent ends.
+const WAKE_GRACE: Duration = Duration::from_secs(20);
+
 struct ClaudeOut<'a> {
+    /// The `delegate_task` calls under way in `tasuke mcp-serve`.
+    agents: crate::subagents::Watch,
     ctl: &'a Control,
     writer: Option<Writer>,
     turn: TurnNumber,
@@ -58,10 +67,17 @@ struct ClaudeOut<'a> {
 
 impl ClaudeOut<'_> {
     fn send(&mut self, event: Event) {
+        if let Event::ToolOutput { id, .. } = &event {
+            for agent in self.agents.returned(id) {
+                self.send(Event::Subagent { agent });
+            }
+        }
         self.ctl.send(event.clone());
         match (&mut self.pending, &event) {
             (Some(Event::TextDelta { text: a }), Event::TextDelta { text: b }) => a.push_str(b),
             (Some(Event::ReasoningDelta { text: a }), Event::ReasoningDelta { text: b }) => a.push_str(b),
+            // Not in the middle of what's being said: that would record it as two answers.
+            (_, Event::Subagent { .. }) => self.record(&Record::Event { turn: self.turn, event }),
             _ => {
                 self.flush();
                 if matches!(event, Event::TextDelta { .. } | Event::ReasoningDelta { .. }) {
@@ -70,6 +86,12 @@ impl ClaudeOut<'_> {
                     self.record(&Record::Event { turn: self.turn, event });
                 }
             }
+        }
+    }
+
+    fn poll_agents(&mut self) {
+        for agent in self.agents.poll() {
+            self.send(Event::Subagent { agent });
         }
     }
 
@@ -470,7 +492,8 @@ pub(crate) fn run(
             None
         }
     };
-    let mut out = ClaudeOut { ctl, writer, turn, pending: None, resolved_model: None, lock };
+    let agents = crate::subagents::Watch::new(&options.data_dir, session.id());
+    let mut out = ClaudeOut { ctl, agents, writer, turn, pending: None, resolved_model: None, lock };
     let attachments = crate::session::stage_attachments(&session.files_dir(), turn, &options.attachments);
     let mut options = options;
     options.attachments = attachments.clone();
@@ -695,7 +718,7 @@ fn run_attempt(
     allow_warm: bool,
 ) -> AttemptOutcome {
     let model = options.model.trim();
-    let active_mode_id = spec.claude_permission_mode(options.act, perm_mode);
+    let mut active_mode_id = spec.claude_permission_mode(options.act, perm_mode);
 
     let warm = if allow_warm { take_warm(warm_key, resume_sid) } else { None };
     let used_warm = warm.is_some();
@@ -861,6 +884,11 @@ fn run_attempt(
     let mut streamed_text_ids: HashSet<String> = HashSet::new();
     let mut streamed_thinking_ids: HashSet<String> = HashSet::new();
     let mut current_msg_id: Option<String> = None;
+    let mut subagents = ClaudeAgents::default();
+    // Claude finished a reply with agents still working in the background: since
+    // when, and what its replies so far cost.
+    let mut between_replies: Option<Instant> = None;
+    let mut earlier_replies = Usage::default();
     let mut warned_overage = false;
     let mut emitted_any = false;
     let mut cancel_deadline: Option<Instant> = None;
@@ -868,6 +896,16 @@ fn run_attempt(
     let wall_deadline = options.time_limit.and_then(|limit| Instant::now().checked_add(limit));
 
     let reason = loop {
+        out.poll_agents();
+        if let Some(since) = between_replies {
+            if ctl.cancelled() {
+                // Nothing is being written, so nothing would answer an interrupt.
+                break FinishReason::Cancelled;
+            }
+            if !subagents.any_in_background() && since.elapsed() >= WAKE_GRACE {
+                break FinishReason::Answered;
+            }
+        }
         if ctl.cancelled() && cancel_deadline.is_none() {
             cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
             send_interrupt(&mut proc);
@@ -928,9 +966,32 @@ fn run_attempt(
         };
 
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(call) = agents::owner(&msg).map(str::to_owned) {
+            emitted_any = true;
+            if let Some(agent) = subagents.message(&call, &msg) {
+                out.send(Event::Subagent { agent });
+            }
+            // Its calls that asked are cards in the conversation, and need their ends.
+            if kind == "user" {
+                send_tool_results(&msg, Some(&announced_tools), &mut handled_output_tools, &mut subagents, out);
+            }
+            continue;
+        }
         match kind {
             "system" => {
                 let sub = msg.get("subtype").and_then(Value::as_str).unwrap_or("");
+                if let Some(agent) = subagents.system(&msg) {
+                    if between_replies.is_some() {
+                        between_replies = Some(Instant::now());
+                    }
+                    out.send(Event::Subagent { agent });
+                }
+                // An approved plan takes Claude out of plan mode.
+                match msg.get("permissionMode").and_then(Value::as_str) {
+                    Some("default") => active_mode_id = "default",
+                    Some("plan") => active_mode_id = "plan",
+                    _ => {}
+                }
                 if sub == "init" {
                     if let Some(sid) = msg.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty())
                         && known_sid.as_deref() != Some(sid)
@@ -982,6 +1043,10 @@ fn run_attempt(
             }
             "stream_event" => {
                 emitted_any = true;
+                if between_replies.take().is_some() && !assistant_text.is_empty() {
+                    assistant_text.push_str("\n\n");
+                    out.send(Event::TextDelta { text: "\n\n".into() });
+                }
                 let msg_id = msg
                     .get("api_message_id")
                     .and_then(Value::as_str)
@@ -1099,12 +1164,16 @@ fn run_attempt(
                                     let (title, tkind, detail, read_only) =
                                         classify_claude_tool(tool_name, input, &home_dir());
                                     let call_id = CallId::new(tid);
+                                    out.agents.call_with(&call_id, Some(input));
                                     out.send(Event::ToolCall {
                                         id: call_id.clone(),
                                         call: ToolCall::AcpTool { title, kind: tkind, detail, read_only },
                                         needs: Approval::None,
                                     });
                                     out.send(Event::ToolStarted { id: call_id });
+                                    if let Some(agent) = subagents.called(b.get("id").and_then(Value::as_str).unwrap_or(""), tool_name, input) {
+                                        out.send(Event::Subagent { agent });
+                                    }
                                 }
                             }
                             _ => {}
@@ -1112,43 +1181,7 @@ fn run_attempt(
                     }
                 }
             }
-            "user" => {
-                if let Some(blocks) = msg.pointer("/message/content").and_then(Value::as_array) {
-                    for b in blocks {
-                        if b.get("type").and_then(Value::as_str) != Some("tool_result") {
-                            continue;
-                        }
-                        let tid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("cc-tool").to_owned();
-                        if !handled_output_tools.insert(tid.clone()) {
-                            continue;
-                        }
-                        let is_err = b.get("is_error").and_then(Value::as_bool) == Some(true);
-                        let rejected_meta = msg
-                            .get("tool_result_meta")
-                            .and_then(Value::as_array)
-                            .is_some_and(|arr| {
-                                arr.iter().any(|meta| {
-                                    meta.get("id").and_then(Value::as_str) == Some(tid.as_str())
-                                        && meta.get("non_execution_kind").and_then(Value::as_str) == Some("user-rejected")
-                                })
-                            });
-                        let text = extract_content_text(b.get("content"))
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| summarize_raw_value(b.get("content")));
-                        let status = if rejected_meta {
-                            ToolStatus::Denied
-                        } else if is_err {
-                            ToolStatus::Failed
-                        } else {
-                            ToolStatus::Done
-                        };
-                        out.send(Event::ToolOutput {
-                            id: CallId::new(tid),
-                            output: ToolOutput { status, text, exit_code: None, truncated: false, image: None },
-                        });
-                    }
-                }
-            }
+            "user" => send_tool_results(&msg, None, &mut handled_output_tools, &mut subagents, out),
             "control_request" => {
                 emitted_any = true;
                 let req_id = msg.get("request_id").and_then(Value::as_str).map(str::to_owned);
@@ -1224,6 +1257,12 @@ fn run_attempt(
                     assistant_text.push_str(res_text);
                     out.send(Event::TextDelta { text: res_text.to_owned() });
                 }
+                if subagents.any_in_background() && cancel_deadline.is_none() {
+                    earlier_replies = add_usage(earlier_replies, usage);
+                    between_replies = Some(Instant::now());
+                    continue;
+                }
+                usage = add_usage(earlier_replies, usage);
                 let stop = msg.get("stop_reason").and_then(Value::as_str).unwrap_or("end_turn");
                 break if stop == "cancelled" || cancel_deadline.is_some() {
                     FinishReason::Cancelled
@@ -1361,6 +1400,58 @@ pub(crate) fn generate_title_claude(spec: WrapperSpec, options: &Options, prompt
     crate::title::sanitize_title(&raw_title)
 }
 
+/// The results in a `user` message. `only` limits them to calls already shown.
+fn send_tool_results(
+    msg: &Value,
+    only: Option<&HashSet<String>>,
+    handled_output_tools: &mut HashSet<String>,
+    subagents: &mut ClaudeAgents,
+    out: &mut ClaudeOut<'_>,
+) {
+        if let Some(blocks) = msg.pointer("/message/content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let tid = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("cc-tool").to_owned();
+                if only.is_some_and(|ids| !ids.contains(&tid)) {
+                    continue;
+                }
+                if !handled_output_tools.insert(tid.clone()) {
+                    continue;
+                }
+                let is_err = b.get("is_error").and_then(Value::as_bool) == Some(true);
+                let rejected_meta = msg
+                    .get("tool_result_meta")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|meta| {
+                            meta.get("id").and_then(Value::as_str) == Some(tid.as_str())
+                                && meta.get("non_execution_kind").and_then(Value::as_str) == Some("user-rejected")
+                        })
+                    });
+                let text = extract_content_text(b.get("content"))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| summarize_raw_value(b.get("content")));
+                let status = if rejected_meta {
+                    ToolStatus::Denied
+                } else if is_err {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Done
+                };
+                let agent = subagents.returned(&tid, status != ToolStatus::Done, b.get("content"));
+                out.send(Event::ToolOutput {
+                    id: CallId::new(tid),
+                    output: ToolOutput { status, text, exit_code: None, truncated: false, image: None },
+                });
+                if let Some(agent) = agent {
+                    out.send(Event::Subagent { agent });
+                }
+            }
+        }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_permission_request(
     req_id: &str,
@@ -1380,10 +1471,16 @@ fn handle_permission_request(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("cc-perm-{req_id}"));
-    let (title, kind, detail, read_only) = classify_claude_tool(tool_name, &raw_input, &home_dir());
-
     let call_id = CallId::new(tid.clone());
     announced_tools.insert(tid.clone());
+    // Claude asking the person something isn't an action: Act off and Bypass don't answer for them.
+    if let Some(call) = asks_person(tool_name, &raw_input) {
+        ask_person(req_id, &raw_input, call, call_id, wall_deadline, proc, handled_output_tools, out);
+        return;
+    }
+    out.agents.call_with(&call_id, Some(&raw_input));
+    let (title, kind, detail, read_only) = classify_claude_tool(tool_name, &raw_input, &home_dir());
+
 
     let mut options = std::borrow::Cow::Borrowed(options);
     out.ctl.refresh_mode(&mut options);
@@ -1466,6 +1563,75 @@ fn handle_permission_request(
             });
         }
     }
+}
+
+/// The question or plan in a permission request for one of Claude's tools that
+/// only asks.
+fn asks_person(tool: &str, input: &Value) -> Option<ToolCall> {
+    match tool {
+        "AskUserQuestion" => {
+            let questions = serde_json::from_value(input.get("questions")?.clone()).ok()?;
+            Some(ToolCall::AskUser { questions })
+        }
+        "ExitPlanMode" => {
+            let plan = input.get("plan").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+            Some(ToolCall::ReviewPlan { plan })
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ask_person(
+    req_id: &str,
+    input: &Value,
+    call: ToolCall,
+    id: CallId,
+    wall_deadline: Option<Instant>,
+    proc: &mut ClaudeProcess,
+    handled_output_tools: &mut HashSet<String>,
+    out: &mut ClaudeOut<'_>,
+) {
+    let is_plan = matches!(call, ToolCall::ReviewPlan { .. });
+    let reason = if is_plan { "Claude has a plan ready." } else { "Claude has a question." };
+    out.send(Event::ToolCall { id: id.clone(), call, needs: Approval::Ask { reason: reason.into() } });
+    let decision = out.ctl.wait_decision_until(&id, wall_deadline).filter(|_| !out.ctl.cancelled());
+    let refusal = match decision {
+        Some(Decision::Allow) if is_plan => {
+            // A plan is made with Act off. Yes to it is yes to carrying it out, one step at a time.
+            out.ctl.act_on_plan();
+            send_permission_allow(proc, req_id, input);
+            out.send(Event::ToolStarted { id });
+            return;
+        }
+        Some(Decision::Answer { answers }) if !is_plan => {
+            let mut input = input.clone();
+            if let Some(o) = input.as_object_mut() {
+                o.insert("answers".into(), json!(answers));
+            }
+            send_permission_allow(proc, req_id, &input);
+            out.send(Event::ToolStarted { id });
+            return;
+        }
+        Some(Decision::Deny { note }) => {
+            let said = note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+            let text = match (is_plan, said) {
+                (true, Some(n)) => format!("The person wants the plan changed: {n}"),
+                (true, None) => "The person didn't approve the plan. Ask what to change.".to_owned(),
+                (false, Some(n)) => format!("The person didn't choose. They said: {n}"),
+                (false, None) => "The person skipped the question. Use your judgement, or stop if you can't.".to_owned(),
+            };
+            (ToolStatus::Denied, text)
+        }
+        Some(_) => (ToolStatus::Denied, "The person skipped the question.".to_owned()),
+        None => (ToolStatus::Cancelled, "Cancelled.".to_owned()),
+    };
+    send_permission_deny(proc, req_id, &refusal.1);
+    handled_output_tools.insert(id.as_str().to_owned());
+    out.send(Event::ToolOutput {
+        id,
+        output: ToolOutput { status: refusal.0, text: refusal.1, exit_code: None, truncated: false, image: None },
+    });
 }
 
 fn send_permission_allow(proc: &mut ClaudeProcess, req_id: &str, original_input: &Value) {
@@ -1749,6 +1915,22 @@ impl LiveClaudeUsage {
     }
 }
 
+/// What two of Claude's replies in one turn cost together.
+fn add_usage(a: Usage, b: Usage) -> Usage {
+    Usage {
+        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+        cached_tokens: a.cached_tokens + b.cached_tokens,
+        cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
+        completion_tokens: a.completion_tokens + b.completion_tokens,
+        max_prompt_tokens: a.max_prompt_tokens.max(b.max_prompt_tokens),
+        context_window: b.context_window.or(a.context_window),
+        requests: a.requests + b.requests,
+        // Counted over the whole turn already.
+        tool_calls: a.tool_calls.max(b.tool_calls),
+        llm_seconds: a.llm_seconds + b.llm_seconds,
+    }
+}
+
 fn parse_claude_usage(u: &Value, result_msg: &Value, tool_calls: u32, observed_max_prompt: Tokens) -> Usage {
     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
     let input = n("input_tokens");
@@ -1881,6 +2063,38 @@ while IFS= read -r line; do
       ;;
     *'"type":"user"'*)
       case "$line" in
+        *'ASK_ME'*)
+          printf '%s\n' '{{"type":"assistant","message":{{"id":"m1","content":[{{"type":"tool_use","id":"toolu_q","name":"AskUserQuestion","input":{{}}}}]}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"control_request","request_id":"q_1","request":{{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{{"questions":[{{"question":"Tea or coffee?","header":"Drink","multiSelect":false,"options":[{{"label":"Tea","description":"Hot"}},{{"label":"Coffee"}}]}}]}},"tool_use_id":"toolu_q","requires_user_interaction":true}}}}'
+          IFS= read -r reply
+          printf '%s\n' "$reply" >> "{log}"
+          printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu_q","content":"Answered"}}]}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","result":"Thanks","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+          ;;
+        *'PLAN_IT'*)
+          printf '%s\n' '{{"type":"control_request","request_id":"p_1","request":{{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{{"plan":"1. Do it"}},"tool_use_id":"toolu_p"}}}}'
+          IFS= read -r reply
+          printf '%s\n' "$reply" >> "{log}"
+          printf '%s\n' '{{"type":"system","subtype":"status","status":null,"permissionMode":"default"}}'
+          printf '%s\n' '{{"type":"control_request","request_id":"p_2","request":{{"subtype":"can_use_tool","tool_name":"Write","input":{{"file_path":"/tmp/x","content":"x"}},"tool_use_id":"toolu_w"}}}}'
+          IFS= read -r reply
+          printf '%s\n' "$reply" >> "{log}"
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","result":"Did it","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+          ;;
+        *'IN_BACKGROUND'*)
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m1","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"assistant","message":{{"id":"m1","model":"claude-opus-5-5","content":[{{"type":"tool_use","id":"toolu_a","name":"Agent","input":{{"description":"Review the parser","prompt":"p","run_in_background":true}}}}]}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"toolu_a","description":"Review the parser","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent"}}'
+          printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu_a","content":"Async agent launched successfully."}}]}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Launched."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":10,"output_tokens":1}}}}'
+          printf '%s\n' '{{"type":"assistant","message":{{"id":"c1","model":"claude-haiku-5-5","content":[{{"type":"text","text":"CHILD TEXT"}},{{"type":"tool_use","id":"toolu_c","name":"Bash","input":{{"command":"ls","description":"List files"}}}}]}},"parent_tool_use_id":"toolu_a"}}'
+          printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu_c","content":"a b"}}]}},"parent_tool_use_id":"toolu_a"}}'
+          printf '%s\n' '{{"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"toolu_a","status":"completed","summary":"The parser is fine."}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m2","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"It finished."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":20,"output_tokens":2}}}}'
+          ;;
         *'"OVERAGE"'*)
           printf '%s\n' '{{"type":"system","subtype":"init","session_id":"cc-sess-42","model":"claude-haiku-5-5"}}'
           printf '%s\n' '{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed","isUsingOverage":true}}}}'
@@ -1930,6 +2144,108 @@ done
         bin
     }
 
+    /// Run one turn against the mock, answering what asks with `decide`.
+    /// Returns its events and what was written to Claude.
+    fn mock_turn(name: &str, prompt: &str, act: bool, decide: impl Fn(&ToolCall) -> Decision) -> (Vec<Event>, String) {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("tasuke-agent-claude-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = make_mock_claude(&root);
+        let prev = std::env::var_os("TASUKE_CLAUDE_BIN");
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_CLAUDE_BIN", &bin) };
+        let mut opts = Options::new("", "claude-opus-5-5");
+        opts.data_dir = DataDir::new(root.join("data"));
+        opts.provider = Some(tasuke_models::CloudProvider::Anthropic);
+        opts.claude_cli_override = Some(true);
+        opts.act = act;
+        opts.set_permission_mode(if act { PermissionMode::Bypass } else { PermissionMode::Manual });
+        let session = Session::create(&opts.data_dir).unwrap();
+        let handle = Agent::start(&session, prompt, opts);
+        let mut events = Vec::new();
+        for ev in handle.events() {
+            if let Event::ToolCall { id, needs, call } = &ev
+                && needs.asks()
+            {
+                handle.decide(id, decide(call));
+            }
+            events.push(ev);
+        }
+        handle.join();
+        shutdown_warm_claude();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("TASUKE_CLAUDE_BIN", v) },
+            None => unsafe { std::env::remove_var("TASUKE_CLAUDE_BIN") },
+        }
+        let seen = fs::read_to_string(root.join("claude-seen.jsonl")).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        (events, seen)
+    }
+
+    #[test]
+    fn a_question_is_the_persons_even_in_bypass_and_their_answer_reaches_claude() {
+        let (events, seen) = mock_turn("question", "ASK_ME", true, |call| {
+            let ToolCall::AskUser { questions } = call else { panic!("{call:?}") };
+            assert_eq!((questions[0].header.as_str(), questions[0].options.len()), ("Drink", 2));
+            Decision::Answer { answers: [("Tea or coffee?".to_owned(), "Tea".to_owned())].into() }
+        });
+        assert!(seen.contains(r#""answers":{"Tea or coffee?":"Tea"}"#), "{seen}");
+        assert!(events.iter().any(|e| matches!(e, Event::ToolOutput { output, .. } if output.text == "Answered")));
+
+        let (events, seen) = mock_turn("skipped", "ASK_ME", false, |_| Decision::Deny { note: Some("neither".into()) });
+        assert!(seen.contains(r#""behavior":"deny""#) && seen.contains("They said: neither"), "{seen}");
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolOutput { .. })).count(), 1);
+    }
+
+    #[test]
+    fn approving_a_plan_lets_the_turn_act_but_still_asks() {
+        let (events, seen) = mock_turn("plan", "PLAN_IT", false, |_| Decision::Allow);
+        let asked: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolCall { call, needs, .. } if needs.asks() => Some(call.tool_name()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, ["review_plan", "acp_tool"], "{events:?}");
+        assert_eq!(seen.matches(r#""behavior":"allow""#).count(), 2, "{seen}");
+
+        let (events, seen) = mock_turn("no-plan", "PLAN_IT", false, |_| Decision::Deny { note: Some("smaller".into()) });
+        assert!(seen.contains("wants the plan changed: smaller"), "{seen}");
+        let refused = |e: &Event| matches!(e, Event::ToolCall { needs: Approval::Refused { .. }, .. });
+        assert!(events.iter().any(refused), "Act stays off: {events:?}");
+    }
+
+    #[test]
+    fn a_background_agent_is_followed_and_the_turn_lasts_until_claude_has_heard_from_it() {
+        let (events, _) = mock_turn("background", "IN_BACKGROUND", true, |c| panic!("{c:?}"));
+        let agents: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Subagent { agent: a } => Some((a.status, a.activity.as_str(), a.model.as_deref())),
+                _ => None,
+            })
+            .collect();
+        use crate::event::SubagentStatus::{Done, Running};
+        assert_eq!(
+            agents,
+            [
+                (Running, "", None),
+                (Running, "Bash: List files", Some("claude-haiku-5-5")),
+                (Done, "The parser is fine.", Some("claude-haiku-5-5")),
+            ]
+        );
+        let text: String =
+            events.iter().filter_map(|e| if let Event::TextDelta { text } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(text, "Launched.\n\nIt finished.", "nothing the agent said is Claude's");
+        let calls = events.iter().filter(|e| matches!(e, Event::ToolCall { .. })).count();
+        assert_eq!(calls, 1, "the agent's own calls aren't the conversation's");
+        let Some(Event::TurnFinished { reason, usage, resolved_model, .. }) = events.last() else { panic!() };
+        assert_eq!((*reason, usage.prompt_tokens.0), (FinishReason::Answered, 30));
+        assert_eq!(resolved_model.as_deref(), Some("claude-opus-5-5"), "not the agent's model");
+    }
+
     #[test]
     fn claude_turn_streams_handles_permission_allow_dedups_text_and_saves_session() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1943,6 +2259,8 @@ done
         unsafe {
             std::env::set_var("TASUKE_CLAUDE_BIN", &bin);
             std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-api03-must-strip");
+            // Set when the tests themselves are run by Claude Code.
+            std::env::remove_var("CLAUDE_CODE_ENTRYPOINT");
         }
 
         let data_dir = DataDir::new(root.join("data"));

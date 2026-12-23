@@ -48,6 +48,8 @@ impl Out<'_> {
         match (&mut self.pending, &event) {
             (Some(Event::TextDelta { text: a }), Event::TextDelta { text: b }) => a.push_str(b),
             (Some(Event::ReasoningDelta { text: a }), Event::ReasoningDelta { text: b }) => a.push_str(b),
+            // Not in the middle of what's being said: that would record it as two answers.
+            (_, Event::Subagent { .. }) => self.record(&Record::Event { turn: self.turn, event }),
             _ => {
                 self.flush();
                 if matches!(event, Event::TextDelta { .. } | Event::ReasoningDelta { .. }) {
@@ -738,6 +740,12 @@ impl<'a> Loop<'a> {
                                     let for_model = tools::outcome_for_model(&output);
                                     (output, for_model)
                                 }
+                                Some(Decision::Answer { .. }) => {
+                                    let note = Some("not a question".to_owned());
+                                    let _ = fleet.approve_tool(&machine, &approval_id, Decision::Deny { note });
+                                    let text = "This wasn't a question.";
+                                    (ToolOutput::with_status(ToolStatus::Denied, text), text.to_owned())
+                                }
                                 Some(Decision::Deny { note }) => {
                                     let _ = fleet.approve_tool(
                                         &machine,
@@ -787,6 +795,10 @@ impl<'a> Loop<'a> {
                             }
                             Some((ToolOutput::with_status(ToolStatus::Denied, text.clone()), text))
                         }
+                        Some(Decision::Answer { .. }) => {
+                            let text = "This wasn't a question.";
+                            Some((ToolOutput::with_status(ToolStatus::Denied, text), text.into()))
+                        }
                         Some(Decision::Allow) => {
                             if call.is_desktop_action() {
                                 desktop_asked = true;
@@ -803,7 +815,11 @@ impl<'a> Loop<'a> {
                     Some((output, for_model)) => (output, for_model, None),
                     None => {
                         out.send(Event::ToolStarted { id: c.id.clone() });
-                        let r = tools::execute(&call, o, &mut self.desktop, self.ctl.cancel_flag(), needs.asks());
+                        let r = if matches!(call, ToolCall::DelegateTask { .. }) {
+                            self.delegate(&c.id, &call, o, out)
+                        } else {
+                            tools::execute(&call, o, &mut self.desktop, self.ctl.cancel_flag(), needs.asks())
+                        };
                         if r.memory_changed {
                             out.send(Event::MemoryChanged);
                         }
@@ -1025,6 +1041,30 @@ impl<'a> Loop<'a> {
             level: Level::Info,
             text: "Summarized the earlier part of this conversation to make room.".into(),
         });
+    }
+}
+
+impl Loop<'_> {
+    /// Run a delegated task on a thread of its own, passing on what its agent does.
+    fn delegate(&self, id: &CallId, call: &ToolCall, o: &Options, out: &mut Out<'_>) -> tools::Outcome {
+        let mut watch = o.session.as_ref().map(|s| crate::subagents::Watch::new(&o.data_dir, s));
+        if let (Some(w), ToolCall::DelegateTask { target, task, .. }) = (&mut watch, call) {
+            w.call(id, target, task);
+        }
+        let cancel = self.ctl.cancel_flag();
+        std::thread::scope(|s| {
+            let child = s.spawn(|| crate::delegate::execute_call(o, call, cancel));
+            while !child.is_finished() {
+                for agent in watch.as_mut().map(crate::subagents::Watch::poll).unwrap_or_default() {
+                    out.send(Event::Subagent { agent });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            for agent in watch.as_mut().map(|w| w.returned(id)).unwrap_or_default() {
+                out.send(Event::Subagent { agent });
+            }
+            child.join().unwrap_or_else(|_| tools::Outcome::text(ToolOutput::failed("The delegated task crashed.")))
+        })
     }
 }
 
@@ -1848,7 +1888,7 @@ mod tests {
                     .push((machine.to_owned(), approval_id.to_owned(), decision.clone()));
                 Ok(match decision {
                     Decision::Allow => ToolOutput::done("applied on target"),
-                    Decision::Deny { .. } => ToolOutput::with_status(ToolStatus::Denied, "denied"),
+                    _ => ToolOutput::with_status(ToolStatus::Denied, "denied"),
                 })
             }
 

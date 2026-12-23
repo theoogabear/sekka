@@ -170,6 +170,15 @@ impl Control {
         }
     }
 
+    /// The person approved a plan: let the rest of the turn act, asking before
+    /// each change, unless they already chose a mode that acts.
+    pub(crate) fn act_on_plan(&self) {
+        let mut mode = self.shared.command_mode.lock().unwrap_or_else(|e| e.into_inner());
+        if mode.is_none_or(|(act, _)| !act) {
+            *mode = Some((true, tasuke_models::PermissionMode::Manual));
+        }
+    }
+
     pub(crate) fn send(&self, event: Event) {
         let _ = self.tx.send(event);
         self.wake();

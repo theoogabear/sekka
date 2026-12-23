@@ -22,7 +22,7 @@ use tasuke_models::{
 };
 
 use crate::agent::Agent;
-use crate::event::{Decision, Event, FinishReason, ToolOutput, ToolStatus};
+use crate::event::{Decision, Event, FinishReason, SubagentStatus, ToolCall, ToolOutput, ToolStatus};
 use crate::options::{Coords, DEFAULT_PORT, Options, home_dir};
 use crate::session::Session;
 use crate::tools::Outcome;
@@ -344,12 +344,32 @@ impl WorktreeGuard {
     }
 }
 
+/// Run a [`ToolCall::DelegateTask`].
+pub(crate) fn execute_call(o: &Options, call: &ToolCall, cancel: &AtomicBool) -> Outcome {
+    let ToolCall::DelegateTask { target, task, title, role, act, effort, isolation, timeout_seconds } = call else {
+        return Outcome::text(ToolOutput::failed("not a delegated task"));
+    };
+    execute_delegate_task(
+        o,
+        target,
+        task,
+        title.as_deref(),
+        role.as_deref(),
+        *act,
+        effort.as_deref(),
+        isolation,
+        *timeout_seconds,
+        cancel,
+    )
+}
+
 /// Run an isolated delegated subtask on another local or cloud model.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_delegate_task(
     o: &Options,
     target: &str,
     task: &str,
+    title: Option<&str>,
     role: Option<&str>,
     act: bool,
     effort: Option<&str>,
@@ -567,6 +587,20 @@ pub(crate) fn execute_delegate_task(
         "You are running as a delegated Tasuke subagent. Complete the task directly and return a concise, factual report. Do not spawn further subagents.\n{role_line}{mode_line}\n\nTask:\n{task}"
     );
 
+    let child_model = match &target_kind {
+        DelegationTarget::Cloud(p, id) => (Some(*p), id.clone()),
+        DelegationTarget::Local(id) | DelegationTarget::Peer { model: id, .. } => (None, id.clone()),
+    };
+    let mut reporter = crate::subagents::Reporter::start(
+        &o.data_dir,
+        o.session.as_ref(),
+        child_session.id().as_str(),
+        target,
+        task,
+        title,
+        child_model,
+    );
+
     let handle = Agent::start(&child_session, &child_prompt, child_opts);
     let rx = handle.events();
 
@@ -598,6 +632,7 @@ pub(crate) fn execute_delegate_task(
                             },
                         );
                     } else {
+                        reporter.activity(&call.summary());
                         pending_actions.insert(id.as_str().to_owned(), call.summary());
                     }
                 }
@@ -624,6 +659,14 @@ pub(crate) fn execute_delegate_task(
         }
     }
     handle.join();
+
+    let outcome = match finish_reason {
+        FinishReason::Answered => SubagentStatus::Done,
+        FinishReason::Cancelled => SubagentStatus::Stopped,
+        _ => SubagentStatus::Failed,
+    };
+    let last_word = if reply.trim().is_empty() { errors.join("; ") } else { reply.clone() };
+    reporter.finish(outcome, &last_word, resolved_model.as_deref());
 
     let worktree_note = worktree.map(WorktreeGuard::finish);
     let display_target = match (&target_kind, resolved_model.as_deref()) {
@@ -795,6 +838,7 @@ done
             &parent,
             "anthropic/claude-haiku-5-5",
             "Edit file",
+            None,
             Some("implementation"),
             true,
             None,
@@ -810,6 +854,7 @@ done
             &parent,
             "anthropic/claude-haiku-5-5",
             "Inspect",
+            None,
             Some("research"),
             false,
             None,
@@ -825,6 +870,7 @@ done
             &parent,
             "anthropic/claude-haiku-5-5",
             "Check status",
+            None,
             Some("review"),
             false,
             Some("low"),

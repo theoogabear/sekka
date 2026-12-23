@@ -1692,6 +1692,7 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                 st.pending_tools.remove(&approval_id).expect("checked above")
             };
             match decision {
+                Decision::Answer { .. } => Response::err("this tool asks for a yes or a no"),
                 Decision::Deny { note } => {
                     let mut text = "The person chose not to run this.".to_owned();
                     if let Some(n) = note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {

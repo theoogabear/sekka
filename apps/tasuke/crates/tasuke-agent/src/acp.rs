@@ -40,6 +40,8 @@ const REAPER_MAX_SLEEP: Duration = Duration::from_secs(5);
 const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct AcpOut<'a> {
+    /// The `delegate_task` calls under way in `tasuke mcp-serve`.
+    agents: crate::subagents::Watch,
     ctl: &'a Control,
     writer: Option<Writer>,
     turn: TurnNumber,
@@ -50,10 +52,17 @@ struct AcpOut<'a> {
 
 impl AcpOut<'_> {
     fn send(&mut self, event: Event) {
+        if let Event::ToolOutput { id, .. } = &event {
+            for agent in self.agents.returned(id) {
+                self.send(Event::Subagent { agent });
+            }
+        }
         self.ctl.send(event.clone());
         match (&mut self.pending, &event) {
             (Some(Event::TextDelta { text: a }), Event::TextDelta { text: b }) => a.push_str(b),
             (Some(Event::ReasoningDelta { text: a }), Event::ReasoningDelta { text: b }) => a.push_str(b),
+            // Not in the middle of what's being said: that would record it as two answers.
+            (_, Event::Subagent { .. }) => self.record(&Record::Event { turn: self.turn, event }),
             _ => {
                 self.flush();
                 if matches!(event, Event::TextDelta { .. } | Event::ReasoningDelta { .. }) {
@@ -62,6 +71,12 @@ impl AcpOut<'_> {
                     self.record(&Record::Event { turn: self.turn, event });
                 }
             }
+        }
+    }
+
+    fn poll_agents(&mut self) {
+        for agent in self.agents.poll() {
+            self.send(Event::Subagent { agent });
         }
     }
 
@@ -540,7 +555,8 @@ pub(crate) fn run(
             None
         }
     };
-    let mut out = AcpOut { ctl, writer, turn, pending: None, resolved_model: None, lock };
+    let agents = crate::subagents::Watch::new(&options.data_dir, session.id());
+    let mut out = AcpOut { ctl, agents, writer, turn, pending: None, resolved_model: None, lock };
     let attachments = crate::session::stage_attachments(&session.files_dir(), turn, &options.attachments);
     let mut options = options;
     options.attachments = attachments.clone();
@@ -997,6 +1013,7 @@ fn run_attempt(
     let wall_deadline = options.time_limit.and_then(|limit| Instant::now().checked_add(limit));
 
     let reason = loop {
+        out.poll_agents();
         if ctl.cancelled() && cancel_deadline.is_none() {
             cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
             send_session_cancel(&mut proc, &acp_sid);
@@ -1525,6 +1542,7 @@ fn handle_session_update(
                 let raw_input = update.get("rawInput").or_else(|| update.get("raw_input"));
                 let (title, detail, read_only) = classify_acp_tool(raw_title, &tkind, raw_input, &home_dir());
                 let id = CallId::new(tid);
+                out.agents.call_with(&id, raw_input);
                 out.send(Event::ToolCall {
                     id: id.clone(),
                     call: ToolCall::AcpTool { title, kind: tkind, detail, read_only },
@@ -1678,6 +1696,7 @@ fn handle_permission_request(
     let reject_id = find_opt(&["reject_once", "reject_always"]);
 
     let call_id = CallId::new(tid.clone());
+    out.agents.call_with(&call_id, raw_input);
     announced_tools.insert(tid);
 
     let mut options = std::borrow::Cow::Borrowed(options);
