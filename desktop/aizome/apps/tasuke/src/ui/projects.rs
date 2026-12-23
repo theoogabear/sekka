@@ -11,7 +11,7 @@ use super::models::tag;
 use super::{note, page, panel, para};
 use crate::app::{
     ImportSourceChoice, Msg, Page, PickFolderTarget, ProjectItem, ProjectPathItem, ProjectPickerState,
-    ProjectPickerTarget, T3ImportProject, T3ImportThreads, Tasuke,
+    ProjectPickerTarget, SidebarProjectFilter, T3ImportProject, T3ImportThreads, Tasuke,
 };
 
 /// The button that asks for a folder, and what it says meanwhile.
@@ -452,39 +452,60 @@ fn t3_import_panel(app: &Tasuke) -> Element<Msg> {
 
 fn editor(app: &Tasuke) -> Element<Msg> {
     let editing = app.project_editing_id.is_some();
-    let many = app.project_draft_folders.len() > 1;
-    let mut folders: Vec<Element<Msg>> = app
-        .project_draft_folders
+    let root_folder = app.project_draft_folders.first();
+    let tracked_folders = app.project_draft_folders.get(1..).unwrap_or(&[]);
+
+    let mut root_rows: Vec<Element<Msg>> = Vec::new();
+    if let Some(f) = root_folder {
+        let end = vec![
+            pick(app, "Change…", PickFolderTarget::DraftRoot)
+                .plain()
+                .compact()
+                .id("project-draft-change-root")
+                .into(),
+            icon_button(Icon::X).on_press(Msg::ProjectDraftRemoveFolder(0)).tooltip("Take it out").into(),
+        ];
+        root_rows.push(folder_line(f, true, false, end));
+        if let Some(p) = app.projects.iter().find(|p| {
+            app.project_editing_id.as_deref() != Some(&p.id) && p.paths.iter().any(|e| e.path == f.path)
+        }) {
+            let words = format!("{} is already in {}.", shorten_home(&f.path), p.name);
+            root_rows.push(container(note(Icon::TriangleAlert, Role::Warning, words)).padding([4.0, 0.0]).into());
+        }
+    } else {
+        root_rows.push(pick(app, "Choose workspace root…", PickFolderTarget::DraftRoot).compact().id("project-draft-pick-root").into());
+    }
+
+    let mut tracked_rows: Vec<Element<Msg>> = tracked_folders
         .iter()
         .enumerate()
-        .map(|(i, f)| {
-            let mut end: Vec<Element<Msg>> = Vec::new();
-            if many && i > 0 {
-                end.push(
-                    button("Put first")
-                        .plain()
-                        .compact()
-                        .on_press(Msg::ProjectDraftMakePrimary(i))
-                        .tooltip("Commands run in the first folder")
-                        .into(),
-                );
-            }
-            end.push(icon_button(Icon::X).on_press(Msg::ProjectDraftRemoveFolder(i)).tooltip("Take it out").into());
-            folder_line(f, many && i == 0, end)
+        .map(|(offset, f)| {
+            let idx = offset + 1;
+            let end = vec![
+                button("Make root")
+                    .plain()
+                    .compact()
+                    .on_press(Msg::ProjectDraftMakePrimary(idx))
+                    .tooltip("Make this the workspace root where commands run")
+                    .into(),
+                icon_button(Icon::X).on_press(Msg::ProjectDraftRemoveFolder(idx)).tooltip("Take it out").into(),
+            ];
+            folder_line(f, false, true, end)
         })
         .collect();
-    for f in &app.project_draft_folders {
-        let owner = app
-            .projects
-            .iter()
-            .find(|p| app.project_editing_id.as_deref() != Some(&p.id) && p.paths.iter().any(|e| e.path == f.path));
-        if let Some(p) = owner {
+    for f in tracked_folders {
+        if let Some(p) = app.projects.iter().find(|p| {
+            app.project_editing_id.as_deref() != Some(&p.id) && p.paths.iter().any(|e| e.path == f.path)
+        }) {
             let words = format!("{} is already in {}.", shorten_home(&f.path), p.name);
-            folders.push(container(note(Icon::TriangleAlert, Role::Warning, words)).padding([4.0, 0.0]).into());
+            tracked_rows.push(container(note(Icon::TriangleAlert, Role::Warning, words)).padding([4.0, 0.0]).into());
         }
     }
-    let add = if folders.is_empty() { "Choose folder…" } else { "Add another…" };
-    folders.push(pick(app, add, PickFolderTarget::Draft).compact().id("project-draft-pick").into());
+    if tracked_rows.is_empty() {
+        tracked_rows.push(text("Readable by this project's chats").size(12.0).role(Role::Text3).into());
+    }
+    tracked_rows.push(pick(app, "Track another folder…", PickFolderTarget::Draft).compact().id("project-draft-pick").into());
+
     let save = button(if editing { "Save" } else { "Create" })
         .primary()
         .enabled(!app.project_draft_name.trim().is_empty())
@@ -511,10 +532,8 @@ fn editor(app: &Tasuke) -> Element<Msg> {
                     .width(Fill)
                     .id("project-desc"),
             ),
-            field(
-                if many { "Folders (commands run in the first)" } else { "Folders" },
-                column_of(folders).spacing(4.0).width(Fill),
-            ),
+            field("Workspace root", column_of(root_rows).spacing(4.0).width(Fill)),
+            field("Tracked folders", column_of(tracked_rows).spacing(4.0).width(Fill)),
             container(
                 row![spacer(), button("Cancel").cancel().on_press(Msg::ProjectCancelEdit).id("project-cancel"), save]
                     .spacing(8.0)
@@ -528,18 +547,28 @@ fn editor(app: &Tasuke) -> Element<Msg> {
 }
 
 /// A folder: where it is, its branch, whether it's gone.
-fn folder_line(f: &ProjectPathItem, first: bool, end: Vec<Element<Msg>>) -> Element<Msg> {
-    let glyph = if f.git_branch.is_some() { Icon::FolderGit } else { Icon::Folder };
+fn folder_line(f: &ProjectPathItem, is_root: bool, is_tracked: bool, end: Vec<Element<Msg>>) -> Element<Msg> {
+    let glyph = if is_tracked {
+        Icon::Folder
+    } else if f.git_branch.is_some() {
+        Icon::FolderGit
+    } else {
+        Icon::Folder
+    };
     let mut line: Vec<Element<Msg>> = vec![
         icon(glyph).size(15.0).role(if f.exists { Role::Text2 } else { Role::Warning }).into(),
-        text(shorten_home(&f.path)).mono().size(12.0).into(),
+        text(shorten_home(&f.path))
+            .mono()
+            .size(12.0)
+            .role(if is_tracked { Role::Text2 } else { Role::Text })
+            .into(),
     ];
     line.extend(f.git_branch.as_deref().map(branch_badge));
     if !f.exists {
-        line.push(tag("Not there now", Role::Warning));
+        line.push(tag(if is_root { "Workspace root missing" } else { "Not there now" }, Role::Warning));
     }
-    if first {
-        line.push(text("commands run here").size(11.5).role(Role::Text3).into());
+    if is_tracked {
+        line.push(tag("Tracked", Role::Text3));
     }
     line.push(spacer().into());
     line.extend(end);
@@ -554,6 +583,9 @@ fn card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
     let talks = app.conversations.iter().filter(|c| c.project.as_deref() == Some(&p.id)).count();
     let notes = app.notes.iter().filter(|n| n.projects.iter().any(|np| np == &p.id)).count();
     let mut about = vec![format!("@{}", p.id)];
+    if p.paths.len() > 1 {
+        about.push(format!("+{} tracked", p.paths.len() - 1));
+    }
     if talks > 0 {
         about.push(counted(talks, "conversation", "conversations"));
     }
@@ -632,13 +664,13 @@ fn card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
                         .into(),
                 );
             }
-            folder_line(f, many && i == 0, end)
+            folder_line(f, i == 0, i > 0, end)
         })
         .collect();
     folders.push(
         pick(
             app,
-            if folders.is_empty() { "Choose a folder…" } else { "Add a folder…" },
+            if folders.is_empty() { "Choose workspace root…" } else { "Track another folder…" },
             PickFolderTarget::Project(p.id.clone()),
         )
         .plain()
@@ -682,6 +714,14 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
             },
         ),
         ProjectPickerTarget::MemoryFilter => ("Show the notes of", app.memory_scope_filter.as_deref()),
+        ProjectPickerTarget::SidebarFilter => (
+            "Show conversations in",
+            match &app.sidebar_project_filter {
+                SidebarProjectFilter::All => None,
+                SidebarProjectFilter::Unassigned => Some("__none__"),
+                SidebarProjectFilter::Project(pid) => Some(pid.as_str()),
+            },
+        ),
     };
     let choices = app.picker_choices(picker);
     let ready = choices.get(picker.highlighted).map(|(k, _)| k.as_str());
@@ -689,7 +729,9 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
     let mut rows: Vec<Element<Msg>> = Vec::new();
     for (key, choice) in choices.iter().filter(|(k, _)| k.starts_with("__")) {
         let (label, about) = match (key.as_str(), picker.target) {
-            ("__none__", _) => ("No project", "Commands run in your home folder"),
+            ("__none__", ProjectPickerTarget::SidebarFilter) => ("No project", "Conversations outside any project"),
+            ("__all__", ProjectPickerTarget::SidebarFilter) => ("All projects", "Every conversation across all projects"),
+            ("__none__", _) => ("No project", "Plain chat, no folders or project context"),
             ("__all__", _) => ("All of them", "Every note, wherever it belongs"),
             (_, ProjectPickerTarget::MemoryFilter) => ("Not in a project", "Notes for everywhere"),
             _ => ("Everywhere", "Every conversation has it"),

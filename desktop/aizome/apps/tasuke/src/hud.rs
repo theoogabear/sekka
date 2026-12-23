@@ -202,6 +202,8 @@ impl HudState {
             }
             DaemonEvent::SessionUpdated { .. }
             | DaemonEvent::SessionProjectChanged { .. }
+            | DaemonEvent::SessionWorktreeChanged { .. }
+            | DaemonEvent::SessionMetaChanged { .. }
             | DaemonEvent::VoiceSessionChanged { .. } => None,
         }
     }

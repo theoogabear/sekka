@@ -711,9 +711,15 @@ fn run_attempt(
     let mcp_key = serde_json::to_string(&mcp_servers).unwrap_or_default();
 
     let model = options.model.trim();
-    let existing_state = session.acp_session_state();
-    let existing_id = existing_state.as_ref().map(|(id, _)| id.clone());
-    let existing_synced = existing_state.as_ref().map(|(_, t)| *t).unwrap_or(TurnNumber(0));
+    let existing_state = session.acp_session_state().filter(|s| {
+        s.project == options.project
+            && match s.cwd.as_deref() {
+                Some(saved_cwd) => saved_cwd == cwd_str,
+                None => session.worktree().is_none(),
+            }
+    });
+    let existing_id = existing_state.as_ref().map(|s| s.session_id.clone());
+    let existing_synced = existing_state.as_ref().map(|s| s.synced_turn).unwrap_or(TurnNumber(0));
     let cached = last_session.as_ref().filter(|ls| {
         Some(ls.session_id.as_str()) == existing_id.as_deref()
             && ls.cwd == cwd_str
@@ -792,6 +798,8 @@ fn run_attempt(
                 out.record(&Record::AcpSession {
                     session_id: sid.to_owned(),
                     synced_turn: None,
+                    cwd: Some(cwd_str.clone()),
+                    project: options.project.clone(),
                     at: Timestamp::now(),
                 });
                 out.resolved_model = acp_model::parse_session_models(&res).1;
@@ -1122,6 +1130,8 @@ fn run_attempt(
         out.record(&Record::AcpSession {
             session_id: acp_sid.clone(),
             synced_turn: Some(out.turn),
+            cwd: Some(cwd_str.clone()),
+            project: options.project.clone(),
             at: Timestamp::now(),
         });
     }
@@ -1429,7 +1439,7 @@ pub(crate) fn build_appended_context(options: &Options, mcp_attached: bool) -> S
         );
     }
     if mcp_attached {
-        let mut note = "Tasuke's local MCP server (`tasuke`) is attached for Tasuke memory, Sekka skills, conversation search, and system usage.".to_owned();
+        let mut note = "Tasuke's local MCP server (`tasuke`) is attached for Tasuke memory, Sekka skills, project/worktree lookup (`list_projects`, `list_worktrees`), conversation search, and system usage.".to_owned();
         if options.fleet.is_some() && options.tools.generic.machines {
             note.push_str(
                 " Fleet tools (`list_machines`, `machine_telemetry`, `machine_run`, `machine_read_file`, `machine_write_file`, `machine_edit_file`, `machine_dispatch`, `machine_session`) are also attached to inspect and act on the person's other Sekka machines.",
@@ -1446,12 +1456,21 @@ pub(crate) fn build_appended_context(options: &Options, mcp_attached: bool) -> S
         if let Some(pid) = options.project.as_deref()
             && let Some(proj) = mem.project(pid)
         {
-            let block = crate::projects::project_context_block(proj);
+            let block = crate::projects::project_context_line(
+                proj,
+                options.working_dir.as_deref(),
+                options.worktree_branch.as_deref(),
+            );
             if !block.trim().is_empty() {
                 sections.push(block);
             }
         }
-        let mblock = mem.prompt_block_for(options.project.as_deref(), options.session.as_ref().map(|s| s.as_str()));
+        let sess = options.session.as_ref().map(|s| s.as_str());
+        let mblock = if options.project.is_some() {
+            mem.prompt_block_for(options.project.as_deref(), sess)
+        } else {
+            mem.prompt_block_for_unassigned(sess)
+        };
         if !mblock.trim().is_empty() {
             sections.push(mblock);
         }

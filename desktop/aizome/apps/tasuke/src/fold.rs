@@ -59,6 +59,8 @@ fn tool_category(t: &Tool) -> WorkCategory {
             | "list_machines"
             | "machine_telemetry"
             | "machine_session"
+            | "list_projects"
+            | "list_worktrees"
             | "list_agents"
             | "pr_failed_logs"
             | "system_usage"

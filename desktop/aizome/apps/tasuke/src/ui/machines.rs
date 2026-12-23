@@ -114,6 +114,9 @@ fn local_banner(app: &Tasuke) -> Element<Msg> {
     if mp.local_remote_enabled && mp.local_share_models {
         bar = bar.push(tag(&format!("Sharing models :{}", mp.local_models_port), Role::Accent));
     }
+    if mp.local_web_enabled {
+        bar = bar.push(tag(&format!("Web UI :{}", mp.local_web_port), Role::Accent));
+    }
     bar = bar.push(spacer());
     if mp.local_remote_enabled {
         let toggle_label = if mp.local_share_models { "Stop sharing" } else { "Share models" };
@@ -126,11 +129,51 @@ fn local_banner(app: &Tasuke) -> Element<Msg> {
                 .id("machines-share-models"),
         );
     }
+    if mp.local_web_enabled {
+        bar = bar.push(
+            button("Pair phone")
+                .icon(Icon::Link)
+                .compact()
+                .on_press(Msg::MachinesCreateWebPairCode)
+                .id("machines-pair-phone"),
+        );
+    }
+    bar = bar.push(
+        button(if mp.local_web_enabled { "Stop web" } else { "Enable web" })
+            .icon(if mp.local_web_enabled { Icon::CircleMinus } else { Icon::Globe })
+            .compact()
+            .on_press(Msg::MachinesSetWebEnabled(!mp.local_web_enabled))
+            .id("machines-toggle-web"),
+    );
     if !checked.is_empty() {
         bar = bar.push(text(checked).size(11.5).role(Role::Text3));
     }
 
     let mut body: Vec<Element<Msg>> = vec![bar.into()];
+    if let Some((code, _exp, urls)) = &mp.web_pair_code {
+        let first_url = urls.first().map(|u| format!("{u}/#pair={code}")).unwrap_or_default();
+        let mut pair_col = column![
+            row![
+                icon(Icon::Link).size(13.0).role(Role::Accent),
+                text("Pair code:").size(12.0).role(Role::Text2),
+                text(code.clone()).mono().size(13.0).weight(700.0).role(Role::Accent),
+            ]
+            .spacing(6.0)
+            .align(Align::Center),
+        ]
+        .spacing(2.0);
+        if !first_url.is_empty() {
+            pair_col = pair_col.push(text(first_url).mono().size(11.0).role(Role::Text3));
+        }
+        body.push(
+            container(pair_col)
+                .padding([7.0, 10.0])
+                .fill(Tone::Sunk)
+                .border(Edge::Line)
+                .width(Fill)
+                .into(),
+        );
+    }
     if let Some(tel) = &mp.local_telemetry {
         body.push(telemetry_section(app, LOCAL_HEALTH_KEY, "local", tel));
     }
@@ -585,25 +628,99 @@ pub(super) fn picker_panel(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         );
     }
 
-    let list = scroll(column_of(rows).spacing(4.0).width(Fill)).height(Shrink).max_height(280.0);
+    let list = scroll(column_of(rows).spacing(4.0).width(Fill)).height(Shrink).max_height(240.0);
+    let mut panel_items: Vec<Element<Msg>> = vec![
+        header.into(),
+        text(summary).size(12.0).role(Role::Text2).wrap().width(Fill).into(),
+        divider().edge(Edge::Line).into(),
+        list.into(),
+    ];
+
+    if let Some(r) = &c.remote
+        && let Some(entry) = app.machines.by_name(&r.machine)
+        && let Some(avail) = &entry.available_models
+    {
+        let mut model_rows: Vec<Element<Msg>> = vec![
+            picker_row(PickerRowSpec {
+                id: "remote-model-default".into(),
+                glyph: Icon::Cpu,
+                icon_role: if r.model.is_none() && r.provider.is_none() { Role::Accent } else { Role::Text3 },
+                name: "Peer default",
+                title_role: Role::Text,
+                badge: None,
+                detail: entry.model.as_deref().unwrap_or("Configured model"),
+                selected: r.model.is_none() && r.provider.is_none(),
+                on_press: Some(Msg::RemoteSelectModel(c.id, None, None)),
+            }),
+        ];
+        for loc in &avail.local {
+            let selected = r.provider.is_none() && r.model.as_deref() == Some(loc.id.as_str());
+            model_rows.push(picker_row(PickerRowSpec {
+                id: format!("remote-model-local-{}", loc.id),
+                glyph: Icon::Cpu,
+                icon_role: if selected { Role::Accent } else { Role::Text2 },
+                name: &loc.name,
+                title_role: Role::Text,
+                badge: loc.loaded.then_some(("Loaded", Role::Success)),
+                detail: &loc.id,
+                selected,
+                on_press: Some(Msg::RemoteSelectModel(c.id, None, Some(loc.id.clone()))),
+            }));
+        }
+        for prov in &avail.cloud {
+            if !prov.connected {
+                continue;
+            }
+            for cm in &prov.models {
+                let selected = r.provider == Some(prov.provider) && r.model.as_deref() == Some(cm.id.as_str());
+                model_rows.push(picker_row(PickerRowSpec {
+                    id: format!("remote-model-{}-{}", prov.provider.as_str(), cm.id),
+                    glyph: Icon::Cloud,
+                    icon_role: if selected { Role::Accent } else { Role::Text2 },
+                    name: &cm.name,
+                    title_role: Role::Text,
+                    badge: Some((&prov.label, Role::Accent)),
+                    detail: &cm.id,
+                    selected,
+                    on_press: Some(Msg::RemoteSelectModel(c.id, Some(prov.provider), Some(cm.id.clone()))),
+                }));
+            }
+        }
+        let cid = c.id;
+        let efforts = [
+            tasuke_models::ThinkingEffort::Off,
+            tasuke_models::ThinkingEffort::Low,
+            tasuke_models::ThinkingEffort::Medium,
+            tasuke_models::ThinkingEffort::High,
+            tasuke_models::ThinkingEffort::XHigh,
+        ];
+        let eff_idx = r.effort.and_then(|e| efforts.iter().position(|x| *x == e));
+        panel_items.push(divider().edge(Edge::Line).into());
+        panel_items.push(text(format!("Model on {}", r.machine)).size(12.0).weight(600.0).role(Role::Text2).into());
+        panel_items.push(
+            scroll(column_of(model_rows).spacing(3.0).width(Fill))
+                .height(Shrink)
+                .max_height(150.0)
+                .into(),
+        );
+        panel_items.push(
+            segmented(["Off", "Low", "Med", "High", "Max"], eff_idx)
+                .on_select(move |i| Msg::RemoteSelectEffort(cid, Some(efforts[i])))
+                .id("remote-effort")
+                .into(),
+        );
+    }
+
     let footer = button("Manage machines…")
         .icon(Icon::Server)
         .toolbar()
         .on_press(Msg::Show(Page::Machines))
         .width(Fill)
         .id("composer-machines-manage");
+    panel_items.push(divider().edge(Edge::Line).into());
+    panel_items.push(footer.into());
 
-    column![
-        header,
-        text(summary).size(12.0).role(Role::Text2).wrap().width(Fill),
-        divider().edge(Edge::Line),
-        list,
-        divider().edge(Edge::Line),
-        footer,
-    ]
-    .spacing(8.0)
-    .width(Fill)
-    .into()
+    column_of(panel_items).spacing(8.0).width(Fill).into()
 }
 
 struct PickerRowSpec<'a> {

@@ -400,6 +400,20 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    /// Discover configured Tasuke projects, workspace roots, and tracked folders (read-only).
+    ListProjects {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default = "default_projects_limit")]
+        limit: u32,
+    },
+    /// Inspect git worktrees for a project or current working repository (read-only).
+    ListWorktrees {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default = "default_include_clean")]
+        include_clean: bool,
+    },
     /// Discover connected local and cloud models available for local delegation.
     ListAgents,
     /// Delegate an isolated subtask to another connected local or cloud model.
@@ -480,6 +494,8 @@ impl ToolCall {
             ToolCall::MachineEditFile { .. } => "machine_edit_file",
             ToolCall::MachineDispatch { .. } => "machine_dispatch",
             ToolCall::MachineSession { .. } => "machine_session",
+            ToolCall::ListProjects { .. } => "list_projects",
+            ToolCall::ListWorktrees { .. } => "list_worktrees",
             ToolCall::ListAgents => "list_agents",
             ToolCall::DelegateTask { .. } => "delegate_task",
             ToolCall::PrFailedLogs { .. } => "pr_failed_logs",
@@ -573,6 +589,10 @@ impl ToolCall {
             ToolCall::MachineSession { machine, session_id: Some(sid) } => {
                 format!("[{machine}] Read session {}", first_line(sid))
             }
+            ToolCall::ListProjects { query: None, .. } => "List configured projects".into(),
+            ToolCall::ListProjects { query: Some(q), .. } => format!("List projects matching \"{}\"", first_line(q)),
+            ToolCall::ListWorktrees { project: None, .. } => "List git worktrees".into(),
+            ToolCall::ListWorktrees { project: Some(p), .. } => format!("List git worktrees for {}", first_line(p)),
             ToolCall::ListAgents => "List available models for delegation".into(),
             ToolCall::DelegateTask { target, task, .. } => {
                 format!("Delegate to {target}: {}", first_line(task))
@@ -603,6 +623,14 @@ impl ToolCall {
 
 fn default_recall_limit() -> u32 {
     8
+}
+
+fn default_projects_limit() -> u32 {
+    20
+}
+
+fn default_include_clean() -> bool {
+    true
 }
 
 fn default_dispatch_wait() -> u32 {

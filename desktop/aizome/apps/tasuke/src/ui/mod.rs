@@ -19,7 +19,7 @@ mod memory;
 mod model_picker;
 mod models;
 mod permissions;
-mod projects;
+pub(crate) mod projects;
 mod prompt;
 mod rows;
 mod search;
@@ -76,6 +76,8 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         layers.push(search::palette_overlay(app, palette));
     } else if let Some(picker) = &app.project_picker {
         layers.push(projects::picker_overlay(app, picker));
+    } else if let Some(pop) = &app.worktree_popover {
+        layers.push(conversation::worktree_popover_overlay(app, pop));
     } else if let Some(panel) = &app.composer_panel {
         let (body, align_end, max_w, fixed_w) = match panel {
             ComposerPanel::Models(picker) => (Some(model_picker::panel(app, picker)), false, Some(540.0), None),
@@ -281,6 +283,9 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
             .width(Fill)
             .into(),
         );
+    }
+    if let Some(filter_bar) = sidebar::project_filter_bar(app) {
+        upper.push(filter_bar);
     }
     upper.push(list);
     if let Some(d) = &app.models.download {

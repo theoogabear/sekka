@@ -10,8 +10,8 @@ use std::time::Duration;
 use tasuke_agent::{CallId, CaptureTarget, Decision, PreflightInfo, SessionId};
 
 use crate::protocol::{
-    DaemonEvent, DaemonStatus, MAX_LINE_BYTES, RemoteToolResult, Request, Response, ResponseData, SessionSummary,
-    TranscriptEntry, TurnOverrides, TurnSource, WireRequest,
+    AvailableModels, DaemonEvent, DaemonStatus, MAX_LINE_BYTES, RemoteToolResult, Request, Response, ResponseData,
+    SessionSummary, TranscriptEntry, TurnOverrides, TurnSource, WebDeviceSummary, WireRequest,
 };
 use crate::server::default_socket_path;
 use crate::stream::Stream;
@@ -117,6 +117,13 @@ impl DaemonClient {
         }
     }
 
+    pub fn list_models(&self) -> io::Result<AvailableModels> {
+        match self.exchange(Request::ListModels)? {
+            ResponseData::Models(models) => Ok(models),
+            other => Err(unexpected("models", other)),
+        }
+    }
+
     pub fn create_session(&self) -> io::Result<SessionId> {
         match self.exchange(Request::CreateSession)? {
             ResponseData::SessionCreated { session_id } => Ok(session_id),
@@ -128,6 +135,82 @@ impl DaemonClient {
         match self.exchange(Request::GetTranscript { session_id })? {
             ResponseData::Transcript { entries, .. } => Ok(entries),
             other => Err(unexpected("transcript", other)),
+        }
+    }
+
+    pub fn rename_session(&self, session_id: SessionId, title: impl Into<String>) -> io::Result<()> {
+        match self.exchange(Request::RenameSession { session_id, title: title.into() })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn set_session_pinned(&self, session_id: SessionId, pinned: bool) -> io::Result<()> {
+        match self.exchange(Request::SetSessionPinned { session_id, pinned })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn set_session_completed(&self, session_id: SessionId, completed: bool) -> io::Result<()> {
+        match self.exchange(Request::SetSessionCompleted { session_id, completed })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn upload_attachment(
+        &self,
+        session_id: SessionId,
+        name: impl Into<String>,
+        mime: impl Into<String>,
+        data_b64: impl Into<String>,
+    ) -> io::Result<tasuke_agent::Attachment> {
+        let client = self.clone().with_timeout(self.timeout.max(Duration::from_secs(30)));
+        match client.exchange(Request::UploadAttachment {
+            session_id,
+            name: name.into(),
+            mime: mime.into(),
+            data_b64: data_b64.into(),
+        })? {
+            ResponseData::AttachmentUploaded(att) => Ok(att),
+            other => Err(unexpected("attachment_uploaded", other)),
+        }
+    }
+
+    pub fn read_attachment(
+        &self,
+        session_id: SessionId,
+        filename: impl Into<String>,
+    ) -> io::Result<(String, String, String)> {
+        let client = self.clone().with_timeout(self.timeout.max(Duration::from_secs(30)));
+        match client.exchange(Request::ReadAttachment { session_id, filename: filename.into() })? {
+            ResponseData::AttachmentData { name, mime, data_b64 } => Ok((name, mime, data_b64)),
+            other => Err(unexpected("attachment_data", other)),
+        }
+    }
+
+    pub fn create_web_pair_code(
+        &self,
+        ttl_seconds: Option<u64>,
+    ) -> io::Result<(String, tasuke_agent::Timestamp, Vec<String>)> {
+        match self.exchange(Request::CreateWebPairCode { ttl_seconds })? {
+            ResponseData::WebPairCode { code, expires_at, urls } => Ok((code, expires_at, urls)),
+            other => Err(unexpected("web_pair_code", other)),
+        }
+    }
+
+    pub fn list_web_devices(&self) -> io::Result<Vec<WebDeviceSummary>> {
+        match self.exchange(Request::ListWebDevices)? {
+            ResponseData::WebDevices { devices } => Ok(devices),
+            other => Err(unexpected("web_devices", other)),
+        }
+    }
+
+    pub fn revoke_web_device(&self, device_id: impl Into<String>) -> io::Result<()> {
+        match self.exchange(Request::RevokeWebDevice { device_id: device_id.into() })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
         }
     }
 
@@ -239,6 +322,17 @@ impl DaemonClient {
 
     pub fn set_session_project(&self, session_id: SessionId, project_id: Option<String>) -> io::Result<()> {
         match self.exchange(Request::SetSessionProject { session_id, project_id })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn set_session_worktree(
+        &self,
+        session_id: SessionId,
+        worktree: Option<tasuke_agent::SessionWorktree>,
+    ) -> io::Result<()> {
+        match self.exchange(Request::SetSessionWorktree { session_id, worktree })? {
             ResponseData::Accepted => Ok(()),
             other => Err(unexpected("accepted", other)),
         }

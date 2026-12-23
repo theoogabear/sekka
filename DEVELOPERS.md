@@ -3605,6 +3605,11 @@ machines across the tailnet (`crates/tasuke-daemon/src/remote.rs`):
 [remote]
 enabled = true          # off unless set
 # port = 8739           # the default
+# allow_bypass = true   # keep Bypass on remote interactive turns (default true)
+# web_enabled = false   # embedded mobile/web gateway + SSE hub
+# web_port = 8740       # the default
+# web_require_pairing = true   # require one-time paired browser cookie (default true)
+# web_bind_loopback = false    # bind 127.0.0.1:<web_port> for `tailscale serve` HTTPS
 # allow = ["someone@example.com"]  # tailnet logins; default: this machine's owner
 # tailscale = "/path/to/tailscale" # default: PATH, then /run/current-system/sw/bin
 ```
@@ -3616,18 +3621,39 @@ enabled = true          # off unless set
   (cached for a minute). Tagged devices, logins not on the allow list,
   and connections from this machine's own tailnet addresses (another
   local user would look like the owner there) are refused.
-- **What they may ask.** Status, conversations and transcripts, starting
-  and cancelling chat turns, approvals, projects and the event stream.
-  Voice, screen capture, alerts, settings reloads and shutdown stay local.
+- **What they may ask.** Status, conversations and transcripts, models
+  (`ListModels`), renaming/pinning/completing sessions, uploading/reading
+  session-scoped attachments (10 MiB max, verified inside `session.files_dir()`),
+  starting and cancelling chat turns (with `model`, `provider`, and
+  `thinking_effort` overrides), approvals, projects and the event stream.
+  Voice, screen capture, pairing device management, alerts, settings reloads
+  and shutdown stay local.
 - **What a remote turn may do.** `run_as_root`, desktop control, screen
-  sight and the clipboard are off, Bypass becomes Auto, the caller can't
-  change the model's endpoint or key, and a root approval can't be
-  answered remotely. The turn's thread sets `PR_SET_NO_NEW_PRIVS`, so
+  sight and the clipboard are off, the caller can't change the model's
+  endpoint or key, and a root approval can't be answered remotely.
+  Remote interactive turns keep `PermissionMode::Bypass` when
+  `allow_bypass = true` (the default); set `allow_bypass = false` to clamp
+  `Bypass` to `Auto`. Autonomous single-tool calls (`RunTool`) always clamp
+  `Bypass` to `Auto`. The turn's thread sets `PR_SET_NO_NEW_PRIVS`, so
   every process it starts (an ACP harness included) can't gain
   privileges: `sudo`, `pkexec` and `su` fail even inside `bash -c`.
   Root on a remote machine needs its own design. Polkit actions reached
   over D-Bus (`systemctl` on system units, for example) are still judged
   by the policy and polkit as for local turns.
+
+`tasuke web [status|enable|disable|pair|devices|revoke <id>]` manages the
+embedded mobile-first web PWA and `/api/v1` REST + SSE hub (`:8740`,
+`crates/tasuke-daemon/src/web.rs`). The gateway exposes this machine and
+reachable peers from a single bookmark (zero SSRF: `:host` resolves strictly
+against `"local"` / this hostname or discovered `Fleet` peers). Tailnet binds
+enforce `Gate::admit`, strict `Host` allowlisting (`421`), `Origin` /
+`Sec-Fetch-Site` checks (`403`), strict CSP, and no wildcard CORS; loopback
+binds (`--loopback`, e.g. behind `tailscale serve`) always require a paired
+`HttpOnly; SameSite=Strict` device cookie hashed with SHA-256 on disk.
+Non-image attachments (including SVG and HTML) download with
+`Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+In `aizome-tasuke`, **Machines** shows a toggle for the web gateway and a
+**Pair phone** button that mints a single-use `XXXX-XXXX` code and URL.
 
 `tasuke ask --machine sekka-5090 "…"` runs a turn on that machine's
 daemon and answers its approval cards at this terminal.

@@ -25,8 +25,9 @@ use tasuke_models::{Catalog, Config as ModelsConfig, Hardware, ModelId, Paths};
 use crate::chime::{self, ChimeKind};
 use crate::client::{DaemonClient, read_json_line, write_json_line};
 use crate::protocol::{
-    DaemonEvent, DaemonStatus, NodeCapabilities, PROTOCOL_VERSION, RemoteToolResult, Request, Response, ResponseData,
-    SessionSummary, TranscriptEntry, TurnOverrides, TurnSource, WireRequest,
+    AvailableModels, DaemonEvent, DaemonStatus, MAX_ATTACHMENT_UPLOAD_BYTES, NodeCapabilities, PROTOCOL_VERSION,
+    RemoteModelOption, RemoteProviderModels, RemoteToolResult, Request, Response, ResponseData, SessionSummary,
+    TranscriptEntry, TurnOverrides, TurnSource, WireRequest,
 };
 use crate::remote::{self, Gate, Origin, RemoteListen, RemoteSettings};
 use crate::stream::Stream;
@@ -155,6 +156,20 @@ struct Inner {
     hardware_summary: OnceLock<Option<String>>,
     /// Cached live performance and hardware-life telemetry collector.
     telemetry: crate::telemetry::TelemetryCollector,
+    /// Whether remote interactive turns may keep `PermissionMode::Bypass`.
+    remote_allow_bypass: AtomicBool,
+    /// Where the embedded mobile/web gateway listens.
+    web_addrs: Mutex<Vec<SocketAddr>>,
+    /// User-facing URLs for the embedded mobile/web gateway.
+    web_urls: Mutex<Vec<String>>,
+    /// Stop flag for the currently running web gateway accept loop, if any.
+    web_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// Paired browser devices and one-time pairing codes for the web gateway.
+    web_auth: Arc<crate::web::WebAuth>,
+    /// Shared peer event hub for SSE clients.
+    peer_hub: Arc<crate::web::PeerHub>,
+    /// Monotonic counter for unique uploaded attachment filenames.
+    upload_seq: AtomicU64,
 }
 
 #[derive(Default)]
@@ -188,7 +203,23 @@ impl Inner {
             p.reconfigure(next.tts);
         }
         sync_wake_monitor(self);
+        let rs = RemoteSettings::load(&self.config.paths);
+        self.remote_allow_bypass.store(rs.allow_bypass, Ordering::Relaxed);
         self.reload_model_proxy();
+        self.reload_web_server();
+    }
+
+    fn reload_web_server(self: &Arc<Self>) {
+        let settings = RemoteSettings::load(&self.config.paths);
+        let running = self.web_stop.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if settings.web_enabled && !running {
+            let gate = self.remote_gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Err(e) = start_web_server(self, gate, &settings, None) {
+                log::warn!("tasuke-daemon: failed to start web gateway on reload: {e}");
+            }
+        } else if !settings.web_enabled && running {
+            stop_web_server(self);
+        }
     }
 
     fn reload_model_proxy(self: &Arc<Self>) {
@@ -362,7 +393,9 @@ impl Inner {
             DaemonEvent::TurnPrompt { session_id, .. }
             | DaemonEvent::TurnEvent { session_id, .. }
             | DaemonEvent::SessionUpdated { session_id, .. }
-            | DaemonEvent::SessionProjectChanged { session_id, .. } => Some(session_id),
+            | DaemonEvent::SessionProjectChanged { session_id, .. }
+            | DaemonEvent::SessionWorktreeChanged { session_id, .. }
+            | DaemonEvent::SessionMetaChanged { session_id, .. } => Some(session_id),
             DaemonEvent::VisionCaptured { .. }
             | DaemonEvent::VoiceStateChanged { .. }
             | DaemonEvent::VoiceSessionChanged { .. }
@@ -581,6 +614,12 @@ impl DaemonHandle {
     pub fn start(config: DaemonConfig) -> io::Result<DaemonHandle> {
         let (guard, listener) = SocketGuard::bind(&config.socket)?;
         let voice_cfg = config.voice.clone().unwrap_or_else(|| VoiceConfig::load(&config.paths));
+        let web_auth = Arc::new(crate::web::WebAuth::load(&config.data_dir));
+        let peer_hub = Arc::new(crate::web::PeerHub::new());
+        let initial_allow_bypass = config
+            .remote
+            .as_ref()
+            .map_or_else(|| RemoteSettings::load(&config.paths).allow_bypass, |r| r.settings.allow_bypass);
         let inner = Arc::new(Inner {
             config,
             voice_cfg: Mutex::new(voice_cfg.clone()),
@@ -598,6 +637,13 @@ impl DaemonHandle {
             models_upstream: Mutex::new(None),
             hardware_summary: OnceLock::new(),
             telemetry: crate::telemetry::TelemetryCollector::new(),
+            remote_allow_bypass: AtomicBool::new(initial_allow_bypass),
+            web_addrs: Mutex::new(Vec::new()),
+            web_urls: Mutex::new(Vec::new()),
+            web_stop: Mutex::new(None),
+            web_auth,
+            peer_hub,
+            upload_seq: AtomicU64::new(1),
         });
 
         let weak = Arc::downgrade(&inner);
@@ -673,6 +719,11 @@ impl DaemonHandle {
     /// The tailnet addresses the Gate-protected shared-model HTTP proxy listens on.
     pub fn model_proxy_addrs(&self) -> Vec<SocketAddr> {
         self.inner.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The addresses the embedded mobile/web gateway listens on.
+    pub fn web_addrs(&self) -> Vec<SocketAddr> {
+        self.inner.web_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn vision_buffer(&self) -> Arc<VisionBuffer> {
@@ -770,6 +821,19 @@ fn accept_loop(listener: UnixListener, inner: Arc<Inner>) {
 /// after the daemon (or not be signed in yet), so binding is retried.
 fn remote_loop(remote: RemoteListen, inner: Arc<Inner>) {
     const RETRY: Duration = Duration::from_secs(30);
+    // Support loopback-only web gateway even when tailnet `:8739` is disabled.
+    if !remote.settings.enabled && remote.bind.is_none() {
+        if remote.settings.web_enabled && (remote.settings.web_bind_loopback || remote.bind_web.is_some()) {
+            if let Err(e) = start_web_server(&inner, None, &remote.settings, remote.bind_web.as_deref()) {
+                log::warn!("tasuke-daemon: failed to bind loopback web gateway: {e}");
+            }
+            while !inner.shutdown.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(250));
+            }
+            stop_web_server(&inner);
+        }
+        return;
+    }
     let (gate, listeners) = loop {
         if inner.shutdown.load(Ordering::SeqCst) {
             return;
@@ -804,6 +868,11 @@ fn remote_loop(remote: RemoteListen, inner: Arc<Inner>) {
             log::warn!("tasuke-daemon: failed to bind shared model proxy: {e}");
         }
     }
+    if remote.settings.web_enabled || remote.bind_web.is_some() {
+        if let Err(e) = start_web_server(&inner, Some(gate.clone()), &remote.settings, remote.bind_web.as_deref()) {
+            log::warn!("tasuke-daemon: failed to bind web gateway: {e}");
+        }
+    }
     while !inner.shutdown.load(Ordering::SeqCst) {
         let mut accepted = false;
         for listener in &listeners {
@@ -832,9 +901,140 @@ fn remote_loop(remote: RemoteListen, inner: Arc<Inner>) {
             thread::sleep(Duration::from_millis(25));
         }
     }
+    stop_web_server(&inner);
     stop_model_proxy(&inner);
     *inner.remote_gate.lock().unwrap_or_else(|e| e.into_inner()) = None;
     inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn start_web_server(
+    inner: &Arc<Inner>,
+    gate: Option<Arc<Gate>>,
+    settings: &RemoteSettings,
+    bind_override: Option<&[SocketAddr]>,
+) -> io::Result<()> {
+    let mut listeners: Vec<(TcpListener, bool)> = Vec::new();
+    let mut bound_addrs: Vec<SocketAddr> = Vec::new();
+    let is_loopback_mode = settings.web_bind_loopback && bind_override.is_none();
+
+    if let Some(list) = bind_override {
+        for &addr in list {
+            let l = TcpListener::bind(addr)
+                .map_err(|e| io::Error::new(e.kind(), format!("binding web gateway {addr}: {e}")))?;
+            l.set_nonblocking(true)?;
+            bound_addrs.push(l.local_addr()?);
+            listeners.push((l, gate.is_none()));
+        }
+    } else if is_loopback_mode {
+        let addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], settings.web_port()));
+        let l = TcpListener::bind(addr)
+            .map_err(|e| io::Error::new(e.kind(), format!("binding web gateway {addr}: {e}")))?;
+        l.set_nonblocking(true)?;
+        bound_addrs.push(l.local_addr()?);
+        listeners.push((l, true));
+    } else {
+        let Some(ref g) = gate else {
+            return Err(io::Error::other("tailnet is not ready for web gateway"));
+        };
+        for &ip in g.own_addresses() {
+            let addr = SocketAddr::new(ip, settings.web_port());
+            let l = TcpListener::bind(addr)
+                .map_err(|e| io::Error::new(e.kind(), format!("binding web gateway {addr}: {e}")))?;
+            l.set_nonblocking(true)?;
+            bound_addrs.push(l.local_addr()?);
+            listeners.push((l, false));
+        }
+    }
+    if listeners.is_empty() {
+        return Err(io::Error::other("no address to bind web gateway"));
+    }
+
+    let local_hostname = hostname().unwrap_or_else(|| "local".to_owned());
+    let own_ips = gate.as_ref().map(|g| g.own_addresses().to_vec()).unwrap_or_default();
+    let dns_name = if bind_override.is_none() {
+        crate::web::detect_self_dns_name(settings.tailscale.as_deref())
+    } else {
+        None
+    };
+    let mut urls = Vec::new();
+    let port = bound_addrs[0].port();
+    if is_loopback_mode {
+        urls.push(format!("http://127.0.0.1:{port}"));
+        if let Some(ref dns) = dns_name {
+            urls.push(format!("https://{dns}"));
+        }
+    } else {
+        if let Some(ref dns) = dns_name {
+            urls.push(format!("http://{dns}:{port}"));
+        }
+        for addr in &bound_addrs {
+            if addr.ip().is_ipv4() {
+                urls.push(format!("http://{}:{}", addr.ip(), addr.port()));
+            }
+        }
+        if urls.is_empty() {
+            urls.push(format!("http://{}:{}", bound_addrs[0].ip(), bound_addrs[0].port()));
+        }
+    }
+
+    let allowed_hosts = crate::web::build_allowed_hosts(&own_ips, &local_hostname, dns_name.as_deref());
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = inner.web_stop.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = slot.replace(stop.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+    for a in &bound_addrs {
+        log::info!("tasuke-daemon web gateway listening at {a}");
+    }
+    *inner.web_addrs.lock().unwrap_or_else(|e| e.into_inner()) = bound_addrs;
+    *inner.web_urls.lock().unwrap_or_else(|e| e.into_inner()) = urls;
+
+    let dispatch_inner = inner.clone();
+    let dispatch_local: crate::web::LocalDispatchFn = Arc::new(move |req, origin| {
+        if let Origin::Remote(ref peer) = origin
+            && let Err(why) = remote::permitted(&req)
+        {
+            log::warn!("tasuke-daemon: refused web {} from {}: {why}", op_name(&req), peer.machine);
+            return Response::err(why);
+        }
+        dispatch(req, &dispatch_inner, &origin)
+    });
+    let sub_inner = inner.clone();
+    let subscribe_local: crate::web::LocalSubscribeFn = Arc::new(move || {
+        let (tx, rx) = mpsc::channel();
+        let mut st = sub_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.subscribers.push(Subscriber { filter: None, tx });
+        rx
+    });
+    let cfg = crate::web::WebConfig {
+        gate,
+        allowed_hosts,
+        require_pairing: settings.web_require_pairing,
+        auth: inner.web_auth.clone(),
+        paths: inner.config.paths.clone(),
+        fleet_override: None,
+        local_hostname,
+        allow_bypass: inner.remote_allow_bypass.load(Ordering::Relaxed),
+        peer_hub: inner.peer_hub.clone(),
+        dispatch_local,
+        subscribe_local,
+    };
+    let shutdown = inner.shutdown.clone();
+    thread::Builder::new()
+        .name("tasuke-web".into())
+        .spawn(move || crate::web::accept_loop(listeners, cfg, shutdown, stop))?;
+    Ok(())
+}
+
+fn stop_web_server(inner: &Inner) {
+    if let Some(stop) = inner.web_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    inner.peer_hub.stop_all();
+    inner.web_addrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    inner.web_urls.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 fn start_model_proxy(
@@ -1000,6 +1200,8 @@ fn handle_connection(mut stream: Stream, inner: Arc<Inner>, origin: Origin) {
     } else if matches!(wire.request, Request::GetTelemetry { .. }) {
         // Subprocess probes (`nvidia-smi`, UDisks2 `busctl`) are bounded to 3 s each.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    } else if matches!(wire.request, Request::UploadAttachment { .. } | Request::ReadAttachment { .. }) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     }
     let response = dispatch(wire.request, &inner, &origin);
     let _ = write_json_line(&mut stream, &response);
@@ -1052,6 +1254,8 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                 .unwrap_or_default();
             let has_model = model.as_deref().is_some_and(|m| !m.is_empty());
             let (shared_models_port, shared_models) = inner.shared_models_snapshot(&cfg);
+            let web_port = inner.web_addrs.lock().unwrap_or_else(|e| e.into_inner()).first().map(|a| a.port());
+            let web_urls = inner.web_urls.lock().unwrap_or_else(|e| e.into_inner()).clone();
             Response::ok(ResponseData::Status(DaemonStatus {
                 pid: std::process::id(),
                 version: PROTOCOL_VERSION,
@@ -1080,6 +1284,8 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                     shared_models,
                 }),
                 thin_client_turns: true,
+                web_port,
+                web_urls,
             }))
         }
         Request::ListSessions => match Session::list(&inner.config.data_dir) {
@@ -1090,9 +1296,11 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                     .map(|s| SessionSummary {
                         running: st.active_turns.contains_key(s.id()),
                         pinned: s.is_pinned(),
+                        completed: s.is_completed(),
                         id: s.id().clone(),
                         title: s.title().to_owned(),
                         project: s.project().map(str::to_owned),
+                        worktree: s.worktree().cloned(),
                         created: s.created(),
                         updated: s.updated(),
                     })
@@ -1101,6 +1309,7 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
             }
             Err(e) => Response::err(format!("listing sessions: {e}")),
         },
+        Request::ListModels => Response::ok(ResponseData::Models(build_available_models(inner))),
         Request::CreateSession => match Session::create(&inner.config.data_dir) {
             Ok(s) => Response::ok(ResponseData::SessionCreated { session_id: s.id().clone() }),
             Err(e) => Response::err(format!("creating session: {e}")),
@@ -1114,6 +1323,89 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
             }),
             Err(e) => Response::err(format!("reading session {session_id}: {e}")),
         },
+        Request::RenameSession { session_id, title } => {
+            let clean = title.trim().to_owned();
+            if clean.is_empty() || clean.chars().any(char::is_control) || clean.chars().count() > 100 {
+                return Response::err("Use 1-100 characters on one line.");
+            }
+            match Session::load(&inner.config.data_dir, &session_id).and_then(|mut s| s.rename(&clean)) {
+                Ok(()) => {
+                    inner.broadcast(DaemonEvent::SessionMetaChanged {
+                        session_id,
+                        title: Some(clean),
+                        pinned: None,
+                        completed: None,
+                    });
+                    Response::ok(ResponseData::Accepted)
+                }
+                Err(e) => Response::err(format!("renaming session {session_id}: {e}")),
+            }
+        }
+        Request::SetSessionPinned { session_id, pinned } => {
+            match Session::load(&inner.config.data_dir, &session_id) {
+                Ok(mut s) => {
+                    let mut cleared_completed = None;
+                    if pinned && s.is_completed() {
+                        if let Err(e) = s.set_completed(false) {
+                            return Response::err(format!("updating session {session_id}: {e}"));
+                        }
+                        cleared_completed = Some(false);
+                    }
+                    if let Err(e) = s.set_pinned(pinned) {
+                        return Response::err(format!("updating session {session_id}: {e}"));
+                    }
+                    inner.broadcast(DaemonEvent::SessionMetaChanged {
+                        session_id,
+                        title: None,
+                        pinned: Some(pinned),
+                        completed: cleared_completed,
+                    });
+                    Response::ok(ResponseData::Accepted)
+                }
+                Err(e) => Response::err(format!("loading session {session_id}: {e}")),
+            }
+        }
+        Request::SetSessionCompleted { session_id, completed } => {
+            if completed
+                && inner.state.lock().unwrap_or_else(|e| e.into_inner()).active_turns.contains_key(&session_id)
+            {
+                return Response::err("Stop the active turn before marking this conversation completed.");
+            }
+            match Session::load(&inner.config.data_dir, &session_id) {
+                Ok(mut s) => {
+                    let mut cleared_pinned = None;
+                    if completed && s.is_pinned() {
+                        if let Err(e) = s.set_pinned(false) {
+                            return Response::err(format!("updating session {session_id}: {e}"));
+                        }
+                        cleared_pinned = Some(false);
+                    }
+                    if let Err(e) = s.set_completed(completed) {
+                        return Response::err(format!("updating session {session_id}: {e}"));
+                    }
+                    inner.broadcast(DaemonEvent::SessionMetaChanged {
+                        session_id,
+                        title: None,
+                        pinned: cleared_pinned,
+                        completed: Some(completed),
+                    });
+                    Response::ok(ResponseData::Accepted)
+                }
+                Err(e) => Response::err(format!("loading session {session_id}: {e}")),
+            }
+        }
+        Request::UploadAttachment { session_id, name, mime, data_b64 } => {
+            match store_uploaded_attachment(inner, &session_id, &name, &mime, &data_b64) {
+                Ok(att) => Response::ok(ResponseData::AttachmentUploaded(att)),
+                Err(e) => Response::err(e),
+            }
+        }
+        Request::ReadAttachment { session_id, filename } => {
+            match read_session_attachment(inner, &session_id, &filename) {
+                Ok((name, mime, data_b64)) => Response::ok(ResponseData::AttachmentData { name, mime, data_b64 }),
+                Err(e) => Response::err(e),
+            }
+        }
         Request::PreflightVision { target, session_id } => {
             let aizomectl = inner
                 .config
@@ -1172,7 +1464,8 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                 let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.active_turns.get(&session_id).map(|t| t.control.clone())
             };
-            let mode = if origin.is_remote() && permission_mode == tasuke_models::PermissionMode::Bypass {
+            let allow_bypass = inner.remote_allow_bypass.load(Ordering::Relaxed);
+            let mode = if origin.is_remote() && !allow_bypass && permission_mode == tasuke_models::PermissionMode::Bypass {
                 tasuke_models::PermissionMode::Auto
             } else {
                 permission_mode
@@ -1241,21 +1534,46 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
         }
         Request::SetSessionProject { session_id, project_id } => {
             match Session::load(&inner.config.data_dir, &session_id) {
-                Ok(mut s) => match s.set_project(project_id.as_deref()) {
-                    Ok(()) => {
-                        let resolved = s.project().map(str::to_owned);
-                        if let Some(pid) = resolved.as_deref()
-                            && let Ok(mut mem) = tasuke_agent::Memory::load(&inner.config.data_dir)
-                        {
-                            let _ = mem.touch_project(pid);
+                Ok(mut s) => {
+                    let had_worktree = s.worktree().is_some();
+                    match s.set_project(project_id.as_deref()) {
+                        Ok(()) => {
+                            let resolved = s.project().map(str::to_owned);
+                            if let Some(pid) = resolved.as_deref()
+                                && let Ok(mut mem) = tasuke_agent::Memory::load(&inner.config.data_dir)
+                            {
+                                let _ = mem.touch_project(pid);
+                            }
+                            inner.broadcast(DaemonEvent::SessionProjectChanged {
+                                session_id: session_id.clone(),
+                                project_id: resolved,
+                            });
+                            if had_worktree && s.worktree().is_none() {
+                                inner.broadcast(DaemonEvent::SessionWorktreeChanged {
+                                    session_id,
+                                    worktree: None,
+                                });
+                            }
+                            Response::ok(ResponseData::Accepted)
                         }
-                        inner.broadcast(DaemonEvent::SessionProjectChanged {
+                        Err(e) => Response::err(format!("updating session project: {e}")),
+                    }
+                }
+                Err(e) => Response::err(format!("loading session {session_id}: {e}")),
+            }
+        }
+        Request::SetSessionWorktree { session_id, worktree } => {
+            match Session::load(&inner.config.data_dir, &session_id) {
+                Ok(mut s) => match s.set_worktree(worktree) {
+                    Ok(()) => {
+                        let resolved = s.worktree().cloned();
+                        inner.broadcast(DaemonEvent::SessionWorktreeChanged {
                             session_id,
-                            project_id: resolved,
+                            worktree: resolved,
                         });
                         Response::ok(ResponseData::Accepted)
                     }
-                    Err(e) => Response::err(format!("updating session project: {e}")),
+                    Err(e) => Response::err(format!("updating session worktree: {e}")),
                 },
                 Err(e) => Response::err(format!("loading session {session_id}: {e}")),
             }
@@ -1284,7 +1602,7 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
             {
                 options.working_dir = Some(dir.to_path_buf());
             }
-            remote::restrict_options(&mut options);
+            remote::restrict_options(&mut options, false);
 
             let prepared = match tasuke_agent::remote_tool::prepare(&name, &arguments, &options) {
                 Ok(p) => p,
@@ -1435,6 +1753,21 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
             Ok(results) => Response::ok(ResponseData::SearchResults(results)),
             Err(e) => Response::err(format!("searching sessions: {e}")),
         },
+        Request::CreateWebPairCode { ttl_seconds } => {
+            let (code, expires_at) = inner.web_auth.create_pair_code(ttl_seconds);
+            let urls = inner.web_urls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Response::ok(ResponseData::WebPairCode { code, expires_at, urls })
+        }
+        Request::ListWebDevices => {
+            Response::ok(ResponseData::WebDevices { devices: inner.web_auth.list_devices() })
+        }
+        Request::RevokeWebDevice { device_id } => {
+            if inner.web_auth.revoke_device(&device_id) {
+                Response::ok(ResponseData::Accepted)
+            } else {
+                Response::err(format!("no paired device {device_id:?}"))
+            }
+        }
         Request::Shutdown => {
             inner.shutdown.store(true, Ordering::SeqCst);
             if let Some(m) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
@@ -1449,6 +1782,268 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
         }
         Request::Subscribe { .. } => unreachable!("handled before dispatch"),
     }
+}
+
+fn validate_remote_attachments(session: &Session, attachments: &[tasuke_agent::Attachment]) -> Result<(), String> {
+    let files_dir = session.files_dir();
+    if !files_dir.is_dir() {
+        return Err("Remote attachments must be uploaded to this session first.".into());
+    }
+    let canon_dir = fs::canonicalize(&files_dir)
+        .map_err(|e| format!("reading session files directory: {e}"))?;
+    for att in attachments {
+        let canon = fs::canonicalize(&att.path)
+            .map_err(|_| format!("Remote attachment {:?} is not in this session's files directory.", att.name))?;
+        if !canon.starts_with(&canon_dir) || !canon.is_file() {
+            return Err(format!("Remote attachment {:?} escapes this session's files directory.", att.name));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_upload_name(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .take(80)
+        .collect();
+    let trimmed = clean.trim_matches('.');
+    if trimmed.is_empty() { "attachment".into() } else { trimmed.to_owned() }
+}
+
+fn store_uploaded_attachment(
+    inner: &Inner,
+    session_id: &SessionId,
+    name: &str,
+    mime: &str,
+    data_b64: &str,
+) -> Result<tasuke_agent::Attachment, String> {
+    let session = Session::load(&inner.config.data_dir, session_id)
+        .map_err(|e| format!("loading session {session_id}: {e}"))?;
+    let bytes = tasuke_agent::decode_base64(data_b64)?;
+    if bytes.len() > MAX_ATTACHMENT_UPLOAD_BYTES {
+        return Err(format!("Attachment exceeds the {} MiB limit.", MAX_ATTACHMENT_UPLOAD_BYTES / (1024 * 1024)));
+    }
+    let files_dir = session.files_dir();
+    fs::create_dir_all(&files_dir).map_err(|e| format!("creating session files dir: {e}"))?;
+    let clean = sanitize_upload_name(name);
+    let seq = inner.upload_seq.fetch_add(1, Ordering::Relaxed);
+    let fname = format!("upload-{}-{seq}-{clean}", tasuke_agent::Timestamp::now().0);
+    let dest = files_dir.join(&fname);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|e| format!("creating attachment file: {e}"))?;
+    use std::io::Write as _;
+    file.write_all(&bytes).map_err(|e| format!("writing attachment file: {e}"))?;
+    file.sync_all().map_err(|e| format!("flushing attachment file: {e}"))?;
+    let clean_mime = if mime.trim().is_empty() { "application/octet-stream".to_owned() } else { mime.trim().to_owned() };
+    Ok(tasuke_agent::Attachment {
+        path: dest,
+        name: clean,
+        mime: clean_mime,
+        bytes: bytes.len() as u64,
+    })
+}
+
+fn sniff_attachment_mime(path: &Path, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(b"%PDF-") {
+        "application/pdf"
+    } else {
+        match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+            "txt" | "md" | "rs" | "toml" | "nix" | "json" | "log" => "text/plain",
+            _ => "application/octet-stream",
+        }
+    }
+}
+
+fn read_session_attachment(
+    inner: &Inner,
+    session_id: &SessionId,
+    filename: &str,
+) -> Result<(String, String, String), String> {
+    use std::path::Component;
+    let mut comps = Path::new(filename).components();
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+        || !matches!(comps.next(), Some(Component::Normal(_)))
+        || comps.next().is_some()
+    {
+        return Err("Invalid attachment filename.".into());
+    }
+    let session = Session::load(&inner.config.data_dir, session_id)
+        .map_err(|e| format!("loading session {session_id}: {e}"))?;
+    let files_dir = session.files_dir();
+    let canon_dir = fs::canonicalize(&files_dir)
+        .map_err(|_| "Attachment not found.".to_owned())?;
+    let canon_file = fs::canonicalize(files_dir.join(filename))
+        .map_err(|_| "Attachment not found.".to_owned())?;
+    if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+        return Err("Attachment not found.".into());
+    }
+    let meta = fs::metadata(&canon_file).map_err(|e| format!("reading attachment metadata: {e}"))?;
+    if meta.len() > MAX_ATTACHMENT_UPLOAD_BYTES as u64 {
+        return Err("Attachment exceeds size limit.".into());
+    }
+    let bytes = fs::read(&canon_file).map_err(|e| format!("reading attachment: {e}"))?;
+    let mime = sniff_attachment_mime(&canon_file, &bytes).to_owned();
+    Ok((filename.to_owned(), mime, tasuke_agent::encode_base64(&bytes)))
+}
+
+fn build_available_models(inner: &Inner) -> AvailableModels {
+    let cfg = ModelsConfig::load(&inner.config.paths).unwrap_or_default();
+    let (active_model, active_provider) = match &inner.config.default_options {
+        Some(o) => (Some(o.model.clone()).filter(|m| !m.is_empty()), o.provider),
+        None => (cfg.model.id.as_ref().map(|id| id.0.clone()), cfg.model.provider),
+    };
+    let active_effort = cfg.model.effort;
+    let catalog = Catalog::load_default();
+    let store = tasuke_models::Store::from_paths(&inner.config.paths);
+    let upstream_opt = *inner.models_upstream.lock().unwrap_or_else(|e| e.into_inner());
+    let served = if upstream_opt.is_some() || inner.config.default_options.is_none() {
+        let upstream = upstream_opt.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], cfg.server.port.0)));
+        let api_key = fs::read_to_string(inner.config.paths.api_key_file()).ok();
+        crate::model_proxy::probe_upstream_models(upstream, api_key.as_deref())
+    } else {
+        Vec::new()
+    };
+    let loaded_ids: std::collections::HashSet<&str> = served
+        .iter()
+        .filter(|m| m.status == tasuke_models::ModelStatus::Loaded)
+        .map(|m| m.id.as_str())
+        .collect();
+
+    let mut local: Vec<RemoteModelOption> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in &catalog.models {
+        if store.complete(entry) {
+            let id = entry.id.0.clone();
+            seen.insert(id.clone());
+            local.push(RemoteModelOption {
+                loaded: loaded_ids.contains(id.as_str()),
+                effort_supported: true,
+                id,
+                name: entry.name.clone(),
+                provider: None,
+                vision: entry.vision.is_some(),
+            });
+        }
+    }
+    if let Ok(entries) = fs::read_dir(store.root()) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("gguf")
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && seen.insert(stem.to_owned())
+            {
+                local.push(RemoteModelOption {
+                    loaded: loaded_ids.contains(stem),
+                    effort_supported: true,
+                    id: stem.to_owned(),
+                    name: stem.to_owned(),
+                    provider: None,
+                    vision: false,
+                });
+            }
+        }
+    }
+    for m in &served {
+        if seen.insert(m.id.clone()) {
+            let entry = catalog.get(&ModelId::new(&m.id));
+            local.push(RemoteModelOption {
+                loaded: m.status == tasuke_models::ModelStatus::Loaded,
+                effort_supported: true,
+                id: m.id.clone(),
+                name: entry.map(|e| e.name.clone()).unwrap_or_else(|| m.id.clone()),
+                provider: None,
+                vision: entry.is_some_and(|e| e.vision.is_some()),
+            });
+        }
+    }
+    if active_provider.is_none()
+        && let Some(ref active) = active_model
+        && seen.insert(active.clone())
+    {
+        let entry = catalog.get(&ModelId::new(active));
+        local.push(RemoteModelOption {
+            loaded: loaded_ids.contains(active.as_str()),
+            effort_supported: true,
+            id: active.clone(),
+            name: entry.map(|e| e.name.clone()).unwrap_or_else(|| active.clone()),
+            provider: None,
+            vision: entry.is_some_and(|e| e.vision.is_some()),
+        });
+    }
+    local.sort_by(|a, b| b.loaded.cmp(&a.loaded).then_with(|| a.id.cmp(&b.id)));
+
+    let mut cloud: Vec<RemoteProviderModels> = Vec::new();
+    for prov in tasuke_models::CloudProvider::ALL {
+        let connected = match prov {
+            tasuke_models::CloudProvider::Anthropic => {
+                tasuke_models::claude_cli::is_linked(&inner.config.paths)
+                    || tasuke_models::secrets::key_for(prov).is_some()
+                    || active_provider == Some(prov)
+            }
+            tasuke_models::CloudProvider::OpenAi => {
+                tasuke_models::chatgpt::status(&inner.config.paths).is_ready()
+                    || tasuke_models::secrets::key_for(prov).is_some()
+                    || active_provider == Some(prov)
+            }
+            tasuke_models::CloudProvider::Google => {
+                active_provider == Some(prov)
+                    || (tasuke_models::acp::find_binary().is_some()
+                        && inner.config.paths.config_dir.join("antigravity").exists())
+            }
+        };
+        let mut models: Vec<RemoteModelOption> = catalog
+            .cloud
+            .iter()
+            .filter(|m| m.provider == prov)
+            .map(|m| RemoteModelOption {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                provider: Some(prov),
+                vision: true,
+                loaded: false,
+                effort_supported: true,
+            })
+            .collect();
+        if active_provider == Some(prov)
+            && let Some(ref active) = active_model
+            && !models.iter().any(|m| m.id == *active)
+        {
+            models.insert(
+                0,
+                RemoteModelOption {
+                    id: active.clone(),
+                    name: active.clone(),
+                    provider: Some(prov),
+                    vision: true,
+                    loaded: false,
+                    effort_supported: true,
+                },
+            );
+        }
+        cloud.push(RemoteProviderModels {
+            provider: prov,
+            label: prov.company().to_owned(),
+            connected,
+            models,
+        });
+    }
+
+    AvailableModels { active_model, active_provider, active_effort, local, cloud }
 }
 
 fn origin_key(origin: &Origin) -> Option<(String, String)> {
@@ -1547,6 +2142,9 @@ fn start_turn_inner(
     }
     let session = resolve_session(inner, session_id.clone(), source)?;
     let sid = session.id().clone();
+    if remote && !overrides.attachments.is_empty() {
+        validate_remote_attachments(&session, &overrides.attachments)?;
+    }
     // Guard against concurrent turns from the GUI or another CLI process on the same session.
     match session.try_lock_turn() {
         Ok(Some(_probe_lock)) => {}
@@ -1562,7 +2160,8 @@ fn start_turn_inner(
         .or_else(|| inner.vision.latest_if_fresh(DEFAULT_PREFLIGHT_MAX_AGE));
     if remote {
         // Last, so nothing above (config, catalog, voice defaults) can undo it.
-        remote::restrict_options(&mut options);
+        let allow_bypass = inner.remote_allow_bypass.load(Ordering::Relaxed);
+        remote::restrict_options(&mut options, allow_bypass);
     }
 
     let turn_id = inner.next_turn_id.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2443,6 +3042,7 @@ mod tests {
                 tailnet: Arc::new(tailnet),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
                 bind_models: None,
+                bind_web: None,
                 models_upstream: None,
             }),
         };
@@ -2490,8 +3090,8 @@ mod tests {
         for never in ["run_as_root", "screenshot", "click", "look_at_screen", "read_clipboard"] {
             assert!(!offered.iter().any(|n| n == never), "{never} offered remotely: {offered:?}");
         }
-        // Bypass became Auto, so the command ran without a card, and it ran
-        // unable to gain privileges.
+        // With allow_bypass = true (default), Bypass stays enabled for this owner peer,
+        // so the command ran without a card, still unable to gain privileges.
         let followup = requests[1].to_string();
         assert!(followup.contains("NoNewPrivs:\\t1"), "{followup}");
 
@@ -2528,6 +3128,7 @@ mod tests {
                 tailnet: Arc::new(tailnet),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
                 bind_models: None,
+                bind_web: None,
                 models_upstream: None,
             }),
         };
@@ -3676,6 +4277,7 @@ mod tests {
                 tailnet: Arc::new(tailnet),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
                 bind_models: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_web: None,
                 models_upstream: Some(upstream_addr),
             }),
         };
@@ -3750,7 +4352,7 @@ mod tests {
         assert!(ov.model_host.is_none());
         let mut ro = Options::new("http://127.0.0.1:8737/v1", "gemma-4-31b");
         ro.model_host = Some("peer-c".into());
-        remote::restrict_options(&mut ro);
+        remote::restrict_options(&mut ro, false);
         assert!(ro.model_host.is_none());
         assert!(ro.fleet.is_none());
 
@@ -3802,12 +4404,14 @@ mod tests {
         assert_eq!(resolved.model_host.as_deref(), Some("sekka-5090"));
         assert!(resolved.provider.is_none());
         assert_eq!(resolved.thinking_effort, Some(tasuke_models::ThinkingEffort::Low));
-        assert_eq!(resolved.attachments, vec![att]);
+        assert_eq!(resolved.attachments, vec![att.clone()]);
 
         let mut remote_ov = ov.clone();
         remote::restrict_overrides(&mut remote_ov);
         assert!(remote_ov.model_host.is_none());
-        assert!(remote_ov.attachments.is_empty());
+        // Attachments are preserved through restrict_overrides and strictly
+        // validated against session.files_dir() in start_turn_inner.
+        assert_eq!(remote_ov.attachments, vec![att]);
 
         let cloud_ov = TurnOverrides {
             provider: Some(tasuke_models::CloudProvider::Anthropic),
@@ -3910,5 +4514,181 @@ mod tests {
         daemon.stop();
         daemon.join();
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_attachment_containment_metadata_models_and_allow_bypass_false() {
+        let root = temp_root("remote-parity");
+        let llm_url = spawn_mock_llm_text("ok-reply");
+        let mut opts = Options::new(llm_url, "mock-model");
+        opts.data_dir = DataDir::new(root.join("data"));
+        opts.act = true;
+        opts.set_permission_mode(tasuke_models::PermissionMode::Manual);
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let tailnet = remote::tests::FakeTailnet {
+            own: vec!["100.64.0.1".parse().unwrap()],
+            owner: "me@example.com".into(),
+            peers: vec![(
+                "127.0.0.1".parse().unwrap(),
+                remote::Identity { login: "me@example.com".into(), machine: "laptop".into(), tagged: false },
+            )],
+        };
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: Some(RemoteListen {
+                settings: RemoteSettings {
+                    enabled: true,
+                    allow_bypass: false,
+                    ..RemoteSettings::default()
+                },
+                tailnet: Arc::new(tailnet),
+                bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                bind_web: None,
+                models_upstream: None,
+            }),
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.remote_addrs().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let remote = DaemonClient::machine(&daemon.remote_addrs()[0].to_string()).with_timeout(Duration::from_secs(10));
+
+        // ListModels returns active model without credentials.
+        let models = remote.list_models().unwrap();
+        assert_eq!(models.active_model.as_deref(), Some("mock-model"));
+        assert!(models.local.iter().any(|m| m.id == "mock-model"));
+
+        // Metadata mutations persist and broadcast SessionMetaChanged.
+        let mut sub = remote.subscribe(None).unwrap();
+        sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let sid = remote.create_session().unwrap();
+        remote.rename_session(sid.clone(), "Remote Renamed").unwrap();
+        remote.set_session_pinned(sid.clone(), true).unwrap();
+        remote.set_session_completed(sid.clone(), true).unwrap();
+        let listed = remote.list_sessions().unwrap();
+        let item = listed.iter().find(|s| s.id == sid).unwrap();
+        assert_eq!(item.title, "Remote Renamed");
+        assert!(item.completed);
+        assert!(!item.pinned, "marking completed clears pinned");
+
+        let mut saw_rename = false;
+        let mut saw_complete = false;
+        let ev_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < ev_deadline && !(saw_rename && saw_complete) {
+            match sub.next_event() {
+                Ok(Some(DaemonEvent::SessionMetaChanged { session_id, title, completed, .. }))
+                    if session_id == sid =>
+                {
+                    if title.as_deref() == Some("Remote Renamed") {
+                        saw_rename = true;
+                    }
+                    if completed == Some(true) {
+                        saw_complete = true;
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_rename && saw_complete, "rename={saw_rename}, complete={saw_complete}");
+
+        // Attachment upload succeeds; ReadAttachment rejects traversal; StartTurn rejects outside path.
+        let secret_file = root.join("secret.txt");
+        fs::write(&secret_file, b"TOP_SECRET").unwrap();
+        let att = remote
+            .upload_attachment(sid.clone(), "note.txt", "text/plain", tasuke_agent::encode_base64(b"hello"))
+            .unwrap();
+        assert!(remote.read_attachment(sid.clone(), "../secret.txt").is_err());
+        let fname = att.path.file_name().unwrap().to_string_lossy().to_string();
+        let (_name, _mime, b64) = remote.read_attachment(sid.clone(), fname).unwrap();
+        assert_eq!(tasuke_agent::decode_base64(&b64).unwrap(), b"hello");
+
+        let escape_err = remote
+            .start_turn(
+                Some(sid.clone()),
+                "read secret",
+                TurnSource::Chat,
+                TurnOverrides {
+                    attachments: vec![tasuke_agent::Attachment {
+                        path: secret_file,
+                        name: "secret.txt".into(),
+                        mime: "text/plain".into(),
+                        bytes: 10,
+                    }],
+                    ..TurnOverrides::default()
+                },
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(escape_err.contains("escapes") || escape_err.contains("files directory"), "{escape_err}");
+
+        // Uploaded attachment inside session.files_dir() is accepted.
+        let (_, _) = remote
+            .start_turn(
+                Some(sid.clone()),
+                "check attachment",
+                TurnSource::Chat,
+                TurnOverrides {
+                    permission_mode: Some(tasuke_models::PermissionMode::Bypass),
+                    attachments: vec![att],
+                    ..TurnOverrides::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn spawn_mock_llm_text(reply: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = reply.to_owned();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = r.read_line(&mut req_line);
+                let mut cl = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        cl = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if cl > 0 {
+                    let mut b = vec![0u8; cl];
+                    let _ = r.read_exact(&mut b);
+                }
+                if req_line.starts_with("GET /health") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                    continue;
+                }
+                let c = serde_json::json!({"choices":[{"delta":{"content": reply},"finish_reason": null}]});
+                let e = serde_json::json!({"choices":[{"delta":{},"finish_reason": "stop"}]});
+                let sse = format!("data: {c}\n\ndata: {e}\n\ndata: [DONE]\n\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}/v1")
     }
 }

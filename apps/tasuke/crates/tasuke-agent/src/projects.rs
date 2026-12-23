@@ -11,8 +11,6 @@ use crate::options::home_dir;
 
 /// Maximum characters emitted by [`project_context_block`].
 const MAX_PROJECT_BLOCK_CHARS: usize = 1600;
-/// Maximum top-level entries shown per repository path.
-const MAX_TOP_ENTRIES: usize = 16;
 
 /// A named project stored in `memory.db` (`projects` table).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,9 +30,29 @@ pub struct Project {
 }
 
 impl Project {
-    /// First attached path that currently exists as a directory on disk.
+    /// Configured workspace root (`paths[0]`), whether or not it currently
+    /// exists on disk.
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.paths.first().map(PathBuf::as_path)
+    }
+
+    /// Workspace root directory (`paths[0]`) when it exists on disk.
+    ///
+    /// Never silently falls through to a tracked folder (`paths[1..]`) when the
+    /// workspace root is missing.
     pub fn primary_dir(&self) -> Option<&Path> {
-        self.paths.iter().map(PathBuf::as_path).find(|p| p.is_dir())
+        self.workspace_root().filter(|p| p.is_dir())
+    }
+
+    /// True when a workspace root is configured (`paths[0]`) but is currently
+    /// missing from disk.
+    pub fn workspace_root_missing(&self) -> bool {
+        self.workspace_root().is_some_and(|p| !p.is_dir())
+    }
+
+    /// Extra tracked folders (`paths[1..]`) scoped to this project.
+    pub fn tracked_folders(&self) -> &[PathBuf] {
+        self.paths.get(1..).unwrap_or(&[])
     }
 }
 
@@ -190,44 +208,47 @@ pub fn inspect_git_repo_slug(root: &Path) -> Option<String> {
     origin_url.or(first_remote_url).and_then(|u| parse_git_remote_slug(&u))
 }
 
-/// Build a concise, cache-stable system-prompt block describing the active
-/// session's project, its repository roots, git branches, key guides, and
-/// top-level layout.
-pub fn project_context_block(project: &Project) -> String {
+/// Build a concise, low-token system-prompt block describing the active
+/// session's project, active working directory (or worktree), and any tracked
+/// folders. Detailed repository/branch/worktree inspection is pull-based via
+/// `list_projects` and `list_worktrees`.
+pub fn project_context_line(
+    project: &Project,
+    active_cwd: Option<&Path>,
+    worktree_branch: Option<&str>,
+) -> String {
     let mut lines = Vec::new();
-    lines.push(format!("Active project: {} (id: {})", project.name, project.id));
+    let cwd = active_cwd.or_else(|| project.primary_dir());
+    let mut head = format!("Project: {} (id: {}).", project.name, project.id);
+    if let Some(dir) = cwd {
+        head.push_str(&format!(" cwd: {}", dir.display()));
+        if let Some(br) = worktree_branch.filter(|b| !b.trim().is_empty()) {
+            head.push_str(&format!(" [worktree: {br}]"));
+        } else if let Some(br) = inspect_git_branch(dir) {
+            head.push_str(&format!(" [git: {br}]"));
+        }
+    } else if let Some(root) = project.workspace_root() {
+        head.push_str(&format!(" Workspace root missing: {}", root.display()));
+    }
+    lines.push(head);
     if !project.description.trim().is_empty() {
         lines.push(format!("About: {}", project.description.trim()));
     }
-    if let Some(cwd) = project.primary_dir() {
-        lines.push(format!("Default command working directory: {}", cwd.display()));
+    let tracked = project.tracked_folders();
+    if !tracked.is_empty() {
+        let joined: Vec<String> = tracked
+            .iter()
+            .map(|p| {
+                if p.is_dir() {
+                    p.display().to_string()
+                } else {
+                    format!("{} (missing)", p.display())
+                }
+            })
+            .collect();
+        lines.push(format!("Tracked folders: {}", joined.join(", ")));
     }
-    if !project.paths.is_empty() {
-        lines.push("Project workspaces & repositories:".to_owned());
-        for p in &project.paths {
-            let mut summary = format!("- {}", p.display());
-            if !p.exists() {
-                summary.push_str(" (path not found)");
-                lines.push(summary);
-                continue;
-            }
-            if !p.is_dir() {
-                lines.push(summary);
-                continue;
-            }
-            if let Some(branch) = inspect_git_branch(p) {
-                summary.push_str(&format!(" [git: {branch}]"));
-            }
-            let (guides, entries) = scan_top_level(p);
-            lines.push(summary);
-            if !guides.is_empty() {
-                lines.push(format!("  Key docs/manifests: {}", guides.join(", ")));
-            }
-            if !entries.is_empty() {
-                lines.push(format!("  Top-level: {}", entries.join(", ")));
-            }
-        }
-    }
+    lines.push("Use list_projects or list_worktrees for repository, branch, or worktree details.".to_owned());
 
     let mut out = String::new();
     for line in lines {
@@ -242,68 +263,9 @@ pub fn project_context_block(project: &Project) -> String {
     out
 }
 
-fn scan_top_level(root: &Path) -> (Vec<String>, Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-    let mut guides = Vec::new();
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist" | "build" | "__pycache__")
-            || name.starts_with("result")
-        {
-            continue;
-        }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir {
-            dirs.push(format!("{name}/"));
-        } else {
-            if is_key_guide_or_manifest(&name) {
-                guides.push(name.clone());
-            }
-            files.push(name);
-        }
-    }
-    dirs.sort();
-    files.sort();
-    guides.sort();
-    guides.truncate(8);
-
-    let mut combined = Vec::new();
-    for d in dirs {
-        if combined.len() >= MAX_TOP_ENTRIES {
-            break;
-        }
-        combined.push(d);
-    }
-    for f in files {
-        if combined.len() >= MAX_TOP_ENTRIES {
-            break;
-        }
-        combined.push(f);
-    }
-    (guides, combined)
-}
-
-fn is_key_guide_or_manifest(name: &str) -> bool {
-    matches!(
-        name,
-        "AGENTS.md"
-            | "CLAUDE.md"
-            | "DEVELOPERS.md"
-            | "README.md"
-            | "DESIGN.md"
-            | "Cargo.toml"
-            | "flake.nix"
-            | "package.json"
-            | "pyproject.toml"
-            | "go.mod"
-            | "Makefile"
-            | "Justfile"
-            | "justfile"
-    ) || name.ends_with(".toc")
+/// Concise system-prompt block for `project` using its workspace root.
+pub fn project_context_block(project: &Project) -> String {
+    project_context_line(project, None, None)
 }
 
 #[cfg(test)]
@@ -352,20 +314,45 @@ mod tests {
         assert_eq!(inspect_git_branch(&wt).as_deref(), Some("worktree-branch"));
         assert_eq!(inspect_git_repo_slug(&wt).as_deref(), Some("theoogabear/sekka"));
 
+        let tracked = dir.join("extra-docs");
+        std::fs::create_dir_all(&tracked).unwrap();
         let proj = Project {
             id: "my-repo".into(),
             name: "My Repo".into(),
-            paths: vec![repo.clone()],
+            paths: vec![repo.clone(), tracked.clone()],
             description: "Sample project".into(),
             created: Timestamp(1),
             updated: Timestamp(1),
         };
+        assert_eq!(proj.workspace_root(), Some(repo.as_path()));
+        assert_eq!(proj.primary_dir(), Some(repo.as_path()));
+        assert_eq!(proj.tracked_folders(), std::slice::from_ref(&tracked));
+        assert!(!proj.workspace_root_missing());
+
         let block = project_context_block(&proj);
-        assert!(block.contains("Active project: My Repo (id: my-repo)"), "{block}");
+        assert!(block.contains("Project: My Repo (id: my-repo)."), "{block}");
         assert!(block.contains("[git: feat/projects]"), "{block}");
-        assert!(block.contains("AGENTS.md"), "{block}");
-        assert!(block.contains("src/"), "{block}");
-        assert!(!block.contains("target/"), "{block}");
+        assert!(block.contains(&tracked.display().to_string()), "{block}");
+        assert!(block.contains("list_projects"), "{block}");
+
+        // Worktree override shows active worktree cwd + branch cleanly.
+        let wt_block = project_context_line(&proj, Some(&wt), Some("worktree-branch"));
+        assert!(wt_block.contains(&wt.display().to_string()), "{wt_block}");
+        assert!(wt_block.contains("[worktree: worktree-branch]"), "{wt_block}");
+
+        // Missing workspace root never silently falls through to a tracked folder.
+        let missing_proj = Project {
+            id: "missing-root".into(),
+            name: "Missing Root".into(),
+            paths: vec![dir.join("does-not-exist"), tracked.clone()],
+            description: String::new(),
+            created: Timestamp(1),
+            updated: Timestamp(1),
+        };
+        assert!(missing_proj.workspace_root_missing());
+        assert_eq!(missing_proj.primary_dir(), None);
+        let missing_block = project_context_block(&missing_proj);
+        assert!(missing_block.contains("Workspace root missing:"), "{missing_block}");
 
         std::fs::remove_dir_all(dir).unwrap();
     }

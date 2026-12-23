@@ -623,7 +623,7 @@ fn project_selector_scales_with_mru_order_and_live_filtering() {
     h.send(Msg::ProjectListFilter("hako".into()));
     assert!(h.texts(w).iter().any(|t| t == "Hako Files"), "{:?}", h.texts(w));
     assert!(h.texts(w).iter().any(|t| t == "1 of 14 projects"), "{:?}", h.texts(w));
-    assert!(!h.texts(w).iter().any(|t| t == "Alpha API"), "{:?}", h.texts(w));
+    assert!(!h.texts(w).iter().any(|t| t == "@alpha-api"), "{:?}", h.texts(w));
 }
 
 #[test]
@@ -1146,7 +1146,8 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
     let mut h = Harness::with(app, Appearance::default(), false);
     let w = h.window();
 
-    // 1. Starting a new conversation from a project sets the remembered default for subsequent New Conversations.
+    // 1. Starting a new conversation from a project binds that thread to the project and records MRU,
+    //    while clicking top-level New Conversation under "All projects" always starts cleanly as "No project".
     h.send(Msg::NewProjectConversation("alpha-api".into()));
     let alpha_conv = current(&h);
     assert_eq!(h.program().last_project.as_deref(), Some("alpha-api"));
@@ -1157,62 +1158,128 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
     h.send(Msg::NewConversation);
     let blank1 = current(&h);
     assert_ne!(blank1, alpha_conv);
-    assert_eq!(h.program().conversation(blank1).unwrap().project.as_deref(), Some("alpha-api"));
-    assert!(h.texts(w).iter().any(|t| t == "Alpha API"), "{:?}", h.texts(w));
+    assert_eq!(h.program().conversation(blank1).unwrap().project, None);
+    assert!(h.texts(w).iter().any(|t| t == "No project"), "{:?}", h.texts(w));
 
-    // 2. Interacting with (opening) an existing conversation in beta-svc switches the remembered default,
-    //    and clicking New Conversation refreshes the untouched blank conversation to beta-svc.
-    h.send(Msg::Show(Page::Conversation(beta_existing)));
-    assert_eq!(h.program().last_project.as_deref(), Some("beta-svc"));
+    // 2. Filtering the sidebar to beta-svc makes New Conversation explicitly bind to beta-svc.
+    h.send(Msg::SidebarProjectFilter(tasuke_window::app::SidebarProjectFilter::Project("beta-svc".into())));
     h.send(Msg::NewConversation);
     let blank2 = current(&h);
     assert_eq!(blank2, blank1, "untouched empty conversation is reused");
     assert_eq!(h.program().conversation(blank2).unwrap().project.as_deref(), Some("beta-svc"));
     assert!(h.texts(w).iter().any(|t| t == "Beta Service"), "{:?}", h.texts(w));
 
-    // 3. Explicitly detaching the blank conversation to No project does NOT snap back when revisiting New Conversation.
-    h.send(Msg::SetConversationProject(blank2, None));
-    assert_eq!(h.program().conversation(blank2).unwrap().project, None);
-    h.send(Msg::Show(Page::Models));
+    // 3. Returning the sidebar filter to All projects makes New Conversation start cleanly as No project again.
+    h.send(Msg::SidebarProjectFilter(tasuke_window::app::SidebarProjectFilter::All));
     h.send(Msg::NewConversation);
     assert_eq!(current(&h), blank2);
     assert_eq!(h.program().conversation(blank2).unwrap().project, None);
     assert!(h.texts(w).iter().any(|t| t == "No project"), "{:?}", h.texts(w));
 
-    // 4. Sending that one-off No-project chat leaves beta-svc remembered for the next brand-new conversation.
-    h.send(Msg::Suggest(blank2, "Quick general question".into()));
-    h.advance(Duration::from_secs(20));
-    h.send(Msg::NewConversation);
-    let blank3 = current(&h);
-    assert_ne!(blank3, blank2);
-    assert_eq!(h.program().conversation(blank3).unwrap().project.as_deref(), Some("beta-svc"));
-
-    // 5. Picking alpha-api on a conversation updates the default, and an in-progress draft keeps its own project
-    //    even if the user peeks at a beta-svc conversation before returning via New Conversation.
-    h.send(Msg::SetConversationProject(blank3, Some("alpha-api".into())));
+    // 4. An in-progress draft keeps its explicitly chosen project even if the user peeks elsewhere
+    //    before returning via New Conversation.
+    h.send(Msg::SetConversationProject(blank2, Some("alpha-api".into())));
     assert_eq!(h.program().last_project.as_deref(), Some("alpha-api"));
     h.type_text(w, "Draft question for alpha");
-    assert!(!h.program().conversation(blank3).unwrap().draft.text().trim().is_empty());
+    assert!(!h.program().conversation(blank2).unwrap().draft.text().trim().is_empty());
     h.send(Msg::Show(Page::Conversation(beta_existing)));
     assert_eq!(h.program().last_project.as_deref(), Some("beta-svc"));
     h.send(Msg::NewConversation);
-    assert_eq!(current(&h), blank3);
+    assert_eq!(current(&h), blank2);
     assert_eq!(
-        h.program().conversation(blank3).unwrap().project.as_deref(),
+        h.program().conversation(blank2).unwrap().project.as_deref(),
         Some("alpha-api"),
         "non-empty draft must keep its project"
     );
 
-    // 6. Deleting the remembered project clears last_project so a subsequent new conversation starts unassigned.
-    h.send(Msg::Send(blank3));
+    // 5. Deleting a project clears last_project and leaves new conversations unassigned.
+    h.send(Msg::Send(blank2));
     h.advance(Duration::from_secs(20));
     h.send(Msg::Show(Page::Conversation(beta_existing)));
     assert_eq!(h.program().last_project.as_deref(), Some("beta-svc"));
     h.send(Msg::ProjectDeleteConfirm("beta-svc".into()));
     assert_eq!(h.program().last_project, None);
     h.send(Msg::NewConversation);
-    let blank4 = current(&h);
-    assert_eq!(h.program().conversation(blank4).unwrap().project, None);
+    let blank3 = current(&h);
+    assert_eq!(h.program().conversation(blank3).unwrap().project, None);
+}
+
+#[test]
+fn worktree_toggle_first_send_and_handoff_popover_record_restart_notices() {
+    use tasuke_window::app::{ProjectItem, ProjectPathItem};
+    let mut app = Tasuke::fixture("home").unwrap();
+    let now = app.now();
+    app.projects.push(ProjectItem {
+        id: "sekka".into(),
+        name: "Sekka".into(),
+        paths: vec![
+            ProjectPathItem {
+                path: "/home/alice/sekka".into(),
+                exists: true,
+                git_branch: Some("main".into()),
+                git_repo: None,
+                git_pr: None,
+            },
+            ProjectPathItem {
+                path: "/home/alice/sekka-docs".into(),
+                exists: true,
+                git_branch: None,
+                git_repo: None,
+                git_pr: None,
+            },
+        ],
+        description: "Sekka OS".into(),
+        last_used: now,
+    });
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+
+    // 1. New project thread shows Local | Worktree toggle; flipping Worktree does not create anything yet.
+    h.send(Msg::NewProjectConversation("sekka".into()));
+    let cid = current(&h);
+    assert!(h.find_id(w, "wt-mode-local").is_some(), "expected Local button");
+    assert!(h.find_id(w, "wt-mode-worktree").is_some(), "expected Worktree button");
+    assert!(h.texts(w).iter().any(|t| t.contains("+1 tracked")), "{:?}", h.texts(w));
+
+    h.send(Msg::SetPendingWorktree(cid, true));
+    assert!(h.program().conversation(cid).unwrap().pending_worktree);
+    assert!(h.program().conversation(cid).unwrap().worktree.is_none());
+    assert!(h.find_id(w, "pending-wt-branch").is_some());
+
+    // 2. Sending the first message creates the worktree and attaches it to the conversation.
+    h.send(Msg::PendingWorktreeBranch(cid, "tasuke/fix-sidebar".into()));
+    h.type_text(w, "Fix sidebar worktree chip");
+    h.send(Msg::Send(cid));
+    h.advance(Duration::from_secs(20));
+
+    let wt = h.program().conversation(cid).unwrap().worktree.clone().expect("worktree attached on first send");
+    assert_eq!(wt.branch, "tasuke/fix-sidebar");
+    assert!(h.texts(w).iter().any(|t| t.contains("⎇ tasuke/fix-sidebar · worktree of Sekka")), "{:?}", h.texts(w));
+
+    // 3. Opening the worktree popover and switching back to local checkout records a restart notice.
+    h.send(Msg::WorktreePopoverOpen(cid));
+    assert!(h.find_id(w, "worktree-switch-local").is_some());
+    assert!(h.find_id(w, "worktree-remove-btn").is_some());
+    h.send(Msg::WorktreeSwitchLocal(cid));
+    assert!(h.program().conversation(cid).unwrap().worktree.is_none());
+    assert!(
+        h.texts(w).iter().any(|t| t.contains("local checkout") && t.contains("history replayed")),
+        "{:?}",
+        h.texts(w)
+    );
+
+    // 4. Moving an existing local conversation into a worktree records a restart notice too.
+    h.send(Msg::WorktreePopoverOpen(cid));
+    assert!(h.find_id(w, "worktree-popover-submit").is_some());
+    h.send(Msg::WorktreePopoverBranch("tasuke/handoff-test".into()));
+    h.send(Msg::WorktreeMoveSubmit(cid));
+    let wt2 = h.program().conversation(cid).unwrap().worktree.clone().expect("moved into worktree");
+    assert_eq!(wt2.branch, "tasuke/handoff-test");
+    assert!(
+        h.texts(w).iter().any(|t| t.contains("tasuke/handoff-test") && t.contains("history replayed")),
+        "{:?}",
+        h.texts(w)
+    );
 }
 
 /// The message box is in the middle of the first page and at the window's
@@ -1448,7 +1515,8 @@ fn what_a_backup_has_opens_where_it_is_now() {
     let all = h.texts(w).join("\n");
     assert!(all.contains("It's the same as what Tasuke remembers now."), "{all}");
     assert!(all.contains("There were no notes then, only your projects."), "{all}");
-    assert!(h.click_text(w, name), "{all}");
+    // Click the backup row's description (the project name also appears in the sidebar filter chip).
+    assert!(h.click_text(w, "Classic WoW leveling addons"), "{all}");
     assert_eq!(h.program().page, Page::Projects);
     let all = h.texts(w).join("\n");
     assert!(all.contains(name) && all.contains("New conversation"), "{all}");
@@ -2001,14 +2069,14 @@ fn machines_page_starts_remote_chat_guards_tools_only_and_handles_approvals() {
     let rem_id = current(&h);
     assert_eq!(h.program().conversation(rem_id).unwrap().remote_machine(), Some("sekka-5090"));
 
-    // Remote permissions panel omits Bypass, Screen, Clipboard, and Desktop control,
-    // clamps Bypass -> Auto, and leaves local chat defaults untouched.
+    // Remote permissions panel exposes Bypass while still omitting Screen, Clipboard,
+    // and Desktop control, and leaves local chat defaults untouched.
     h.send(Msg::PermissionsOpen(rem_id));
     assert!(h.find_id(w, "permission-desktop").is_none());
     assert!(h.find_id(w, "permission-screen").is_none());
     h.send(Msg::CommandMode(rem_id, 3));
     let rem_c = h.program().conversation(rem_id).unwrap();
-    assert_eq!(rem_c.permission_mode, tasuke_models::PermissionMode::Auto);
+    assert_eq!(rem_c.permission_mode, tasuke_models::PermissionMode::Bypass);
     assert!(!rem_c.desktop && !rem_c.screen_vision && !rem_c.clipboard);
     assert!(h.program().tools_panel.chat_defaults.is_none());
     h.send(Msg::ComposerPanelClose);
@@ -3370,6 +3438,9 @@ fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
         subscribed: false,
         shared_models_port: None,
         shared_models: vec![],
+        available_models: None,
+        web_port: None,
+        web_urls: vec![],
         telemetry: None,
         telemetry_unsupported: false,
     });
@@ -3495,6 +3566,9 @@ fn fleet_shared_models_appear_in_picker_and_machines_page_and_survive_local_poll
         local_port: 8739,
         local_share_models: false,
         local_models_port: 8738,
+        local_web_enabled: false,
+        local_web_port: 8740,
+        local_web_urls: Vec::new(),
         local_telemetry: None,
     })));
 
@@ -3907,6 +3981,127 @@ fn machines_page_renders_live_telemetry_and_expandable_pc_life() {
 }
 
 #[test]
+fn remote_sidebar_reconciliation_lazy_load_metadata_models_and_web_pairing() {
+    use tasuke_models::{CloudProvider, ThinkingEffort};
+    use tasuke_window::app::{
+        MachinesSnapshot, Msg, Page, PeerAvailableModels, PeerModelOption, PeerProviderModels, RemoteSessionItem,
+    };
+
+    let app = Tasuke::fixture("machines").expect("machines fixture");
+    let mut h = harness_from(app);
+    let w = h.window();
+
+    let mut machines = h.program().machines.machines.clone();
+    let gpu = machines.iter_mut().find(|m| m.name == "sekka-5090").expect("sekka-5090");
+    gpu.available_models = Some(PeerAvailableModels {
+        active_model: Some("gemma-4-31b".into()),
+        active_provider: None,
+        active_effort: None,
+        local: vec![PeerModelOption {
+            id: "gemma-4-31b".into(),
+            name: "Gemma 4 31B".into(),
+            provider: None,
+            vision: true,
+            loaded: true,
+            effort_supported: true,
+        }],
+        cloud: vec![PeerProviderModels {
+            provider: CloudProvider::Anthropic,
+            label: "Anthropic".into(),
+            connected: true,
+            models: vec![PeerModelOption {
+                id: "claude-sonnet-5-5".into(),
+                name: "Claude Sonnet 5.5".into(),
+                provider: Some(CloudProvider::Anthropic),
+                vision: true,
+                loaded: false,
+                effort_supported: true,
+            }],
+        }],
+    });
+    gpu.sessions.push(RemoteSessionItem {
+        id: "rem-lazy-1".into(),
+        title: "Lazy tower session".into(),
+        project: Some("sekka".into()),
+        created: 1000,
+        updated: 2000,
+        running: false,
+        pinned: true,
+        completed: false,
+    });
+
+    h.send(Msg::MachinesLoaded(Ok(MachinesSnapshot {
+        machines,
+        local_remote_enabled: true,
+        local_port: 8739,
+        local_share_models: false,
+        local_models_port: 8738,
+        local_web_enabled: false,
+        local_web_port: 8740,
+        local_web_urls: Vec::new(),
+        local_telemetry: None,
+    })));
+
+    // Web UI enable & Pair phone controls live in the Machines local banner.
+    let web_btn = h.find_id(w, "machines-toggle-web").expect("Enable web button");
+    h.click(w, web_btn.center());
+    assert!(h.program().machines.local_web_enabled);
+    let pair_btn = h.find_id(w, "machines-pair-phone").expect("Pair phone button");
+    h.click(w, pair_btn.center());
+    assert!(h.program().machines.web_pair_code.is_some());
+    assert!(h.texts(w).iter().any(|t| t == "ABCD-2345"));
+
+    // Peer session reconciled into unified sidebar as a lazy stub.
+    let lazy_id = h
+        .program()
+        .conversations
+        .iter()
+        .find(|c| c.remote.as_ref().is_some_and(|r| r.session_id.as_deref() == Some("rem-lazy-1")))
+        .expect("lazy peer session in sidebar")
+        .id;
+    assert!(h.program().conversation(lazy_id).unwrap().pinned);
+    assert!(!h.program().conversation(lazy_id).unwrap().remote.as_ref().unwrap().transcript_loaded);
+
+    // Selecting it lazy-loads its transcript.
+    h.send(Msg::Show(Page::Conversation(lazy_id)));
+    assert!(h.program().conversation(lazy_id).unwrap().remote.as_ref().unwrap().transcript_loaded);
+    assert!(!h.program().conversation(lazy_id).unwrap().is_empty());
+
+    // Remote Rename, Pin, Completed work cleanly.
+    h.send(Msg::Rename(lazy_id));
+    h.send(Msg::RenameDraft("Renamed on laptop".into()));
+    h.send(Msg::RenameSave);
+    assert_eq!(h.program().conversation(lazy_id).unwrap().title, "Renamed on laptop");
+
+    // Marking completed refuses while waiting on an approval, then succeeds once settled.
+    let pending_busy = h.program().conversation(lazy_id).unwrap().needs_you()
+        || h.program().conversation(lazy_id).unwrap().is_busy();
+    if pending_busy {
+        h.send(Msg::SetCompleted(lazy_id, true));
+        assert!(!h.program().conversation(lazy_id).unwrap().completed);
+        let settled = tasuke_window::fixture::remote_session_replay("rem-s1", h.program().now()).0;
+        let conv = h.program_mut().conversation_mut(lazy_id).unwrap();
+        conv.transcript = settled;
+        conv.daemon_running = false;
+    }
+    h.send(Msg::SetCompleted(lazy_id, true));
+    assert!(h.program().conversation(lazy_id).unwrap().completed);
+    assert!(!h.program().conversation(lazy_id).unwrap().pinned);
+
+    // Remote model and thinking effort selection via composer machine popover.
+    h.send(Msg::MachinePickerOpen(lazy_id));
+    let model_row = h
+        .find_id(w, "remote-model-anthropic-claude-sonnet-5-5")
+        .expect("peer cloud model row");
+    h.click(w, model_row.center());
+    let r = h.program().conversation(lazy_id).unwrap().remote.as_ref().unwrap();
+    assert_eq!(r.provider, Some(CloudProvider::Anthropic));
+    assert_eq!(r.model.as_deref(), Some("claude-sonnet-5-5"));
+    h.send(Msg::RemoteSelectEffort(lazy_id, Some(ThinkingEffort::High)));
+    assert_eq!(h.program().conversation(lazy_id).unwrap().remote.as_ref().unwrap().effort, Some(ThinkingEffort::High));
+}
+
+#[test]
 fn empty_session_home_reflects_active_project() {
     use tasuke_window::app::{ProjectItem, ProjectPathItem};
 
@@ -4099,6 +4294,117 @@ fn session_search_palette_find_bar_auto_expand_and_sidebar_snippets() {
     assert!(h.program().transcript_find.open);
     assert_eq!(h.program().transcript_find.query, "PCM 0");
     assert!(h.texts(w).iter().any(|t| t == "1 / 1"));
+}
+
+#[test]
+fn sidebar_project_filter_chips_surface_imported_projects_and_filter_threads() {
+    use tasuke_window::app::{ProjectItem, ProjectPathItem, ProjectPickerTarget, SidebarProjectFilter};
+
+    // Without projects, the filter bar stays absent.
+    let base = Tasuke::fixture("home").expect("home fixture");
+    let h_empty = harness_from(base);
+    assert!(h_empty.find_id(h_empty.window(), "sidebar-project-filter").is_none());
+
+    // Seed 9 projects (including imported ones with 0 active threads and one with only a completed thread).
+    let mut app = Tasuke::fixture("home").expect("home fixture");
+    let now = app.now();
+    let specs = [
+        ("tasuke", "Tasuke", 1),
+        ("sekka-os", "Sekka OS", 2),
+        ("hako-files", "Hako Files", 3),
+        ("koe-voice", "Koe Voice", 4),
+        ("aizome-kit", "Aizome Kit", 5),
+        ("yukimi-shell", "Yukimi", 6),
+        ("old-alpha", "Old Alpha", 7),
+        ("old-beta", "Old Beta", 8),
+        ("old-gamma", "Old Gamma", 9),
+    ];
+    for (id, name, hours_ago) in specs {
+        app.projects.push(ProjectItem {
+            id: id.into(),
+            name: name.into(),
+            paths: vec![ProjectPathItem {
+                path: format!("/home/alice/work/{id}"),
+                exists: true,
+                git_branch: Some("main".into()),
+                git_repo: None,
+                git_pr: None,
+            }],
+            description: String::new(),
+            last_used: now - hours_ago * 3_600_000,
+        });
+    }
+    // Assign one existing thread to `sekka-os` and mark it completed so we test imported settled threads.
+    let settled_title = {
+        let c = app
+            .conversations
+            .iter_mut()
+            .find(|c| !c.is_empty() && !c.needs_you() && !c.is_busy())
+            .expect("a recent conversation");
+        c.project = Some("sekka-os".into());
+        c.completed = true;
+        c.title.clone()
+    };
+
+    let mut h = harness_from(app);
+    let w = h.window();
+
+    // Filter chips appear right under Search, showing top 6 MRU projects + No project + overflow "+3 more",
+    // WITHOUT creating empty project group stacks in the thread list.
+    assert!(h.find_id(w, "sidebar-project-filter").is_some());
+    assert!(h.find_id(w, "sidebar-filter-all").is_some());
+    assert!(h.find_id(w, "sidebar-filter-project-tasuke").is_some());
+    assert!(h.find_id(w, "sidebar-filter-project-sekka-os").is_some());
+    assert!(h.find_id(w, "sidebar-filter-unassigned").is_some());
+    assert!(h.find_id(w, "sidebar-filter-more").is_some());
+    assert!(h.find_id(w, "group-tasuke").is_none(), "empty imported projects should not add group stacks");
+    assert!(h.texts(w).iter().any(|t| t == "+3 more"), "{:?}", h.texts(w));
+
+    // Clicking an empty imported project chip filters out unassigned threads and offers New conversation.
+    let tasuke_chip = h.find_id(w, "sidebar-filter-project-tasuke").expect("tasuke chip");
+    h.click(w, tasuke_chip.center());
+    assert_eq!(h.program().sidebar_project_filter, SidebarProjectFilter::Project("tasuke".into()));
+    assert!(h.texts(w).iter().any(|t| t == "No conversations in Tasuke yet."), "{:?}", h.texts(w));
+    assert!(h.find_id(w, "sidebar-filter-empty-new").is_some());
+    assert!(h.find_id(w, "group-").is_none(), "unassigned group hidden while filtered to tasuke");
+
+    // Starting a new conversation while filtered to `tasuke` attaches `tasuke` automatically.
+    h.send(Msg::NewConversation);
+    let new_cid = current(&h);
+    assert_eq!(h.program().conversation(new_cid).unwrap().project.as_deref(), Some("tasuke"));
+
+    // Clicking `sekka-os` (which only has a completed thread) auto-opens Completed so it's visible immediately.
+    let sekka_chip = h.find_id(w, "sidebar-filter-project-sekka-os").expect("sekka chip");
+    h.click(w, sekka_chip.center());
+    assert_eq!(h.program().sidebar_project_filter, SidebarProjectFilter::Project("sekka-os".into()));
+    assert!(h.texts(w).iter().any(|t| t == &settled_title), "settled thread should auto-expand: {:?}", h.texts(w));
+
+    // Clicking "+3 more" opens the searchable SidebarFilter project picker; picking an overflowed project
+    // filters to it and surfaces its chip in the visible bar.
+    let more_chip = h.find_id(w, "sidebar-filter-more").expect("+3 more chip");
+    h.click(w, more_chip.center());
+    assert_eq!(
+        h.program().project_picker.as_ref().map(|p| p.target),
+        Some(ProjectPickerTarget::SidebarFilter)
+    );
+    h.send(Msg::ProjectPickerQuery("gamma".into()));
+    h.send(Msg::ProjectPickerSubmit);
+    assert_eq!(h.program().sidebar_project_filter, SidebarProjectFilter::Project("old-gamma".into()));
+    assert!(h.find_id(w, "sidebar-filter-project-old-gamma").is_some(), "active overflow project promoted to bar");
+
+    // Deleting the actively filtered project resets the sidebar filter to All.
+    h.send(Msg::ProjectDeleteConfirm("old-gamma".into()));
+    assert_eq!(h.program().sidebar_project_filter, SidebarProjectFilter::All);
+
+    // Clicking "No project" filters to unassigned threads; clicking "All projects" restores all.
+    let none_chip = h.find_id(w, "sidebar-filter-unassigned").expect("no project chip");
+    h.click(w, none_chip.center());
+    assert_eq!(h.program().sidebar_project_filter, SidebarProjectFilter::Unassigned);
+    assert!(!h.texts(w).iter().any(|t| t == &settled_title));
+
+    let all_chip = h.find_id(w, "sidebar-filter-all").expect("all projects chip");
+    h.click(w, all_chip.center());
+    assert_eq!(h.program().sidebar_project_filter, SidebarProjectFilter::All);
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {

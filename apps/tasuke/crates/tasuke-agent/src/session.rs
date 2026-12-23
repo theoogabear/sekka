@@ -19,6 +19,27 @@ use crate::options::DataDir;
 const FORMAT: u32 = 1;
 const TITLE_CHARS: usize = 60;
 
+/// Persistent git worktree bound to a conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    pub repo_root: PathBuf,
+}
+
+/// Last saved external wrapper session state (Antigravity ACP or Claude Code CLI),
+/// including the `cwd` and `project` it was created with so a scope change
+/// forces a clean restart instead of resuming in a stale workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WrapperSessionState {
+    pub session_id: String,
+    pub synced_turn: TurnNumber,
+    pub cwd: Option<String>,
+    pub project: Option<String>,
+}
+
 /// One line of a session file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -61,6 +82,11 @@ pub(crate) enum Record {
         project: Option<String>,
         at: Timestamp,
     },
+    /// Persistent git worktree attached to (or detached from) this session.
+    Worktree {
+        worktree: Option<SessionWorktree>,
+        at: Timestamp,
+    },
     /// Whether the user marked this session completed (moved out of active groups).
     Completed {
         completed: bool,
@@ -72,19 +98,29 @@ pub(crate) enum Record {
         at: Timestamp,
     },
     /// Official ACP session ID (e.g. Google Antigravity) associated with this conversation.
+    /// An empty `session_id` explicitly invalidates any prior ACP session (e.g. on `cwd` change).
     AcpSession {
         session_id: String,
         /// Last canonical Tasuke turn number known to be synced into this ACP session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         synced_turn: Option<TurnNumber>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
         at: Timestamp,
     },
     /// Official Claude Code CLI session ID associated with this conversation.
+    /// An empty `session_id` explicitly invalidates any prior Claude session (e.g. on `cwd` change).
     ClaudeSession {
         session_id: String,
         /// Last canonical Tasuke turn number known to be synced into this Claude session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         synced_turn: Option<TurnNumber>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
         at: Timestamp,
     },
     /// Provenance marker for a conversation imported from an external app
@@ -114,6 +150,7 @@ pub struct Session {
     title_explicit: bool,
     title_manual: bool,
     project: Option<String>,
+    worktree: Option<SessionWorktree>,
     completed: bool,
     pinned: bool,
     created: Timestamp,
@@ -253,6 +290,7 @@ impl Session {
             title_explicit: false,
             title_manual: false,
             project: clean_project,
+            worktree: None,
             completed: false,
             pinned: false,
             created,
@@ -279,6 +317,7 @@ impl Session {
         let mut title_explicit = false;
         let mut title_manual = false;
         let mut project = None;
+        let mut worktree = None;
         let mut completed = false;
         let mut pinned = false;
         let file = File::open(&path)?;
@@ -290,9 +329,16 @@ impl Session {
             }
             let need_head = title.is_empty() && idx < 64;
             let is_project = trimmed.contains("\"kind\":\"project\"");
+            let is_worktree = trimmed.contains("\"kind\":\"worktree\"");
             let is_completed = trimmed.contains("\"kind\":\"completed\"");
             let is_pinned = trimmed.contains("\"kind\":\"pinned\"");
-            if !need_head && !is_project && !is_completed && !is_pinned && !trimmed.contains("\"kind\":\"title\"") {
+            if !need_head
+                && !is_project
+                && !is_worktree
+                && !is_completed
+                && !is_pinned
+                && !trimmed.contains("\"kind\":\"title\"")
+            {
                 continue;
             }
             if let Ok(record) = serde_json::from_str::<Record>(trimmed) {
@@ -307,6 +353,7 @@ impl Session {
                         title_manual = !auto;
                     }
                     Record::Project { project: p, .. } => project = p,
+                    Record::Worktree { worktree: wt, .. } => worktree = wt,
                     Record::Completed { completed: done, .. } => completed = done,
                     Record::Pinned { pinned: pin, .. } => pinned = pin,
                     _ => {}
@@ -320,6 +367,7 @@ impl Session {
             title_explicit,
             title_manual,
             project,
+            worktree,
             completed,
             pinned,
             created: created.unwrap_or(updated),
@@ -418,15 +466,86 @@ impl Session {
     }
 
     /// Attach this session to `project` (or detach with `None`), persisted to
-    /// the session's append-only `.jsonl`.
+    /// the session's append-only `.jsonl`. Changing the project also detaches
+    /// any worktree from the previous project and invalidates cached wrapper
+    /// sessions so the next turn starts cleanly in the new scope.
     pub fn set_project(&mut self, project: Option<&str>) -> io::Result<()> {
         let clean = project
             .map(crate::projects::normalize_project_id)
             .filter(|p| !p.is_empty());
+        let changed = self.project != clean;
+        let now = Timestamp::now();
         let mut w = Writer::open(self)?;
-        w.append(&Record::Project { project: clean.clone(), at: Timestamp::now() })?;
+        w.append(&Record::Project { project: clean.clone(), at: now })?;
+        if changed {
+            if self.worktree.is_some() {
+                w.append(&Record::Worktree { worktree: None, at: now })?;
+                self.worktree = None;
+            }
+            w.append(&Record::AcpSession {
+                session_id: String::new(),
+                synced_turn: None,
+                cwd: None,
+                project: clean.clone(),
+                at: now,
+            })?;
+            w.append(&Record::ClaudeSession {
+                session_id: String::new(),
+                synced_turn: None,
+                cwd: None,
+                project: clean.clone(),
+                at: now,
+            })?;
+        }
         w.sync()?;
         self.project = clean;
+        Ok(())
+    }
+
+    /// Persistent git worktree attached to this session, if any.
+    pub fn worktree(&self) -> Option<&SessionWorktree> {
+        self.worktree.as_ref()
+    }
+
+    /// Attach a persistent git worktree to this session (or detach back to the
+    /// project's local checkout with `None`). Invalidates cached external
+    /// wrapper sessions so the next turn starts cleanly in the new `cwd`.
+    pub fn set_worktree(&mut self, worktree: Option<SessionWorktree>) -> io::Result<()> {
+        let changed = self.worktree != worktree;
+        let now = Timestamp::now();
+        let mut w = Writer::open(self)?;
+        w.append(&Record::Worktree { worktree: worktree.clone(), at: now })?;
+        if changed {
+            w.append(&Record::AcpSession {
+                session_id: String::new(),
+                synced_turn: None,
+                cwd: None,
+                project: self.project.clone(),
+                at: now,
+            })?;
+            w.append(&Record::ClaudeSession {
+                session_id: String::new(),
+                synced_turn: None,
+                cwd: None,
+                project: self.project.clone(),
+                at: now,
+            })?;
+        }
+        w.sync()?;
+        self.worktree = worktree;
+        Ok(())
+    }
+
+    /// Append an informational system notice into the session transcript
+    /// (for example when restarting in a new worktree or project scope).
+    pub fn record_notice(&mut self, text: impl Into<String>) -> io::Result<()> {
+        let last_turn = self.history().map(|(_, last)| last).unwrap_or(TurnNumber(0));
+        let mut w = Writer::open(self)?;
+        w.append(&Record::Event {
+            turn: last_turn,
+            event: Event::Notice { level: crate::event::Level::Info, text: text.into() },
+        })?;
+        w.sync()?;
         Ok(())
     }
 
@@ -482,10 +601,12 @@ impl Session {
         &self.path
     }
 
-    /// Last official ACP session ID and last synced turn saved for this conversation.
-    pub(crate) fn acp_session_state(&self) -> Option<(String, TurnNumber)> {
+    /// Last official ACP session state saved for this conversation, if still valid.
+    pub(crate) fn acp_session_state(&self) -> Option<WrapperSessionState> {
         self.wrapper_session_state(|r| match r {
-            Record::AcpSession { session_id, synced_turn, .. } => Some((session_id.as_str(), *synced_turn)),
+            Record::AcpSession { session_id, synced_turn, cwd, project, .. } => {
+                Some((session_id.as_str(), *synced_turn, cwd.as_deref(), project.as_deref()))
+            }
             _ => None,
         })
     }
@@ -493,13 +614,15 @@ impl Session {
     /// Last official ACP session ID saved for this conversation, if any.
     #[cfg(test)]
     pub(crate) fn acp_session_id(&self) -> Option<String> {
-        self.acp_session_state().map(|(id, _)| id)
+        self.acp_session_state().map(|s| s.session_id)
     }
 
-    /// Last official Claude Code CLI session ID and last synced turn saved for this conversation.
-    pub(crate) fn claude_session_state(&self) -> Option<(String, TurnNumber)> {
+    /// Last official Claude Code CLI session state saved for this conversation, if still valid.
+    pub(crate) fn claude_session_state(&self) -> Option<WrapperSessionState> {
         self.wrapper_session_state(|r| match r {
-            Record::ClaudeSession { session_id, synced_turn, .. } => Some((session_id.as_str(), *synced_turn)),
+            Record::ClaudeSession { session_id, synced_turn, cwd, project, .. } => {
+                Some((session_id.as_str(), *synced_turn, cwd.as_deref(), project.as_deref()))
+            }
             _ => None,
         })
     }
@@ -507,25 +630,32 @@ impl Session {
     /// Last official Claude Code CLI session ID saved for this conversation, if any.
     #[cfg(test)]
     pub(crate) fn claude_session_id(&self) -> Option<String> {
-        self.claude_session_state().map(|(id, _)| id)
+        self.claude_session_state().map(|s| s.session_id)
     }
 
     fn wrapper_session_state(
         &self,
-        extract: impl Fn(&Record) -> Option<(&str, Option<TurnNumber>)>,
-    ) -> Option<(String, TurnNumber)> {
-        let mut last: Option<(String, TurnNumber)> = None;
+        extract: impl Fn(&Record) -> Option<(&str, Option<TurnNumber>, Option<&str>, Option<&str>)>,
+    ) -> Option<WrapperSessionState> {
+        let mut last: Option<WrapperSessionState> = None;
         let mut current_turn = TurnNumber(0);
         if let Ok(records) = read_records(&self.path) {
             for r in &records {
                 if let Record::User { turn, .. } = r {
                     current_turn = current_turn.max(*turn);
                 }
-                if let Some((session_id, synced_turn)) = extract(r)
-                    && !session_id.is_empty()
-                {
-                    let synced = synced_turn.unwrap_or(current_turn);
-                    last = Some((session_id.to_owned(), synced));
+                if let Some((session_id, synced_turn, cwd, project)) = extract(r) {
+                    if session_id.is_empty() {
+                        last = None;
+                    } else {
+                        let synced = synced_turn.unwrap_or(current_turn);
+                        last = Some(WrapperSessionState {
+                            session_id: session_id.to_owned(),
+                            synced_turn: synced,
+                            cwd: cwd.map(str::to_owned),
+                            project: project.map(str::to_owned),
+                        });
+                    }
                 }
             }
         }
@@ -1345,6 +1475,8 @@ mod tests {
         w.append(&Record::ClaudeSession {
             session_id: "cc-1".into(),
             synced_turn: Some(TurnNumber(1)),
+            cwd: None,
+            project: None,
             at: Timestamp::now(),
         })
         .unwrap();
@@ -1359,7 +1491,15 @@ mod tests {
         w.append(&Record::User { turn: TurnNumber(3), text: "Now run tests".into(), attachments: vec![], at: Timestamp::now() }).unwrap();
         drop(w);
 
-        assert_eq!(s.claude_session_state(), Some(("cc-1".into(), TurnNumber(1))));
+        assert_eq!(
+            s.claude_session_state(),
+            Some(WrapperSessionState {
+                session_id: "cc-1".into(),
+                synced_turn: TurnNumber(1),
+                cwd: None,
+                project: None,
+            })
+        );
         let delta = s.handoff_transcript_between(TurnNumber(1), TurnNumber(3), HANDOFF_MAX_CHARS).unwrap();
         assert!(!delta.contains("Check cargo.toml"), "already synced turn 1 should not be re-injected: {delta}");
         assert!(delta.contains("Switch target to x86_64"), "{delta}");

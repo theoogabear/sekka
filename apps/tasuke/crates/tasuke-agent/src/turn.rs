@@ -137,6 +137,14 @@ pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Con
     if options.project.is_none() {
         options.project = session.project().map(str::to_owned);
     }
+    if let Some(wt) = session.worktree() {
+        if options.working_dir.is_none() && wt.path.is_dir() {
+            options.working_dir = Some(wt.path.clone());
+        }
+        if options.worktree_branch.is_none() {
+            options.worktree_branch = Some(wt.branch.clone());
+        }
+    }
     if let Some(pid) = options.project.as_deref()
         && let Ok(mut mem) = Memory::load(&options.data_dir)
     {

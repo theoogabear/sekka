@@ -23,6 +23,7 @@ mod projects;
 mod table;
 mod tools_cmd;
 mod usage_cmd;
+mod web;
 
 const USAGE: &str = "\
 usage: tasuke COMMAND [options]
@@ -54,6 +55,8 @@ usage: tasuke COMMAND [options]
                                        manage or inspect the background agent daemon
   machines [list|status|models|share-models|run]
                                        discover peers, share local models, and run remote tools
+  web [status|enable|disable|pair|devices|revoke]
+                                       manage the mobile/web gateway and paired browser devices
   mcp-serve [options]                  serve Tasuke-unique tools over stdio MCP for wrapper harnesses
   sessions [list|search QUERY] [--json] list or full-text search saved conversations
   hud [open|close|status]              open, close, or check the click-through Jarvis HUD
@@ -93,6 +96,7 @@ fn main() -> ExitCode {
         "checkup" => checkup::run(rest),
         "daemon" => daemon::run_daemon(rest),
         "machines" | "machine" => machines::run(rest),
+        "web" => web::run(rest),
         "mcp-serve" => mcp_serve::run(rest),
         "sessions" | "session" => daemon::run_sessions(rest),
         "hud" => daemon::run_hud(rest),

@@ -181,6 +181,7 @@ fn window_discovers_peer_daemon_runs_remote_turn_and_approves_tool_card() {
             tailnet,
             bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
             bind_models: None,
+            bind_web: None,
             models_upstream: None,
         }),
     };

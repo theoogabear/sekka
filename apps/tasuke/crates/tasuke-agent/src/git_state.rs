@@ -120,6 +120,8 @@ pub struct RepoSnapshot {
     pub default_branch: String,
     pub fingerprint: u64,
     pub worktrees: Vec<WorktreeInfo>,
+    #[serde(default)]
+    pub worktrees_truncated: bool,
     pub branches: Vec<BranchInfo>,
     pub fetched_at_secs: u64,
 }
@@ -599,6 +601,7 @@ pub fn inspect_repo(root: &Path, pr_bases: &HashMap<String, String>) -> Option<R
 
     let wt_out = git_cmd(root, &["worktree", "list", "--porcelain"]).unwrap_or_default();
     let raw_wts = parse_worktrees(&wt_out);
+    let worktrees_truncated = raw_wts.len() > MAX_WORKTREES;
 
     let mut worktrees = Vec::with_capacity(raw_wts.len().min(MAX_WORKTREES));
     let mut wt_by_branch: HashMap<String, String> = HashMap::new();
@@ -821,6 +824,7 @@ pub fn inspect_repo(root: &Path, pr_bases: &HashMap<String, String>) -> Option<R
         default_branch,
         fingerprint,
         worktrees,
+        worktrees_truncated,
         branches,
         fetched_at_secs,
     })

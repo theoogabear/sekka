@@ -1182,6 +1182,34 @@ impl Memory {
         self.prompt_block_for(None, None)
     }
 
+    /// Clean-slate memory prompt block for unassigned ("No project") chats:
+    /// emits only explicitly pinned global notes and notes tagged to
+    /// `active_session`—never unpinned global notes, never project working
+    /// state, and never custom SQL schemas. Full memory remains pull-accessible
+    /// via `recall_memory` and `memory_query`.
+    pub fn prompt_block_for_unassigned(&self, active_session: Option<&str>) -> String {
+        let sess = active_session.map(str::trim).filter(|s| !s.is_empty());
+        let budget = MAX_PROMPT_CHARS;
+        let mut used = 0usize;
+        let mut note_lines: Vec<(usize, String)> = Vec::new();
+
+        for (idx, n) in self.notes.iter().enumerate().rev() {
+            let session_hit = sess.is_some_and(|s| n.sessions.iter().any(|ns| ns == s));
+            let pinned_global = n.global && n.pinned;
+            if !session_hit && !pinned_global {
+                continue;
+            }
+            let line = format_prompt_note(n);
+            if used + line.len() > budget {
+                continue;
+            }
+            used += line.len() + 1;
+            note_lines.push((idx, line));
+        }
+        note_lines.sort_by_key(|(idx, _)| *idx);
+        note_lines.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n")
+    }
+
     /// Context-aware memory prompt block for `(active_project, active_session)`:
     /// prioritizes working state & notes tagged with the active project or
     /// session alongside global memories, keeping unrelated project/session
@@ -1196,8 +1224,16 @@ impl Memory {
 
         let mut used = 0usize;
         let mut head = Vec::new();
-        // Prioritize working state matching the active project scope first.
-        let mut state_order: Vec<&StateEntry> = self.states.iter().collect();
+        // Keep project-scoped working state isolated: states whose scope names a
+        // configured project only appear when that exact project is active.
+        let mut state_order: Vec<&StateEntry> = self
+            .states
+            .iter()
+            .filter(|s| {
+                let is_known_project = self.projects.iter().any(|p| p.id == s.scope);
+                !is_known_project || proj.as_deref() == Some(s.scope.as_str())
+            })
+            .collect();
         if let Some(p) = &proj {
             state_order.sort_by_key(|s| usize::from(s.scope != *p));
         }
@@ -2304,6 +2340,34 @@ mod tests {
             assert!(m.table_rows(None, &TableLook { table: own.into(), limit: 1, ..TableLook::default() }).is_err());
             assert!(m.delete_row(own, 1).is_err());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unassigned_prompt_block_drops_project_state_and_unpinned_globals() {
+        let dir = temp_dir("unassigned-clean");
+        let p = dir.join("memory.db");
+        let mut mem = Memory::load_from(&p).unwrap();
+        mem.upsert_project("sekka", "Sekka", &[dir.clone()], "").unwrap();
+        mem.set_state("sekka", "branch", "feat/worktrees").unwrap();
+        mem.add_with("Unpinned global preference", "preference", &[], false).unwrap();
+        mem.add_with("Pinned global rule", "preference", &[], true).unwrap();
+        mem.add_scoped("Only for this session", "note", &[], false, Some(false), &[], &["sess-1".into()]).unwrap();
+
+        let clean = mem.prompt_block_for_unassigned(Some("sess-1"));
+        assert!(clean.contains("Pinned global rule"), "{clean}");
+        assert!(clean.contains("Only for this session"), "{clean}");
+        assert!(!clean.contains("Unpinned global preference"), "{clean}");
+        assert!(!clean.contains("feat/worktrees"), "{clean}");
+
+        // Regular prompt_block_for(None, ...) also excludes project-scoped working state.
+        let general = mem.prompt_block_for(None, None);
+        assert!(!general.contains("feat/worktrees"), "{general}");
+
+        // Active project prompt includes its own working state.
+        let sekka = mem.prompt_block_for(Some("sekka"), None);
+        assert!(sekka.contains("feat/worktrees"), "{sekka}");
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

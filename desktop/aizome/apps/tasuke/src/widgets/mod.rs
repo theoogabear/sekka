@@ -7,3 +7,4 @@ pub mod lists;
 pub mod prose;
 pub mod right_rail;
 pub mod tap;
+pub mod wrap;

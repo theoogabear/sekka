@@ -1,0 +1,17 @@
+{
+  "name": "Tasuke",
+  "short_name": "Tasuke",
+  "description": "Drive your Sekka machines and AI sessions from anywhere on your tailnet.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#101520",
+  "theme_color": "#101520",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

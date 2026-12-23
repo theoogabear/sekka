@@ -536,6 +536,8 @@ mod tests {
             &[Record::AcpSession {
                 session_id: "agy-native".into(),
                 synced_turn: Some(TurnNumber(1)),
+                cwd: None,
+                project: None,
                 at: Timestamp(100),
             }],
         )

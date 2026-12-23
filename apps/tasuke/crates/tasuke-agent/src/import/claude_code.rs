@@ -459,6 +459,8 @@ mod tests {
             &[Record::ClaudeSession {
                 session_id: sid_native.into(),
                 synced_turn: Some(TurnNumber(1)),
+                cwd: None,
+                project: None,
                 at: Timestamp(100),
             }],
         )

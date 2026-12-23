@@ -22,6 +22,7 @@ mod stream;
 pub mod telemetry;
 pub mod tts;
 pub mod voice;
+pub mod web;
 
 pub use chime::{ChimeConfig, ChimeKind, ChimeStyle};
 pub use client::{
@@ -32,8 +33,9 @@ pub use fleet::{DaemonFleetBridge, Fleet, MachineInfo};
 pub use kokoro::{KOKORO_VOICES, resolve_speaker};
 pub use pocket::POCKET_VOICES;
 pub use protocol::{
-    DaemonEvent, DaemonStatus, NodeCapabilities, PROTOCOL_VERSION, RemoteToolResult, Request, Response, ResponseData,
-    SessionSummary, TranscriptEntry, TtsEngineStatus, TurnOverrides, TurnSource,
+    AvailableModels, DaemonEvent, DaemonStatus, MAX_ATTACHMENT_UPLOAD_BYTES, NodeCapabilities, PROTOCOL_VERSION,
+    RemoteModelOption, RemoteProviderModels, RemoteToolResult, Request, Response, ResponseData, SessionSummary,
+    TranscriptEntry, TtsEngineStatus, TurnOverrides, TurnSource, WebDeviceSummary,
 };
 pub use server::{DaemonConfig, DaemonHandle, default_socket_path};
 pub use tts::{

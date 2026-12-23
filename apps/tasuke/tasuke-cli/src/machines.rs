@@ -732,6 +732,8 @@ mod tests {
                     }],
                 }),
                 thin_client_turns: true,
+                web_port: None,
+                web_urls: Vec::new(),
             }),
             error: None,
         };

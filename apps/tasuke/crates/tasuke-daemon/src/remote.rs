@@ -36,11 +36,18 @@ pub const DEFAULT_PORT: u16 = 8739;
 /// when `[remote] share_models = true`.
 pub const DEFAULT_MODELS_PORT: u16 = 8738;
 
+/// The port the daemon's mobile/web gateway listens on when `[remote] web_enabled = true`.
+pub const DEFAULT_WEB_PORT: u16 = 8740;
+
+fn default_true() -> bool {
+    true
+}
+
 /// How long an address keeps the identity tailscaled gave it.
 const WHOIS_TTL: Duration = Duration::from_secs(60);
 
 /// `[remote]` in `~/.config/tasuke/config.toml`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct RemoteSettings {
     /// Listen on the tailnet at all. Off unless the person turns it on.
@@ -52,6 +59,22 @@ pub struct RemoteSettings {
     pub share_models: bool,
     /// The shared-model proxy port; [`DEFAULT_MODELS_PORT`] when unset.
     pub models_port: Option<u16>,
+    /// Allow remote interactive turns from admitted devices to keep `PermissionMode::Bypass`.
+    /// Defaults to `true`. `run_as_root`, desktop/screen/clipboard, and `PR_SET_NO_NEW_PRIVS`
+    /// stay enforced regardless.
+    #[serde(default = "default_true")]
+    pub allow_bypass: bool,
+    /// Serve the embedded mobile-first web gateway and `/api/v1` SSE hub. Opt-in.
+    pub web_enabled: bool,
+    /// The web gateway port; [`DEFAULT_WEB_PORT`] when unset.
+    pub web_port: Option<u16>,
+    /// Require a one-time paired browser cookie on tailnet web connections in addition
+    /// to `tailscale whois`. Defaults to `true`. Loopback listeners always require pairing.
+    #[serde(default = "default_true")]
+    pub web_require_pairing: bool,
+    /// Bind the web gateway to `127.0.0.1:<web_port>` (for fronting with `tailscale serve`
+    /// HTTPS). Loopback connections always require a valid paired device cookie.
+    pub web_bind_loopback: bool,
     /// Tailnet logins allowed in. Empty means only this machine's owner.
     pub allow: Vec<String>,
     /// Optional explicit peer entries (`name = "host"` or `"host:port"`),
@@ -60,6 +83,25 @@ pub struct RemoteSettings {
     pub machines: HashMap<String, String>,
     /// The `tailscale` program, when it isn't on `PATH` or in the system profile.
     pub tailscale: Option<PathBuf>,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> RemoteSettings {
+        RemoteSettings {
+            enabled: false,
+            port: None,
+            share_models: false,
+            models_port: None,
+            allow_bypass: true,
+            web_enabled: false,
+            web_port: None,
+            web_require_pairing: true,
+            web_bind_loopback: false,
+            allow: Vec::new(),
+            machines: HashMap::new(),
+            tailscale: None,
+        }
+    }
 }
 
 impl RemoteSettings {
@@ -77,6 +119,10 @@ impl RemoteSettings {
 
     pub fn models_port(&self) -> u16 {
         self.models_port.unwrap_or(DEFAULT_MODELS_PORT)
+    }
+
+    pub fn web_port(&self) -> u16 {
+        self.web_port.unwrap_or(DEFAULT_WEB_PORT)
     }
 
     /// Update `[remote] share_models` (and optionally `enabled` / `models_port`)
@@ -102,6 +148,42 @@ impl RemoteSettings {
         }
         if let Some(p) = port {
             remote_tbl.insert("models_port".to_owned(), toml::Value::Integer(i64::from(p)));
+        }
+        config.save(paths).map_err(|e| format!("saving {}: {e}", paths.config_file().display()))?;
+        Ok(RemoteSettings::load(paths))
+    }
+
+    /// Update `[remote] web_enabled` (and optionally `enabled`, `web_port`,
+    /// `web_bind_loopback`, and `web_require_pairing`) in `config.toml`.
+    pub fn set_web_enabled(
+        paths: &Paths,
+        enabled: bool,
+        enable_remote: bool,
+        port: Option<u16>,
+        bind_loopback: Option<bool>,
+        require_pairing: Option<bool>,
+    ) -> Result<RemoteSettings, String> {
+        let mut config = Config::load(paths)
+            .map_err(|e| format!("refusing to overwrite malformed {}: {e}", paths.config_file().display()))?;
+        let remote_val = config
+            .other
+            .entry("remote".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let remote_tbl = remote_val
+            .as_table_mut()
+            .ok_or_else(|| "invalid [remote] section in config.toml (expected a table)".to_owned())?;
+        remote_tbl.insert("web_enabled".to_owned(), toml::Value::Boolean(enabled));
+        if enable_remote {
+            remote_tbl.insert("enabled".to_owned(), toml::Value::Boolean(true));
+        }
+        if let Some(p) = port {
+            remote_tbl.insert("web_port".to_owned(), toml::Value::Integer(i64::from(p)));
+        }
+        if let Some(lb) = bind_loopback {
+            remote_tbl.insert("web_bind_loopback".to_owned(), toml::Value::Boolean(lb));
+        }
+        if let Some(req) = require_pairing {
+            remote_tbl.insert("web_require_pairing".to_owned(), toml::Value::Boolean(req));
         }
         config.save(paths).map_err(|e| format!("saving {}: {e}", paths.config_file().display()))?;
         Ok(RemoteSettings::load(paths))
@@ -410,6 +492,9 @@ pub struct RemoteListen {
     /// Exact addresses to bind for the shared-model proxy (tests); otherwise
     /// each tailnet address on [`RemoteSettings::models_port`] when `share_models` is true.
     pub bind_models: Option<Vec<SocketAddr>>,
+    /// Exact addresses to bind for the web/mobile gateway (tests); otherwise
+    /// each tailnet address (or loopback when `web_bind_loopback` is true) on [`RemoteSettings::web_port`].
+    pub bind_web: Option<Vec<SocketAddr>>,
     /// Upstream `llama-server` socket address (tests); otherwise `127.0.0.1:<server.port>`.
     pub models_upstream: Option<SocketAddr>,
 }
@@ -417,10 +502,20 @@ pub struct RemoteListen {
 impl RemoteListen {
     /// From `[remote]`: `None` when it's off, or when tailscale can't be found.
     pub fn from_settings(settings: RemoteSettings) -> Option<RemoteListen> {
-        if !settings.enabled {
+        if !settings.enabled && !(settings.web_enabled && settings.web_bind_loopback) {
             return None;
         }
         let Some(cli) = TailscaleCli::find(settings.tailscale.as_deref()) else {
+            if settings.web_enabled && settings.web_bind_loopback {
+                return Some(RemoteListen {
+                    settings,
+                    tailnet: Arc::new(NoTailnet),
+                    bind: None,
+                    bind_models: None,
+                    bind_web: None,
+                    models_upstream: None,
+                });
+            }
             log::warn!("[remote] is enabled but the tailscale command wasn't found; not listening on the tailnet");
             return None;
         };
@@ -429,8 +524,27 @@ impl RemoteListen {
             tailnet: Arc::new(cli),
             bind: None,
             bind_models: None,
+            bind_web: None,
             models_upstream: None,
         })
+    }
+}
+
+#[derive(Debug)]
+struct NoTailnet;
+
+impl Tailnet for NoTailnet {
+    fn own_addresses(&self) -> io::Result<Vec<IpAddr>> {
+        Err(io::Error::other("tailscale is not installed"))
+    }
+    fn owner(&self) -> io::Result<String> {
+        Err(io::Error::other("tailscale is not installed"))
+    }
+    fn whois(&self, _ip: IpAddr) -> io::Result<Option<Identity>> {
+        Ok(None)
+    }
+    fn peers(&self) -> io::Result<Vec<PeerNode>> {
+        Ok(Vec::new())
     }
 }
 
@@ -441,12 +555,19 @@ pub fn permitted(req: &Request) -> Result<(), String> {
         Request::Ping
         | Request::Status
         | Request::ListSessions
+        | Request::ListModels
         | Request::CreateSession
         | Request::GetTranscript { .. }
+        | Request::RenameSession { .. }
+        | Request::SetSessionPinned { .. }
+        | Request::SetSessionCompleted { .. }
+        | Request::UploadAttachment { .. }
+        | Request::ReadAttachment { .. }
         | Request::Decide { .. }
         | Request::SetTurnMode { .. }
         | Request::Cancel { .. }
         | Request::SetSessionProject { .. }
+        | Request::SetSessionWorktree { .. }
         | Request::RunTool { .. }
         | Request::ApproveTool { .. }
         | Request::GetUsage { .. }
@@ -464,6 +585,9 @@ pub fn permitted(req: &Request) -> Result<(), String> {
         | Request::VoiceSpeak { .. }
         | Request::VoiceChime { .. }
         | Request::SetVoiceSession { .. } => refuse("Voice"),
+        Request::CreateWebPairCode { .. } | Request::ListWebDevices | Request::RevokeWebDevice { .. } => {
+            refuse("Managing paired web devices")
+        }
         Request::ReloadConfig => refuse("Reloading settings"),
         Request::Notify { .. } => refuse("Showing alerts"),
         Request::Shutdown => refuse("Stopping the daemon"),
@@ -472,11 +596,11 @@ pub fn permitted(req: &Request) -> Result<(), String> {
 
 /// Drop the overrides a remote caller may not make: the model's endpoint and
 /// key stay this machine's, and the desktop, screen and clipboard stay off.
+/// Attachment paths are validated against `session.files_dir()` inside `start_turn_inner`.
 pub fn restrict_overrides(o: &mut TurnOverrides) {
     o.base_url = None;
     o.api_key = None;
     o.model_host = None;
-    o.attachments.clear();
     o.desktop_control = Some(false);
     o.screen_vision = Some(false);
     o.clipboard = Some(false);
@@ -484,7 +608,7 @@ pub fn restrict_overrides(o: &mut TurnOverrides) {
 }
 
 /// The last word on a remote turn's options, after every default and override.
-pub fn restrict_options(o: &mut Options) {
+pub fn restrict_options(o: &mut Options, allow_bypass: bool) {
     o.tools.generic.run_as_root = false;
     o.tools.generic.desktop_control = false;
     o.tools.generic.screen_vision = false;
@@ -497,7 +621,7 @@ pub fn restrict_options(o: &mut Options) {
     o.preflight_frame = None;
     o.fleet = None;
     o.model_host = None;
-    if o.effective_permission_mode() == PermissionMode::Bypass {
+    if !allow_bypass && o.effective_permission_mode() == PermissionMode::Bypass {
         o.set_permission_mode(PermissionMode::Auto);
     }
     o.no_new_privs = true;
@@ -645,7 +769,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn remote_turns_lose_root_desktop_and_bypass() {
+    fn remote_turns_keep_or_clamp_bypass_and_always_drop_root_desktop_and_fleet() {
         let mut o = Options::new("http://127.0.0.1:8737/v1", "test");
         o.tools.generic.run_as_root = true;
         o.desktop_control = true;
@@ -653,21 +777,48 @@ pub(crate) mod tests {
         o.clipboard = true;
         o.act = true;
         o.set_permission_mode(PermissionMode::Bypass);
-        restrict_options(&mut o);
+        restrict_options(&mut o, true);
         assert!(!o.tools.generic.run_as_root);
         assert!(!(o.desktop_control || o.screen_vision || o.clipboard));
-        assert_eq!(o.effective_permission_mode(), PermissionMode::Auto);
+        assert_eq!(o.effective_permission_mode(), PermissionMode::Bypass);
         assert!(o.no_new_privs);
         assert!(o.fleet.is_none());
+
+        restrict_options(&mut o, false);
+        assert_eq!(o.effective_permission_mode(), PermissionMode::Auto);
 
         let mut ov = TurnOverrides {
             base_url: Some("http://elsewhere/v1".into()),
             api_key: Some("k".into()),
             desktop_control: Some(true),
+            model: Some("claude-sonnet-5-5".into()),
+            provider: Some(tasuke_models::CloudProvider::Anthropic),
+            thinking_effort: Some(tasuke_models::ThinkingEffort::High),
             ..TurnOverrides::default()
         };
         restrict_overrides(&mut ov);
         assert_eq!((ov.base_url, ov.api_key, ov.desktop_control), (None, None, Some(false)));
+        assert_eq!(ov.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(ov.provider, Some(tasuke_models::CloudProvider::Anthropic));
+        assert_eq!(ov.thinking_effort, Some(tasuke_models::ThinkingEffort::High));
+    }
+
+    #[test]
+    fn remote_settings_defaults_allow_bypass_and_require_web_pairing() {
+        let d = RemoteSettings::default();
+        assert!(d.allow_bypass);
+        assert!(!d.web_enabled);
+        assert!(d.web_require_pairing);
+        assert!(!d.web_bind_loopback);
+        assert_eq!(d.web_port(), DEFAULT_WEB_PORT);
+
+        let parsed: RemoteSettings = toml::from_str("enabled = true\n").unwrap();
+        assert!(parsed.allow_bypass);
+        assert!(parsed.web_require_pairing);
+        assert!(!parsed.web_enabled);
+        let parsed_off: RemoteSettings = toml::from_str("allow_bypass = false\nweb_require_pairing = false\n").unwrap();
+        assert!(!parsed_off.allow_bypass);
+        assert!(!parsed_off.web_require_pairing);
     }
 
     #[test]
@@ -762,5 +913,31 @@ pub(crate) mod tests {
             })
             .is_ok()
         );
+        assert!(permitted(&Request::ListModels).is_ok());
+        assert!(permitted(&Request::RenameSession {
+            session_id: tasuke_agent::SessionId::parse("s-1").unwrap(),
+            title: "Renamed".into(),
+        }).is_ok());
+        assert!(permitted(&Request::SetSessionPinned {
+            session_id: tasuke_agent::SessionId::parse("s-1").unwrap(),
+            pinned: true,
+        }).is_ok());
+        assert!(permitted(&Request::SetSessionCompleted {
+            session_id: tasuke_agent::SessionId::parse("s-1").unwrap(),
+            completed: true,
+        }).is_ok());
+        assert!(permitted(&Request::UploadAttachment {
+            session_id: tasuke_agent::SessionId::parse("s-1").unwrap(),
+            name: "a.png".into(),
+            mime: "image/png".into(),
+            data_b64: "".into(),
+        }).is_ok());
+        assert!(permitted(&Request::ReadAttachment {
+            session_id: tasuke_agent::SessionId::parse("s-1").unwrap(),
+            filename: "a.png".into(),
+        }).is_ok());
+        assert!(permitted(&Request::CreateWebPairCode { ttl_seconds: None }).is_err());
+        assert!(permitted(&Request::ListWebDevices).is_err());
+        assert!(permitted(&Request::RevokeWebDevice { device_id: "d1".into() }).is_err());
     }
 }

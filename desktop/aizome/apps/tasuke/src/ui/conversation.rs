@@ -7,14 +7,14 @@ use std::path::Path;
 use std::rc::Rc;
 
 use aizome_kit::prelude::*;
-use aizome_kit::widgets::layout::{column as column_of, row as row_of};
+use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as stack_of};
 use aizome_kit::{column, row};
 
 use super::cards;
 use super::models::tag;
 use super::projects::{compact_path, selector_trigger};
-use super::READING;
-use crate::app::{ComposerMenu, ConvId, Conversation, ModelState, Msg, ProjectPickerTarget, Tasuke};
+use super::{note, READING};
+use crate::app::{ComposerMenu, ConvId, Conversation, ModelState, Msg, ProjectPickerTarget, Tasuke, WorktreePopoverState};
 use crate::attachments::{self, Attachment};
 use crate::fold::{self, Row};
 use crate::markdown::view::{self as md, Look};
@@ -169,6 +169,9 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let target = ProjectPickerTarget::Conversation(id);
     let open = app.project_picker.as_ref().is_some_and(|p| p.target == target);
     let active_proj = c.project.as_deref().and_then(|pid| app.projects.iter().find(|p| p.id == pid));
+    let has_git_root = active_proj
+        .and_then(|p| p.paths.first())
+        .is_some_and(|f| f.exists && f.git_branch.is_some());
     let label = match active_proj {
         Some(p) => p.name.clone(),
         None => match &c.project {
@@ -183,24 +186,87 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         Msg::ProjectPickerOpen(target),
         "project-selector-trigger",
     )];
+    if c.is_empty() && has_git_root && c.worktree.is_none() {
+        let local_btn = button("Local")
+            .compact()
+            .plain()
+            .selected(!c.pending_worktree)
+            .enabled(!c.is_busy())
+            .on_press(Msg::SetPendingWorktree(id, false))
+            .tooltip("Run directly in the project's workspace root")
+            .id("wt-mode-local");
+        let wt_btn = button("Worktree")
+            .icon(Icon::GitBranch)
+            .compact()
+            .plain()
+            .selected(c.pending_worktree)
+            .enabled(!c.is_busy())
+            .on_press(Msg::SetPendingWorktree(id, true))
+            .tooltip("Create a dedicated git worktree on first message")
+            .id("wt-mode-worktree");
+        items.push(
+            container(row![local_btn, wt_btn].spacing(2.0).align(Align::Center))
+                .padding([1.0, 2.0])
+                .border(Edge::Line)
+                .into(),
+        );
+    }
     let title = if c.is_empty() { "New conversation" } else { &c.title };
     let mut details = vec![text(title.to_owned()).size(13.5).weight(600.0).width(Fill).into()];
     let mut tip = title.to_owned();
-    if let Some(proj) = active_proj
+    if let Some(wt) = &c.worktree {
+        let proj_name = active_proj.map(|p| p.name.as_str()).unwrap_or("project");
+        let sub = format!("⎇ {} · worktree of {}", wt.branch, proj_name);
+        tip.push_str(&format!("\nWorktree: {}", wt.path.display()));
+        if let Some(base) = &wt.base_branch {
+            tip.push_str(&format!("\nBase: {base}"));
+        }
+        if let Some(proj) = active_proj {
+            super::projects::append_roots(&mut tip, proj);
+        }
+        details.push(text(sub).size(11.5).role(Role::Accent).width(Fill).into());
+    } else if let Some(proj) = active_proj
         && let Some(first) = proj.paths.first()
     {
-        let mut path = compact_path(&first.path, 42);
-        if let Some(branch) = &first.git_branch {
-            path.push_str(&format!(" · {branch}"));
+        if !first.exists {
+            let sub = format!("Workspace root missing · {}", compact_path(&first.path, 36));
+            super::projects::append_roots(&mut tip, proj);
+            details.push(text(sub).size(11.5).role(Role::Warning).width(Fill).into());
+        } else {
+            let mut path = compact_path(&first.path, 42);
+            if let Some(branch) = &first.git_branch {
+                path.push_str(&format!(" · {branch}"));
+            }
+            if proj.paths.len() > 1 {
+                path.push_str(&format!(" +{} tracked", proj.paths.len() - 1));
+            }
+            super::projects::append_roots(&mut tip, proj);
+            details.push(text(path).size(11.5).role(Role::Text3).width(Fill).into());
         }
-        if proj.paths.len() > 1 {
-            path.push_str(&format!(" +{} more", proj.paths.len() - 1));
-        }
-        super::projects::append_roots(&mut tip, proj);
-        details.push(text(path).size(11.5).role(Role::Text3).width(Fill).into());
     }
     items.push(tooltip(column_of(details).width(Fill).spacing(1.0), tip).width(Fill));
     let mut actions: Vec<Element<Msg>> = Vec::new();
+    if !c.is_empty() && (c.worktree.is_some() || has_git_root) {
+        let wt_open = app.worktree_popover.as_ref().is_some_and(|p| p.conv_id == id);
+        let tip_label = if c.worktree.is_some() {
+            "Worktree options…"
+        } else if c.is_busy() {
+            "Wait for the current turn to finish before moving to a worktree"
+        } else {
+            "Move to worktree…"
+        };
+        actions.push(
+            icon_button(Icon::GitBranch)
+                .compact()
+                .selected(c.worktree.is_some() || wt_open)
+                .enabled(c.worktree.is_some() || !c.is_busy())
+                .on_press(Msg::WorktreePopoverOpen(id))
+                .id("worktree-actions-btn")
+                .label(tip_label)
+                .tooltip(tip_label)
+                .into(),
+        );
+    }
     if !c.is_empty() {
         if !c.completed {
             let pin_label = if c.pinned { "Unpin conversation" } else { "Pin conversation to top" };
@@ -258,13 +324,47 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         items.extend(actions);
     }
     items.extend(voice);
-    column![
+    let mut header_rows: Vec<Element<Msg>> = vec![
         container(row_of(items).spacing(8.0).align(Align::Center).width(Fill))
             .padding([7.0, 20.0])
             .fill(Tone::Chrome)
-            .width(Fill),
-        divider().edge(Edge::Line),
-    ]
+            .width(Fill)
+            .into(),
+    ];
+    if c.is_empty() && has_git_root && c.pending_worktree && c.worktree.is_none() {
+        let base_hint = active_proj
+            .map(|p| app.default_base_branch_for_project(&p.id))
+            .unwrap_or_else(|| "main".to_owned());
+        header_rows.push(
+            container(
+                row![
+                    icon(Icon::GitBranch).size(13.0).role(Role::Accent),
+                    text("Branch").size(11.5).role(Role::Text2),
+                    text_field(&c.pending_worktree_branch)
+                        .placeholder("tasuke/<auto>")
+                        .on_change(move |v| Msg::PendingWorktreeBranch(id, v))
+                        .width(190.0)
+                        .id("pending-wt-branch"),
+                    text("Base").size(11.5).role(Role::Text2),
+                    text_field(&c.pending_worktree_base)
+                        .placeholder(base_hint.as_str())
+                        .on_change(move |v| Msg::PendingWorktreeBase(id, v))
+                        .width(130.0)
+                        .id("pending-wt-base"),
+                    text("Created when you send").size(11.0).role(Role::Text3).width(Fill),
+                ]
+                .spacing(8.0)
+                .align(Align::Center)
+                .width(Fill),
+            )
+            .padding([5.0, 20.0])
+            .fill(Tone::Sunk)
+            .width(Fill)
+            .into(),
+        );
+    }
+    header_rows.push(divider().edge(Edge::Line).into());
+    column_of(header_rows)
     .width(Fill)
     .into()
 }
@@ -1032,7 +1132,7 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         .padding(14.0, 12.0)
         .on_action(move |a| Msg::Edit(id, a))
         .on_paste(move |plain| Msg::Paste(id, plain))
-        .on_attach((!c.is_remote()).then_some(Msg::AttachPick(id)))
+        .on_attach(Some(Msg::AttachPick(id)))
         .on_send((!busy && has_content).then_some(Msg::Send(id)))
         .accessible_label("Message");
     let action: Element<Msg> = if busy {
@@ -1047,19 +1147,11 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
             .id("composer-send")
             .into()
     };
-    let attach_btn: Element<Msg> = if c.is_remote() {
-        icon_button(Icon::FilePlus)
-            .enabled(false)
-            .tooltip("File attachments are only available in local conversations")
-            .id("attach-files")
-            .into()
-    } else {
-        icon_button(Icon::FilePlus)
-            .on_press(Msg::AttachPick(id))
-            .tooltip("Attach photos or files… (❖O, or paste with ❖V)")
-            .id("attach-files")
-            .into()
-    };
+    let attach_btn: Element<Msg> = icon_button(Icon::FilePlus)
+        .on_press(Msg::AttachPick(id))
+        .tooltip("Attach photos or files… (❖O, or paste with ❖V)")
+        .id("attach-files")
+        .into();
     let mut row_items: Vec<Element<Msg>> = if let Some(r) = &c.remote {
         let label = match &r.model_label {
             Some(m) => format!("{} · {} ▾", compact_name(&r.machine, 16), compact_name(m, 22)),
@@ -1071,7 +1163,7 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
             .weight(600.0)
             .on_press(Msg::MachinePickerOpen(id))
             .tooltip(format!(
-                "Runs on {} using its own configured model. Switch machine… (❖⇧E)",
+                "Runs on {}. Switch machine, model, or effort… (❖⇧E)",
                 r.machine
             ))
             .id("composer-machine")
@@ -1157,6 +1249,180 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         .into()
 }
 
+/// Floating header popover for moving an existing project conversation into a
+/// dedicated git worktree, or managing an active worktree (open folder, switch
+/// back to local checkout, or remove when clean).
+pub(super) fn worktree_popover_overlay(app: &Tasuke, pop: &WorktreePopoverState) -> Element<Msg> {
+    let backdrop = mouse_area(container(space(0.0)).width(Fill).height(Fill))
+        .on_press(Msg::WorktreePopoverClose)
+        .width(Fill)
+        .height(Fill);
+    let Some(c) = app.conversation(pop.conv_id) else {
+        return backdrop.into();
+    };
+    let id = pop.conv_id;
+    let busy = pop.busy || c.is_busy();
+    let mut body: Vec<Element<Msg>> = Vec::new();
+
+    if let Some(wt) = &c.worktree {
+        body.push(
+            row![
+                icon(Icon::GitBranch).size(15.0).role(Role::Accent),
+                text("Active worktree").size(13.5).weight(650.0).width(Fill),
+                icon_button(Icon::X).cancel().on_press(Msg::WorktreePopoverClose).tooltip("Close (Esc)"),
+            ]
+            .spacing(8.0)
+            .align(Align::Center)
+            .width(Fill)
+            .into(),
+        );
+        body.push(
+            column![
+                text(wt.branch.clone()).mono().size(12.5).role(Role::Accent),
+                text(compact_path(&wt.path.display().to_string(), 46)).mono().size(11.5).role(Role::Text2),
+            ]
+            .spacing(2.0)
+            .width(Fill)
+            .into(),
+        );
+        if let Some(base) = &wt.base_branch {
+            body.push(text(format!("Based on {base}")).size(11.5).role(Role::Text3).into());
+        }
+        if let Some(err) = &pop.error {
+            body.push(note(Icon::TriangleAlert, Role::Warning, err.clone()));
+        }
+        let clean_state = pop.clean;
+        let remove_tip = match clean_state {
+            Some(true) => "Remove this clean worktree from disk and switch back to the local checkout",
+            Some(false) => "Worktree has uncommitted changes — commit or stash before removing",
+            None => "Checking whether the worktree is clean…",
+        };
+        if clean_state == Some(false) {
+            body.push(
+                text("Uncommitted changes present; removal is disabled until clean.")
+                    .size(11.5)
+                    .role(Role::Warning)
+                    .wrap()
+                    .into(),
+            );
+        }
+        body.push(divider().edge(Edge::Line).into());
+        body.push(
+            column![
+                button("Open folder")
+                    .icon(Icon::FolderOpen)
+                    .plain()
+                    .on_press(Msg::ProjectOpenInHako(wt.path.display().to_string()))
+                    .width(Fill)
+                    .id("worktree-open-folder"),
+                button("Back to local checkout")
+                    .icon(Icon::FolderGit)
+                    .plain()
+                    .enabled(!busy)
+                    .on_press(Msg::WorktreeSwitchLocal(id))
+                    .tooltip("Keep the worktree on disk and restart the agent in the project's local checkout")
+                    .width(Fill)
+                    .id("worktree-switch-local"),
+                button(if pop.busy { "Removing…" } else { "Remove worktree…" })
+                    .icon(Icon::Trash)
+                    .destructive()
+                    .enabled(!busy && clean_state == Some(true))
+                    .on_press(Msg::WorktreeRemove(id))
+                    .tooltip(remove_tip)
+                    .width(Fill)
+                    .id("worktree-remove-btn"),
+            ]
+            .spacing(4.0)
+            .width(Fill)
+            .into(),
+        );
+    } else {
+        body.push(
+            row![
+                icon(Icon::GitBranch).size(15.0).role(Role::Accent),
+                text("Move to worktree").size(13.5).weight(650.0).width(Fill),
+                icon_button(Icon::X).cancel().on_press(Msg::WorktreePopoverClose).tooltip("Close (Esc)"),
+            ]
+            .spacing(8.0)
+            .align(Align::Center)
+            .width(Fill)
+            .into(),
+        );
+        body.push(
+            text("Creates a persistent git worktree under Tasuke's data folder and restarts the agent session there with history replayed.")
+                .size(12.0)
+                .role(Role::Text2)
+                .wrap()
+                .into(),
+        );
+        body.push(
+            column![
+                text("Branch").size(11.5).role(Role::Text2),
+                text_field(&pop.branch)
+                    .placeholder("tasuke/<slug>")
+                    .on_change(Msg::WorktreePopoverBranch)
+                    .on_submit(Msg::WorktreeMoveSubmit(id))
+                    .width(Fill)
+                    .id("worktree-popover-branch"),
+            ]
+            .spacing(4.0)
+            .width(Fill)
+            .into(),
+        );
+        body.push(
+            column![
+                text("Base branch").size(11.5).role(Role::Text2),
+                text_field(&pop.base)
+                    .placeholder("main")
+                    .on_change(Msg::WorktreePopoverBase)
+                    .on_submit(Msg::WorktreeMoveSubmit(id))
+                    .width(Fill)
+                    .id("worktree-popover-base"),
+            ]
+            .spacing(4.0)
+            .width(Fill)
+            .into(),
+        );
+        body.push(
+            checkbox("Carry uncommitted changes", pop.carry_changes)
+                .on_toggle(Msg::WorktreePopoverCarry)
+                .tooltip("Stash dirty/untracked files from the local checkout and apply them in the new worktree")
+                .id("worktree-popover-carry")
+                .into(),
+        );
+        if let Some(err) = &pop.error {
+            body.push(note(Icon::TriangleAlert, Role::Warning, err.clone()));
+        }
+        body.push(
+            row![
+                spacer(),
+                button("Cancel").cancel().enabled(!pop.busy).on_press(Msg::WorktreePopoverClose),
+                button(if pop.busy { "Creating…" } else { "Move to worktree" })
+                    .primary()
+                    .enabled(!busy)
+                    .on_press(Msg::WorktreeMoveSubmit(id))
+                    .id("worktree-popover-submit"),
+            ]
+            .spacing(8.0)
+            .align(Align::Center)
+            .width(Fill)
+            .into(),
+        );
+    }
+
+    let card = container(column_of(body).spacing(10.0).width(Fill))
+        .padding(14.0)
+        .floating()
+        .width(380.0);
+    let positioned = container(card)
+        .padding([48.0, 20.0, 20.0, 20.0])
+        .align_x(Align::End)
+        .align_y(Align::Start)
+        .width(Fill)
+        .height(Fill);
+    stack_of(vec![backdrop.into(), positioned.into()]).width(Fill).height(Fill).into()
+}
+
 #[cfg(test)]
 mod tests {
     use tasuke_models::PermissionMode;
@@ -1167,7 +1433,10 @@ mod tests {
     #[test]
     fn greeting_reflects_project_when_present() {
         assert_eq!(home_greeting("Good morning", None), "Good morning.");
-        assert_eq!(home_greeting("Good morning", Some("Sekka")), "Good morning, what do you want to build in Sekka?");
+        assert_eq!(
+            home_greeting("Good morning", Some("Sekka")),
+            "Good morning, what do you want to build in Sekka?"
+        );
         assert_eq!(
             home_greeting("Good evening", Some("WoW Quest Pilot")),
             "Good evening, what do you want to build in WoW Quest Pilot?"

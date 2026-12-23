@@ -13,8 +13,10 @@ use crate::chime::ChimeKind;
 use crate::voice::{VoiceState, VoiceTrigger};
 
 pub const PROTOCOL_VERSION: u32 = 1;
-/// Hard cap on one wire line so a misbehaving local client cannot exhaust RAM.
-pub const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Hard cap on one wire line (accommodates base64-encoded 10 MiB attachments).
+pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum raw byte size of a single remote attachment upload or read.
+pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 
 /// Where a turn originated; `Voice` enables TTS-aware phrasing and read-only
 /// smart vision defaults unless explicitly overridden.
@@ -100,9 +102,37 @@ pub enum Request {
     Ping,
     Status,
     ListSessions,
+    ListModels,
     CreateSession,
     GetTranscript {
         session_id: SessionId,
+    },
+    /// Rename an existing session (persists `Record::Title` and broadcasts `SessionMetaChanged`).
+    RenameSession {
+        session_id: SessionId,
+        title: String,
+    },
+    /// Pin or unpin an existing session.
+    SetSessionPinned {
+        session_id: SessionId,
+        pinned: bool,
+    },
+    /// Mark an existing session completed or reopen it.
+    SetSessionCompleted {
+        session_id: SessionId,
+        completed: bool,
+    },
+    /// Stage a base64-encoded attachment file inside `session_id`'s `.files/` directory.
+    UploadAttachment {
+        session_id: SessionId,
+        name: String,
+        mime: String,
+        data_b64: String,
+    },
+    /// Read a previously staged attachment file from `session_id`'s `.files/` directory.
+    ReadAttachment {
+        session_id: SessionId,
+        filename: String,
     },
     /// Capture the active window (or screen) into the daemon's RAM buffer
     /// immediately — meant to be called the moment PTT / wake-word starts.
@@ -170,6 +200,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
     },
+    /// Attach or detach a persistent git worktree on an existing session.
+    SetSessionWorktree {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<tasuke_agent::SessionWorktree>,
+    },
     /// Reload `[voice]` and TTS settings from `~/.config/tasuke/config.toml` live.
     ReloadConfig,
     /// Broadcast a proactive watcher/check-up alert to HUD and desktop clients.
@@ -216,6 +252,17 @@ pub enum Request {
     SearchSessions {
         query: SessionSearchQuery,
     },
+    /// Mint a one-time pairing code for the mobile/web gateway (local socket only).
+    CreateWebPairCode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_seconds: Option<u64>,
+    },
+    /// List paired web/mobile browser devices (local socket only).
+    ListWebDevices,
+    /// Revoke a paired web/mobile browser device (local socket only).
+    RevokeWebDevice {
+        device_id: String,
+    },
     /// Upgrade this socket connection into a live push stream of [`DaemonEvent`]s.
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,12 +302,27 @@ pub enum ResponseData {
     Sessions {
         sessions: Vec<SessionSummary>,
     },
+    Models(AvailableModels),
     SessionCreated {
         session_id: SessionId,
     },
     Transcript {
         session_id: SessionId,
         entries: Vec<TranscriptEntry>,
+    },
+    AttachmentUploaded(tasuke_agent::Attachment),
+    AttachmentData {
+        name: String,
+        mime: String,
+        data_b64: String,
+    },
+    WebPairCode {
+        code: String,
+        expires_at: Timestamp,
+        urls: Vec<String>,
+    },
+    WebDevices {
+        devices: Vec<WebDeviceSummary>,
     },
     VisionCaptured(PreflightInfo),
     TurnStarted {
@@ -357,6 +419,63 @@ pub struct DaemonStatus {
     /// `thinking_effort`, `attachments`, and `SetTurnMode`).
     #[serde(default)]
     pub thin_client_turns: bool,
+    /// Port of the embedded mobile/web gateway when enabled on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_port: Option<u16>,
+    /// Reachable URLs for the embedded mobile/web gateway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_urls: Vec<String>,
+}
+
+/// One selectable model (local or cloud) advertised by a daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteModelOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<CloudProvider>,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub loaded: bool,
+    #[serde(default)]
+    pub effort_supported: bool,
+}
+
+/// One cloud provider's connection state and selectable models on a daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteProviderModels {
+    pub provider: CloudProvider,
+    pub label: String,
+    pub connected: bool,
+    #[serde(default)]
+    pub models: Vec<RemoteModelOption>,
+}
+
+/// Active and selectable models on a daemon (no credentials or API keys).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableModels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider: Option<CloudProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_effort: Option<tasuke_models::ThinkingEffort>,
+    #[serde(default)]
+    pub local: Vec<RemoteModelOption>,
+    #[serde(default)]
+    pub cloud: Vec<RemoteProviderModels>,
+}
+
+/// Public summary of a paired mobile/browser device (never contains secrets/hashes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDeviceSummary {
+    pub id: String,
+    pub label: String,
+    pub created: Timestamp,
+    pub last_used: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ip: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,11 +484,15 @@ pub struct SessionSummary {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<tasuke_agent::SessionWorktree>,
     pub created: Timestamp,
     pub updated: Timestamp,
     pub running: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -437,6 +560,22 @@ pub enum DaemonEvent {
         session_id: SessionId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
+    },
+    /// A session's attached persistent git worktree changed.
+    SessionWorktreeChanged {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<tasuke_agent::SessionWorktree>,
+    },
+    /// A session's title, pinned, or completed flag changed.
+    SessionMetaChanged {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed: Option<bool>,
     },
     /// Proactive alert hook for background watchers (thermals, builds, calendar, game triggers).
     WatcherAlert {
@@ -566,6 +705,8 @@ mod tests {
                 shared_models: Vec::new(),
             }),
             thin_client_turns: true,
+            web_port: Some(8740),
+            web_urls: vec!["http://100.64.0.1:8740".into()],
         };
         let raw_st = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<DaemonStatus>(&raw_st).unwrap(), status);

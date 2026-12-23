@@ -5,23 +5,19 @@ use aizome_kit::prelude::*;
 use tasuke_models::PermissionMode;
 
 const MODES: [&str; 4] = ["Look only", "Manual", "Auto", "Bypass"];
-const REMOTE_MODES: [&str; 3] = ["Look only", "Manual", "Auto"];
 
 fn mode(c: &Conversation) -> usize {
     match (c.act, c.permission_mode) {
         (false, _) => 0,
         (_, PermissionMode::Manual) => 1,
         (_, PermissionMode::Auto) => 2,
-        (_, PermissionMode::Bypass) => {
-            if c.is_remote() { 2 } else { 3 }
-        }
+        (_, PermissionMode::Bypass) => 3,
     }
 }
 
 pub(super) fn trigger(c: &Conversation) -> Element<Msg> {
-    let remote = c.is_remote();
     let index = mode(c);
-    let label = if remote { REMOTE_MODES[index.min(2)] } else { MODES[index] };
+    let label = MODES[index];
     let mut control = button(format!("{label} ▾"))
         .toolbar()
         .icon(if index == 3 { Icon::TriangleAlert } else { Icon::Shield })
@@ -41,17 +37,18 @@ pub(super) fn trigger(c: &Conversation) -> Element<Msg> {
 pub(super) fn panel(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let id = c.id;
     if let Some(r) = &c.remote {
-        let index = mode(c).min(2);
+        let index = mode(c);
         let (description, role) = match index {
             0 => ("Inspect on this peer without making changes.", Role::Text2),
             1 => ("Ask here before running mutating commands or editing files.", Role::Text2),
-            _ => ("Run safe actions on the peer automatically (Bypass is capped to Auto remotely).", Role::Warning),
+            2 => ("Run safe actions on the peer automatically.", Role::Warning),
+            _ => ("Bypass skips approval prompts on this peer.", Role::Danger),
         };
         let mut body = column![
             row![text(format!("Permissions · {}", r.machine)).size(14.0).weight(600.0), spacer(), super::close_panel()]
                 .width(Fill)
                 .align(Align::Center),
-            segmented(REMOTE_MODES, Some(index)).on_select(move |i| Msg::CommandMode(id, i as u8)).id("composer-mode"),
+            segmented(MODES, Some(index)).on_select(move |i| Msg::CommandMode(id, i as u8)).id("composer-mode"),
             text(description).role(role).size(12.0).wrap().width(Fill),
             divider().edge(Edge::Line),
             text("Remote turns cannot become root, capture the screen, read the clipboard, or control the desktop.")

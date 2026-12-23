@@ -887,6 +887,7 @@ mod tests {
                 tailnet: Arc::new(fake_remote_tailnet),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
                 bind_models: None,
+                bind_web: None,
                 models_upstream: None,
             }),
         };
@@ -949,7 +950,7 @@ mod tests {
             ],
         };
 
-        let settings = RemoteSettings { enabled: false, port: None, share_models: false, models_port: None, allow: Vec::new(), machines, tailscale: None };
+        let settings = RemoteSettings { enabled: false, machines, ..RemoteSettings::default() };
         let fleet = Fleet::with_tailnet(settings, Some(Arc::new(mock_tailnet)))
             .with_probe_timeout(Duration::from_millis(500));
 
@@ -1102,6 +1103,7 @@ mod tests {
                 tailnet: Arc::new(make_tailnet()),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
                 bind_models: None,
+                bind_web: None,
                 models_upstream: None,
             }),
         };
@@ -1135,6 +1137,7 @@ mod tests {
                 tailnet: Arc::new(make_tailnet()),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
                 bind_models: None,
+                bind_web: None,
                 models_upstream: None,
             }),
         };
@@ -1184,7 +1187,7 @@ mod tests {
         machines.insert("mini8600".into(), addr_b.to_string());
         machines.insert("sekka-5090".into(), addr_c.to_string());
         let fleet_a = Fleet::with_tailnet(
-            RemoteSettings { enabled: false, port: None, share_models: false, models_port: None, allow: Vec::new(), machines, tailscale: None },
+            RemoteSettings { enabled: false, machines, ..RemoteSettings::default() },
             None,
         )
         .with_probe_timeout(Duration::from_secs(2));
@@ -1297,6 +1300,7 @@ mod tests {
                 tailnet: Arc::new(fake_tailnet),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
                 bind_models: None,
+                bind_web: None,
                 models_upstream: None,
             }),
         })

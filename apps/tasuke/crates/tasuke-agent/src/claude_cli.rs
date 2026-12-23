@@ -617,7 +617,7 @@ fn run_inner(
 
     let warm_key = WarmClaudeKey {
         binary_path,
-        cwd: cwd_str,
+        cwd: cwd_str.clone(),
         mcp_config_json,
         bypass_permissions,
         effort: options.thinking_effort,
@@ -627,9 +627,15 @@ fn run_inner(
         runtime_dir: paths.runtime_dir,
     };
 
-    let existing_state = session.claude_session_state();
-    let existing_id = existing_state.as_ref().map(|(id, _)| id.clone());
-    let existing_synced = existing_state.as_ref().map(|(_, t)| *t).unwrap_or(TurnNumber(0));
+    let existing_state = session.claude_session_state().filter(|s| {
+        s.project == options.project
+            && match s.cwd.as_deref() {
+                Some(saved_cwd) => saved_cwd == cwd_str,
+                None => session.worktree().is_none(),
+            }
+    });
+    let existing_id = existing_state.as_ref().map(|s| s.session_id.clone());
+    let existing_synced = existing_state.as_ref().map(|s| s.synced_turn).unwrap_or(TurnNumber(0));
     let mut use_warm = true;
     let mut use_resume = existing_id.is_some();
 
@@ -933,6 +939,8 @@ fn run_attempt(
                         out.record(&Record::ClaudeSession {
                             session_id: sid.to_owned(),
                             synced_turn: None,
+                            cwd: Some(warm_key.cwd.clone()),
+                            project: options.project.clone(),
                             at: Timestamp::now(),
                         });
                     }
@@ -1179,6 +1187,8 @@ fn run_attempt(
                     out.record(&Record::ClaudeSession {
                         session_id: sid.to_owned(),
                         synced_turn: None,
+                        cwd: Some(warm_key.cwd.clone()),
+                        project: options.project.clone(),
                         at: Timestamp::now(),
                     });
                 }
@@ -1231,6 +1241,8 @@ fn run_attempt(
         out.record(&Record::ClaudeSession {
             session_id: sid.clone(),
             synced_turn: Some(out.turn),
+            cwd: Some(warm_key.cwd.clone()),
+            project: options.project.clone(),
             at: Timestamp::now(),
         });
     }
@@ -2320,6 +2332,70 @@ done
         assert_eq!(loaded.snapshots[0].windows.len(), 2);
         let raw_session = fs::read_to_string(session.path()).unwrap();
         assert!(!raw_session.contains("rate_limit_updated"), "{raw_session}");
+
+        shutdown_warm_claude();
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            match prev_bin {
+                Some(v) => std::env::set_var("TASUKE_CLAUDE_BIN", v),
+                None => std::env::remove_var("TASUKE_CLAUDE_BIN"),
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_cli_cwd_change_restarts_without_resume_and_replays_handoff() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shutdown_warm_claude();
+        let root = std::env::temp_dir().join(format!("tasuke-claude-cwd-restart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir_a = root.join("checkout-a");
+        let dir_b = root.join("checkout-b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let bin = make_mock_claude(&root);
+        let prev_bin = std::env::var_os("TASUKE_CLAUDE_BIN");
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_CLAUDE_BIN", &bin) };
+
+        let data_dir = DataDir::new(root.join("data"));
+        let session = Session::create(&data_dir).unwrap();
+
+        // Turn 1 in dir_a creates Claude session cc-sess-42.
+        let mut opts1 = Options::new("", "claude-sonnet-5-5");
+        opts1.data_dir = data_dir.clone();
+        opts1.provider = Some(tasuke_models::CloudProvider::Anthropic);
+        opts1.claude_cli_override = Some(true);
+        opts1.working_dir = Some(dir_a.clone());
+        let h1 = Agent::start(&session, "OVERAGE", opts1);
+        for _ in h1.events() {}
+        h1.join();
+
+        let args_after_1 = fs::read_to_string(root.join("claude-args.txt")).unwrap();
+        assert!(!args_after_1.contains("--resume"), "turn 1 should not resume: {args_after_1}");
+
+        // Turn 2 switches cwd to dir_b: must NOT pass --resume and MUST replay turn 1 in handoff.
+        let mut opts2 = Options::new("", "claude-sonnet-5-5");
+        opts2.data_dir = data_dir.clone();
+        opts2.provider = Some(tasuke_models::CloudProvider::Anthropic);
+        opts2.claude_cli_override = Some(true);
+        opts2.working_dir = Some(dir_b.clone());
+        let h2 = Agent::start(&session, "HANDOFF_TURN", opts2);
+        for _ in h2.events() {}
+        h2.join();
+
+        let args_after_2 = fs::read_to_string(root.join("claude-args.txt")).unwrap();
+        assert!(
+            !args_after_2.contains("--resume"),
+            "cwd change must start a fresh Claude session without --resume: {args_after_2}"
+        );
+        let log = fs::read_to_string(root.join("claude-seen.jsonl")).unwrap();
+        assert!(
+            log.contains("OVERAGE"),
+            "fresh session after cwd change should receive handoff transcript: {log}"
+        );
 
         shutdown_warm_claude();
         // SAFETY: guarded by ENV_LOCK.

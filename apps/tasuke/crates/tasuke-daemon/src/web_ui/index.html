@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101520" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f5f3ee" media="(prefers-color-scheme: light)">
+  <title>Tasuke</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="pair-screen" class="pair-screen hidden">
+    <div class="pair-card">
+      <div class="pair-brand">
+        <img src="/icon.svg" alt="Tasuke" width="40" height="40">
+        <div>
+          <h1>Tasuke</h1>
+          <p id="pair-subtitle">Pair this browser to drive your machines</p>
+        </div>
+      </div>
+      <form id="pair-form" class="pair-form">
+        <label for="pair-code">Pairing code</label>
+        <input id="pair-code" name="code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH" required>
+        <label for="pair-label">Device name</label>
+        <input id="pair-label" name="label" type="text" maxlength="48" placeholder="My Phone">
+        <div id="pair-error" class="error-banner hidden" role="alert"></div>
+        <button id="pair-submit" type="submit" class="btn btn-primary">Pair device</button>
+      </form>
+      <p class="pair-hint">Run <code>tasuke web pair</code> or open <strong>Machines → Pair phone</strong> on your Sekka computer.</p>
+    </div>
+  </div>
+
+  <div id="app" class="app hidden">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+    <aside id="sidebar" class="sidebar" aria-label="Conversations">
+      <div class="sidebar-head">
+        <div class="brand-row">
+          <img src="/icon.svg" alt="" width="24" height="24">
+          <span class="brand-name">Tasuke</span>
+          <span id="conn-pill" class="conn-pill">Connecting</span>
+        </div>
+        <div class="head-actions">
+          <button id="theme-toggle" class="icon-btn" type="button" title="Toggle theme" aria-label="Toggle theme">◐</button>
+          <button id="sidebar-close" class="icon-btn mobile-only" type="button" aria-label="Close sidebar">✕</button>
+        </div>
+      </div>
+      <div class="sidebar-search">
+        <input id="search-input" type="search" placeholder="Search threads…" aria-label="Search threads">
+      </div>
+      <div id="sidebar-list" class="sidebar-list"></div>
+      <div class="sidebar-foot">
+        <button id="refresh-btn" class="btn btn-ghost" type="button">Refresh</button>
+        <button id="logout-btn" class="btn btn-ghost hidden" type="button">Unpair</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button id="sidebar-open" class="icon-btn mobile-only" type="button" aria-label="Open conversations">☰</button>
+        <div class="topbar-title-wrap">
+          <h2 id="thread-title" class="thread-title">Tasuke</h2>
+          <div id="thread-meta" class="thread-meta"></div>
+        </div>
+        <div class="topbar-actions">
+          <button id="thread-menu-btn" class="icon-btn hidden" type="button" aria-label="Thread actions" title="Thread actions">⋯</button>
+        </div>
+      </header>
+
+      <div id="approval-banner" class="approval-banner hidden" role="status">
+        <span id="approval-banner-text"></span>
+        <button id="approval-banner-jump" class="btn btn-warning btn-sm" type="button">Review</button>
+      </div>
+
+      <div id="thread-menu" class="popover hidden" role="menu">
+        <button data-action="pin" type="button">Pin to top</button>
+        <button data-action="complete" type="button">Mark completed</button>
+        <button data-action="rename" type="button">Rename…</button>
+      </div>
+
+      <section id="messages" class="messages" aria-live="polite">
+        <div id="empty-state" class="empty-state">
+          <h3>Drive any machine from here</h3>
+          <p>Pick a thread in the sidebar or start a new conversation on one of your reachable Sekka machines.</p>
+          <div id="empty-machines" class="empty-machines"></div>
+        </div>
+      </section>
+
+      <footer class="composer-wrap">
+        <div id="draft-attachments" class="draft-attachments hidden"></div>
+        <div id="composer-error" class="error-banner hidden" role="alert"></div>
+        <div class="composer">
+          <textarea id="composer-input" rows="1" placeholder="Ask anything…" aria-label="Message"></textarea>
+          <div class="composer-bar">
+            <input id="file-input" type="file" multiple class="hidden">
+            <button id="attach-btn" class="icon-btn" type="button" title="Attach file or photo" aria-label="Attach file or photo">＋</button>
+            <select id="machine-select" class="chip-select" aria-label="Machine" title="Target machine"></select>
+            <select id="model-select" class="chip-select" aria-label="Model" title="Model"></select>
+            <select id="effort-select" class="chip-select" aria-label="Thinking effort" title="Thinking effort">
+              <option value="">Effort</option>
+              <option value="off">Off</option>
+              <option value="low">Low</option>
+              <option value="medium">Med</option>
+              <option value="high">High</option>
+              <option value="xhigh">XHigh</option>
+            </select>
+            <select id="mode-select" class="chip-select" aria-label="Permissions" title="Permissions">
+              <option value="look">Look only</option>
+              <option value="manual" selected>Manual</option>
+              <option value="auto">Auto</option>
+              <option value="bypass">Bypass</option>
+            </select>
+            <span class="spacer"></span>
+            <button id="send-btn" class="btn btn-primary" type="button">Send</button>
+            <button id="stop-btn" class="btn btn-danger hidden" type="button">Stop</button>
+          </div>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+    <img id="lightbox-img" alt="">
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -3,17 +3,185 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use aizome_kit::draw;
 use aizome_kit::element::MsgFn;
 use aizome_kit::hash::PaintHasher;
+use aizome_kit::layout::{Constraints, Point, Size};
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::kurbo::RoundedRect;
-use aizome_kit::sidestep_ui::PointerButton;
-use aizome_kit::widget::{Event, EventCx, Focusable, PaintCx, SemanticAction, SemanticRole, Semantics, Status, Widget};
+use aizome_kit::sidestep_ui::{Cursor, PointerButton};
+use aizome_kit::widget::{
+    Event, EventCx, FocusRing, Focusable, LayoutCx, PaintCx, SemanticAction, SemanticRole, Semantics, Status, Widget,
+};
 use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as stack_of};
 use aizome_kit::{column, row};
 
-use crate::app::{ConvId, Conversation, MachineEntry, Msg, Page, PrState, ProjectItem, Tasuke};
+use crate::app::{
+    ConvId, Conversation, MachineEntry, Msg, Page, PrState, ProjectItem, ProjectPickerTarget, SidebarProjectFilter,
+    Tasuke,
+};
 use crate::search::{SidebarMatch, sidebar_match};
+
+/// Maximum project chips shown directly below Search before overflowing into `+N more`.
+const MAX_VISIBLE_PROJECT_CHIPS: usize = 6;
+
+fn matches_project_filter(c: &Conversation, filter: &SidebarProjectFilter) -> bool {
+    match filter {
+        SidebarProjectFilter::All => true,
+        SidebarProjectFilter::Unassigned => !c.is_remote() && c.project.is_none(),
+        SidebarProjectFilter::Project(pid) => !c.is_remote() && c.project.as_deref() == Some(pid.as_str()),
+    }
+}
+
+/// Compact wrapped project filter chips anchored under Search whenever at least
+/// one project exists. Keeps imported projects immediately visible without
+/// adding stacked sections to the thread list.
+pub(super) fn project_filter_bar(app: &Tasuke) -> Option<Element<Msg>> {
+    if app.projects.is_empty() {
+        return None;
+    }
+    let ordered = app.projects_mru("");
+    let limit = MAX_VISIBLE_PROJECT_CHIPS.min(ordered.len());
+    let mut visible: Vec<&ProjectItem> = Vec::with_capacity(limit);
+    if let SidebarProjectFilter::Project(active_id) = &app.sidebar_project_filter
+        && !ordered.iter().take(limit).any(|p| p.id == *active_id)
+        && let Some(active_proj) = ordered.iter().copied().find(|p| p.id == *active_id)
+    {
+        visible.push(active_proj);
+        visible.extend(ordered.iter().copied().filter(|p| p.id != active_proj.id).take(limit.saturating_sub(1)));
+    } else {
+        visible.extend(ordered.iter().copied().take(limit));
+    }
+
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut unassigned_count = 0usize;
+    for c in app.recent() {
+        if c.is_remote() {
+            continue;
+        }
+        if let Some(pid) = c.project.as_deref() {
+            *counts.entry(pid).or_insert(0) += 1;
+        } else {
+            unassigned_count += 1;
+        }
+    }
+
+    let mut chips: Vec<Element<Msg>> = Vec::with_capacity(visible.len() + 3);
+    let all_selected = app.sidebar_project_filter == SidebarProjectFilter::All;
+    let all_tip = if app.projects.len() == 1 {
+        "All projects (1 project)".to_owned()
+    } else {
+        format!("All projects ({} projects)", app.projects.len())
+    };
+    chips.push(filter_chip(
+        None,
+        "All projects".to_owned(),
+        None,
+        all_selected,
+        Msg::SidebarProjectFilter(SidebarProjectFilter::All),
+        all_tip,
+        "sidebar-filter-all".to_owned(),
+    ));
+
+    for p in &visible {
+        let selected = matches!(&app.sidebar_project_filter, SidebarProjectFilter::Project(pid) if pid == &p.id);
+        let count = counts.get(p.id.as_str()).copied().unwrap_or(0);
+        let mut tip = match count {
+            0 => format!("{} · no conversations yet", p.name),
+            1 => format!("{} · 1 conversation", p.name),
+            n => format!("{} · {n} conversations", p.name),
+        };
+        super::projects::append_roots(&mut tip, p);
+        let label = super::conversation::compact_name(&p.name, 18);
+        chips.push(filter_chip(
+            Some(project_dye(&p.id)),
+            label,
+            (count > 0).then_some(count),
+            selected,
+            Msg::SidebarProjectFilter(SidebarProjectFilter::Project(p.id.clone())),
+            tip,
+            format!("sidebar-filter-project-{}", p.id),
+        ));
+    }
+
+    if unassigned_count > 0 || app.sidebar_project_filter == SidebarProjectFilter::Unassigned {
+        let selected = app.sidebar_project_filter == SidebarProjectFilter::Unassigned;
+        let tip = match unassigned_count {
+            0 => "No project · no unassigned conversations".to_owned(),
+            1 => "No project · 1 conversation".to_owned(),
+            n => format!("No project · {n} conversations"),
+        };
+        chips.push(filter_chip(
+            None,
+            "No project".to_owned(),
+            (unassigned_count > 0).then_some(unassigned_count),
+            selected,
+            Msg::SidebarProjectFilter(SidebarProjectFilter::Unassigned),
+            tip,
+            "sidebar-filter-unassigned".to_owned(),
+        ));
+    }
+
+    let hidden = app.projects.len().saturating_sub(visible.len());
+    if hidden > 0 {
+        let open = app.project_picker.as_ref().is_some_and(|p| p.target == ProjectPickerTarget::SidebarFilter);
+        chips.push(filter_chip(
+            None,
+            format!("+{hidden} more"),
+            None,
+            open,
+            Msg::ProjectPickerOpen(ProjectPickerTarget::SidebarFilter),
+            format!("Choose from all {} projects…", app.projects.len()),
+            "sidebar-filter-more".to_owned(),
+        ));
+    }
+
+    let top_pad = if app.recent().is_empty() { 2.0 } else { 0.0 };
+    Some(
+        container(crate::widgets::wrap::wrap(chips, 4.0, 4.0).width(Fill))
+            .padding([top_pad, 10.0, 6.0, 10.0])
+            .width(Fill)
+            .id("sidebar-project-filter")
+            .into(),
+    )
+}
+
+fn filter_chip(
+    dye: Option<Role>,
+    label: String,
+    count: Option<usize>,
+    selected: bool,
+    msg: Msg,
+    tip: String,
+    id: String,
+) -> Element<Msg> {
+    let label_role = if selected { Role::OnSelection } else { Role::Text2 };
+    let count_role = if selected { Role::OnSelection } else { Role::Text3 };
+    let mut parts: Vec<Element<Msg>> = Vec::new();
+    if let Some(role) = dye {
+        let swatch_role = if selected { Role::OnSelection } else { role };
+        parts.push(
+            canvas(swatch_role, |canvas, rect, &r, theme| {
+                canvas.fill_rect(rect, theme.role(r));
+            })
+            .width(6.0)
+            .height(6.0)
+            .into(),
+        );
+    }
+    parts.push(text(label.clone()).size(11.5).weight(if selected { 600.0 } else { 500.0 }).role(label_role).into());
+    if let Some(n) = count {
+        parts.push(text(n.to_string()).mono().size(10.5).role(count_role).into());
+    }
+    let body = row_of(parts).align(Align::Center).spacing(4.0).padding([3.0, 7.0]);
+    let chip = Element::new(
+        FilterChip { message: MsgFn::new(msg), label, selected },
+        vec![body.into()],
+    )
+    .id(id);
+    tooltip(chip, tip)
+}
+
 
 pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Msg> {
     let mut waiting = Vec::new();
@@ -25,7 +193,8 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
     let mut completed = Vec::new();
     let searching = !app.conversation_search.trim().is_empty();
     let mut search_hits: HashMap<ConvId, SidebarMatch> = HashMap::new();
-    for c in app.recent() {
+    let filtering = app.sidebar_project_filter != SidebarProjectFilter::All;
+    for c in app.recent().into_iter().filter(|c| matches_project_filter(c, &app.sidebar_project_filter)) {
         if searching {
             let Some(m) = sidebar_match(app, c, &app.conversation_search) else {
                 continue;
@@ -101,7 +270,7 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
         list.push(container(divider().edge(Edge::Line)).padding([6.0, 4.0]).width(Fill).into());
     }
     for (key, threads) in groups {
-        let open = searching || !app.collapsed_projects.contains(&key);
+        let open = searching || filtering || !app.collapsed_projects.contains(&key);
         let project = (!key.starts_with("machine:")).then(|| projects.get(key.as_str()).copied()).flatten();
         list.push(group_header(app, &key, project, open, &threads).key(("group", key.clone())));
         if open {
@@ -112,23 +281,105 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
         if !list.is_empty() {
             list.push(container(divider().edge(Edge::Line)).padding([6.0, 4.0]).width(Fill).into());
         }
-        let open = searching || app.completed_open;
+        let open = searching || app.completed_open || (filtering && list.is_empty());
         list.push(completed_header(open, &completed).key("group-completed"));
         if open {
             add_rows(&mut list, completed);
         }
     }
     if list.is_empty() {
-        let words = if app.loading {
-            "Reading your conversations…"
+        if app.loading {
+            list.push(
+                container(text("Reading your conversations…").size(12.0).role(Role::Text3).wrap().line_height(1.4))
+                    .padding([8.0, 6.0])
+                    .into(),
+            );
         } else if searching {
-            "No conversation has those words."
+            let words = match &app.sidebar_project_filter {
+                SidebarProjectFilter::All => "No conversation has those words.".to_owned(),
+                SidebarProjectFilter::Unassigned => "No unassigned conversation has those words.".to_owned(),
+                SidebarProjectFilter::Project(pid) => {
+                    format!("No conversation in {} has those words.", app.project_name(pid))
+                }
+            };
+            list.push(
+                container(text(words).size(12.0).role(Role::Text3).wrap().line_height(1.4)).padding([8.0, 6.0]).into(),
+            );
         } else {
-            "Your conversations will be listed here."
-        };
-        list.push(
-            container(text(words).size(12.0).role(Role::Text3).wrap().line_height(1.4)).padding([8.0, 6.0]).into(),
-        );
+            match &app.sidebar_project_filter {
+                SidebarProjectFilter::Project(pid) => {
+                    let project = projects.get(pid.as_str()).copied();
+                    let name = project.map(|p| p.name.as_str()).unwrap_or(pid.as_str());
+                    let mut empty_col: Vec<Element<Msg>> = vec![
+                        text(format!("No conversations in {name} yet."))
+                            .size(12.0)
+                            .role(Role::Text2)
+                            .wrap()
+                            .line_height(1.4)
+                            .into(),
+                    ];
+                    if let Some(first) = project.and_then(|p| p.paths.first()) {
+                        let mut detail = super::projects::compact_path(&first.path, 34);
+                        if let Some(br) = &first.git_branch {
+                            detail.push_str(&format!(" · {br}"));
+                        }
+                        empty_col.push(
+                            text(detail).mono().size(10.5).role(Role::Text3).wrap().line_height(1.35).into(),
+                        );
+                    }
+                    empty_col.push(
+                        button("New conversation")
+                            .icon(Icon::SquarePen)
+                            .compact()
+                            .on_press(Msg::NewProjectConversation(pid.clone()))
+                            .id("sidebar-filter-empty-new")
+                            .into(),
+                    );
+                    list.push(
+                        container(column_of(empty_col).spacing(6.0).width(Fill))
+                            .padding([10.0, 6.0])
+                            .width(Fill)
+                            .into(),
+                    );
+                }
+                SidebarProjectFilter::Unassigned => {
+                    list.push(
+                        container(
+                            column![
+                                text("No unassigned conversations yet.")
+                                    .size(12.0)
+                                    .role(Role::Text2)
+                                    .wrap()
+                                    .line_height(1.4),
+                                button("New conversation")
+                                    .icon(Icon::SquarePen)
+                                    .compact()
+                                    .on_press(Msg::NewUnassignedConversation)
+                                    .id("sidebar-filter-empty-new"),
+                            ]
+                            .spacing(6.0)
+                            .width(Fill),
+                        )
+                        .padding([10.0, 6.0])
+                        .width(Fill)
+                        .into(),
+                    );
+                }
+                SidebarProjectFilter::All => {
+                    list.push(
+                        container(
+                            text("Your conversations will be listed here.")
+                                .size(12.0)
+                                .role(Role::Text3)
+                                .wrap()
+                                .line_height(1.4),
+                        )
+                        .padding([8.0, 6.0])
+                        .into(),
+                    );
+                }
+            }
+        }
     }
     scroll(column_of(list).spacing(1.0).padding([0.0, 6.0, 6.0, 6.0]).width(Fill))
         .height(Fill)
@@ -541,7 +792,7 @@ fn thread(
         Msg::Show(Page::Conversation(c.id))
     };
     let item = action(body.into(), click_msg, tip, selected, None).id(format!("thread-{}", c.id.0));
-    if c.is_remote() {
+    if c.remote.as_ref().is_some_and(|r| r.session_id.is_none()) {
         item.into()
     } else {
         let mut menu = Menu::new("Conversation");
@@ -555,10 +806,10 @@ fn thread(
         } else if !c.is_busy() && !c.needs_you() {
             menu = menu.item(MenuItem::new("Mark completed", Msg::SetCompleted(c.id, true)));
         }
-        menu = menu
-            .separator()
-            .item(MenuItem::new("Rename…", Msg::Rename(c.id)))
-            .item(MenuItem::new("Regenerate title", Msg::RegenerateTitle(c.id)));
+        menu = menu.separator().item(MenuItem::new("Rename…", Msg::Rename(c.id)));
+        if !c.is_remote() {
+            menu = menu.item(MenuItem::new("Regenerate title", Msg::RegenerateTitle(c.id)));
+        }
         context_menu(item, menu).width(Fill).into()
     }
 }
@@ -616,6 +867,99 @@ impl Widget for Action {
             selected: self.expanded.is_none().then_some(self.selected),
             expanded: self.expanded,
             actions: vec![SemanticAction::Click],
+            ..Default::default()
+        })
+    }
+}
+
+struct FilterChip {
+    message: MsgFn,
+    label: String,
+    selected: bool,
+}
+
+impl Widget for FilterChip {
+    fn name(&self) -> &'static str {
+        "sidebar-filter-chip"
+    }
+
+    fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
+        let s = cx.layout_child(0, bc);
+        cx.place_child(0, Point::ZERO);
+        bc.constrain(s)
+    }
+
+    fn hit(&self) -> bool {
+        true
+    }
+
+    fn cursor(&self) -> Option<Cursor> {
+        Some(Cursor::Pointer)
+    }
+
+    fn focusable(&self) -> Focusable {
+        Focusable::Tab
+    }
+
+    fn focus_ring(&self) -> FocusRing {
+        FocusRing::Never
+    }
+
+    fn paint(&self, cx: &mut PaintCx) {
+        let t = cx.theme();
+        let r = cx.bounds();
+        if self.selected {
+            cx.canvas.fill_rect(r, t.selection());
+        } else if cx.is_pressed() {
+            cx.canvas.fill_rect(r, t.sunk());
+            draw::border(cx.canvas, r, t.line2(), 1.0);
+        } else if cx.is_hovered() {
+            cx.canvas.fill_rect(r, t.hover(t.surface()));
+            draw::border(cx.canvas, r, t.line2(), 1.0);
+        } else {
+            cx.canvas.fill_rect(r, t.surface());
+            draw::border(cx.canvas, r, t.line(), 1.0);
+        }
+    }
+
+    fn paint_over(&self, cx: &mut PaintCx) {
+        if cx.focus_visible() {
+            draw::border(cx.canvas, cx.bounds(), cx.theme().focus(), 2.0);
+        }
+    }
+
+    fn hash(&self, h: &mut PaintHasher) {
+        h.add(&self.selected);
+    }
+
+    fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        match event {
+            Event::PointerDown { button: PointerButton::Left, .. } => {
+                cx.invalidate();
+                Status::Handled
+            }
+            Event::PointerUp { pos, button: PointerButton::Left, .. } => {
+                cx.invalidate();
+                if cx.bounds().contains(*pos) {
+                    cx.emit(&self.message);
+                }
+                Status::Handled
+            }
+            _ => Status::Ignored,
+        }
+    }
+
+    fn activate(&mut self, cx: &mut EventCx) -> bool {
+        cx.emit(&self.message);
+        true
+    }
+
+    fn semantics(&self) -> Option<Semantics> {
+        Some(Semantics {
+            role: SemanticRole::Button,
+            label: Some(self.label.clone()),
+            selected: Some(self.selected),
+            actions: vec![SemanticAction::Click, SemanticAction::Focus],
             ..Default::default()
         })
     }

@@ -70,6 +70,25 @@ pub(crate) fn suggested_title_or_short(text: &str) -> String {
 
 /// Turn a picked folder basename (like `wow-quest-pilot` or `QuestPilot`) into
 /// a clean editable project display name.
+fn suggest_worktree_slug(raw: &str, id: ConvId) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in raw.trim().to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_dash = false;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let clean = out.trim_matches('-').to_owned();
+    if clean.is_empty() { format!("chat-{}", id.0) } else { clean }
+}
+
 fn prettify_folder_name(stem: &str) -> String {
     let trimmed = stem.trim();
     if trimmed.is_empty() {
@@ -133,6 +152,14 @@ pub struct RemoteConv {
     pub address: String,
     pub session_id: Option<String>,
     pub model_label: Option<String>,
+    /// Optional per-conversation model override sent to the peer daemon.
+    pub model: Option<String>,
+    /// Optional per-conversation cloud provider override sent to the peer daemon.
+    pub provider: Option<CloudProvider>,
+    /// Optional per-conversation thinking effort override sent to the peer daemon.
+    pub effort: Option<tasuke_models::ThinkingEffort>,
+    /// True once the full transcript has been fetched from the peer (false for lazy sidebar stubs).
+    pub transcript_loaded: bool,
     /// True while the initial `start_turn` RPC is in flight before peer session assignment.
     pub starting: bool,
     /// True while fetching the full remote transcript from the peer daemon.
@@ -150,6 +177,38 @@ pub struct RemoteSessionItem {
     pub created: Millis,
     pub updated: Millis,
     pub running: bool,
+    pub pinned: bool,
+    pub completed: bool,
+}
+
+/// Selectable model advertised by a peer daemon (UI-side mirror of daemon protocol).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerModelOption {
+    pub id: String,
+    pub name: String,
+    pub provider: Option<CloudProvider>,
+    pub vision: bool,
+    pub loaded: bool,
+    pub effort_supported: bool,
+}
+
+/// One cloud provider's selectable models on a peer daemon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerProviderModels {
+    pub provider: CloudProvider,
+    pub label: String,
+    pub connected: bool,
+    pub models: Vec<PeerModelOption>,
+}
+
+/// Active and selectable models on a peer daemon (no credentials).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerAvailableModels {
+    pub active_model: Option<String>,
+    pub active_provider: Option<CloudProvider>,
+    pub active_effort: Option<tasuke_models::ThinkingEffort>,
+    pub local: Vec<PeerModelOption>,
+    pub cloud: Vec<PeerProviderModels>,
 }
 
 /// UI-facing discovery and capability view for one peer machine.
@@ -174,6 +233,9 @@ pub struct MachineEntry {
     pub subscribed: bool,
     pub shared_models_port: Option<u16>,
     pub shared_models: Vec<tasuke_models::SharedModelInfo>,
+    pub available_models: Option<PeerAvailableModels>,
+    pub web_port: Option<u16>,
+    pub web_urls: Vec<String>,
     pub telemetry: Option<tasuke_models::MachineTelemetry>,
     /// True when the peer daemon rejected `GetTelemetry` as an unknown op (older build).
     pub telemetry_unsupported: bool,
@@ -201,6 +263,9 @@ pub struct MachinesSnapshot {
     pub local_port: u16,
     pub local_share_models: bool,
     pub local_models_port: u16,
+    pub local_web_enabled: bool,
+    pub local_web_port: u16,
+    pub local_web_urls: Vec<String>,
     pub local_telemetry: Option<tasuke_models::MachineTelemetry>,
 }
 
@@ -272,6 +337,11 @@ pub struct MachinesPanel {
     pub local_port: u16,
     pub local_share_models: bool,
     pub local_models_port: u16,
+    pub local_web_enabled: bool,
+    pub local_web_port: u16,
+    pub local_web_urls: Vec<String>,
+    /// Active one-time pairing code displayed in the Machines banner: `(code, expires_ms, urls)`.
+    pub web_pair_code: Option<(String, Millis, Vec<String>)>,
     pub local_telemetry: Option<tasuke_models::MachineTelemetry>,
     /// Keys (`"__local__"` or lowercased peer name) whose PC-life details are expanded.
     pub expanded_health: std::collections::HashSet<String>,
@@ -314,6 +384,46 @@ pub enum Turn {
     Live(crate::live::Live),
 }
 
+/// Persistent git worktree attached to a conversation (UI-side mirror of
+/// `tasuke_agent::SessionWorktree` so both live and fixture builds share it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+    pub base_branch: Option<String>,
+    pub repo_root: PathBuf,
+}
+
+impl ThreadWorktree {
+    #[cfg(feature = "live")]
+    pub fn from_agent(wt: tasuke_agent::SessionWorktree) -> Self {
+        Self { path: wt.path, branch: wt.branch, base_branch: wt.base_branch, repo_root: wt.repo_root }
+    }
+
+    #[cfg(feature = "live")]
+    pub fn to_agent(&self) -> tasuke_agent::SessionWorktree {
+        tasuke_agent::SessionWorktree {
+            path: self.path.clone(),
+            branch: self.branch.clone(),
+            base_branch: self.base_branch.clone(),
+            repo_root: self.repo_root.clone(),
+        }
+    }
+}
+
+/// State for the header "Move to worktree" / "Worktree options" popover.
+#[derive(Clone, Debug)]
+pub struct WorktreePopoverState {
+    pub conv_id: ConvId,
+    pub branch: String,
+    pub base: String,
+    pub carry_changes: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    /// `Some(true)` = clean, `Some(false)` = dirty, `None` = checking.
+    pub clean: Option<bool>,
+}
+
 pub struct Conversation {
     pub id: ConvId,
     pub title: String,
@@ -349,6 +459,17 @@ pub struct Conversation {
     pub desktop: bool,
     /// Project slug attached to this conversation, if any.
     pub project: Option<String>,
+    /// Persistent git worktree bound to this conversation, if any.
+    pub worktree: Option<ThreadWorktree>,
+    /// When true on an empty project conversation, creates a persistent git
+    /// worktree on first send rather than at toggle time.
+    pub pending_worktree: bool,
+    /// Optional explicit branch name for the pending worktree (empty = auto `tasuke/<slug>`).
+    pub pending_worktree_branch: String,
+    /// Optional base branch for the pending worktree (empty = repo default branch).
+    pub pending_worktree_base: String,
+    /// True while creating a pending worktree before the first turn starts.
+    pub pending_worktree_creating: bool,
     /// True when the user marked this conversation completed (grouped under Completed).
     pub completed: bool,
     /// True when the user pinned this conversation to the top of the sidebar.
@@ -447,6 +568,11 @@ impl Conversation {
             clipboard,
             desktop,
             project: None,
+            worktree: None,
+            pending_worktree: false,
+            pending_worktree_branch: String::new(),
+            pending_worktree_base: String::new(),
+            pending_worktree_creating: false,
             completed: false,
             pinned: false,
             project_set_rev: None,
@@ -476,7 +602,7 @@ impl Conversation {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.turn.is_some() || self.daemon_running
+        self.turn.is_some() || self.daemon_running || self.pending_worktree_creating
     }
 
     /// Stable timestamp for ordering active threads under "Working" (newest first).
@@ -1057,6 +1183,18 @@ pub enum ComposerMenu {
     Reach,
 }
 
+/// Which conversations the sidebar thread list displays.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SidebarProjectFilter {
+    /// Every conversation across all projects, machines, and unassigned threads.
+    #[default]
+    All,
+    /// Only local conversations not assigned to any project.
+    Unassigned,
+    /// Only local conversations belonging to this project ID.
+    Project(String),
+}
+
 /// Which slot the floating searchable MRU project picker is updating.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectPickerTarget {
@@ -1068,6 +1206,8 @@ pub enum ProjectPickerTarget {
     MemoryFilter,
     /// Where the note being changed belongs.
     MemoryEdit,
+    /// Filter the sidebar conversation list to All, No project, or a specific project.
+    SidebarFilter,
 }
 
 /// Open state of the searchable project picker overlay.
@@ -1097,6 +1237,8 @@ pub enum MemoryUndo {
 pub enum PickFolderTarget {
     /// Add into the active create/edit project form (opening it if closed).
     Draft,
+    /// Replace (or set) the primary workspace root (`paths[0]`) in the draft form.
+    DraftRoot,
     /// Append directly to an existing saved project by id.
     Project(String),
 }
@@ -1638,6 +1780,8 @@ pub enum Msg {
     FindNext,
     FindPrev,
     FindPromoteGlobal,
+    /// Filter the sidebar's conversations to all, unassigned, or one project.
+    SidebarProjectFilter(SidebarProjectFilter),
     /// A fixture's turn: its next event is due (for the player of this
     /// generation).
     Step(ConvId, u64),
@@ -1782,6 +1926,35 @@ pub enum Msg {
     NewUnassignedConversation,
     NewProjectConversation(String),
     SetConversationProject(ConvId, Option<String>),
+    SetPendingWorktree(ConvId, bool),
+    PendingWorktreeBranch(ConvId, String),
+    PendingWorktreeBase(ConvId, String),
+    PendingWorktreeCreated {
+        conv_id: ConvId,
+        text: String,
+        attachments: Vec<Attachment>,
+        result: Result<ThreadWorktree, String>,
+    },
+    WorktreePopoverOpen(ConvId),
+    WorktreePopoverClose,
+    WorktreePopoverBranch(String),
+    WorktreePopoverBase(String),
+    WorktreePopoverCarry(bool),
+    WorktreeMoveSubmit(ConvId),
+    WorktreeMoveResult {
+        conv_id: ConvId,
+        result: Result<ThreadWorktree, String>,
+    },
+    WorktreeSwitchLocal(ConvId),
+    WorktreeRemove(ConvId),
+    WorktreeRemoveResult {
+        conv_id: ConvId,
+        result: Result<(), String>,
+    },
+    WorktreeCleanChecked {
+        conv_id: ConvId,
+        clean: bool,
+    },
     ProjectPickerOpen(ProjectPickerTarget),
     ProjectPickerQuery(String),
     ProjectPickerHover(Option<String>),
@@ -1939,7 +2112,13 @@ pub enum Msg {
     MachinesToggleHealth(String),
     MachinesSetShareModels(bool),
     MachinesShareModelsUpdated(Result<(bool, u16, String), String>),
+    MachinesSetWebEnabled(bool),
+    MachinesWebEnabledUpdated(Result<(bool, u16, Vec<String>, String), String>),
+    MachinesCreateWebPairCode,
+    MachinesWebPairCodeReady(Result<(String, Millis, Vec<String>), String>),
     UsePeerModel(String, ModelId),
+    RemoteSelectModel(ConvId, Option<CloudProvider>, Option<String>),
+    RemoteSelectEffort(ConvId, Option<tasuke_models::ThinkingEffort>),
     UsageTab(UsageTab),
     UsageRange(tasuke_models::UsageRange),
     UsageMachine(Option<String>),
@@ -1964,7 +2143,7 @@ pub enum Msg {
     },
     RemoteTranscriptLoaded {
         conv_id: ConvId,
-        result: Result<(Transcript, Option<String>, Option<String>, Millis, bool), String>,
+        result: Result<(Transcript, Option<String>, Option<String>, Millis, bool, Option<bool>, Option<bool>), String>,
     },
     RemoteActionError(ConvId, String),
     #[cfg(feature = "live")]
@@ -2042,6 +2221,7 @@ pub struct Tasuke {
     /// Monotonically incremented each time `last_project` is recorded or cleared.
     last_project_rev: u64,
     pub project_picker: Option<ProjectPickerState>,
+    pub worktree_popover: Option<WorktreePopoverState>,
     pub composer_panel: Option<ComposerPanel>,
     pub project_filter: String,
     pub project_editor_open: bool,
@@ -2103,6 +2283,8 @@ pub struct Tasuke {
     pub search_palette: Option<crate::search::SearchPalette>,
     /// In-conversation find bar (`Cmd+F`) and active transcript match highlights.
     pub transcript_find: crate::search::TranscriptFind,
+    /// Which project (if any) the sidebar conversation list is filtered to.
+    pub sidebar_project_filter: SidebarProjectFilter,
     /// The model server, polled: a look under way, when the last ended,
     /// and whether the desktop is showing the window (it looks less often
     /// when it isn't).
@@ -2208,6 +2390,7 @@ impl Tasuke {
             last_project: None,
             last_project_rev: 0,
             project_picker: None,
+            worktree_popover: None,
             composer_panel: None,
             project_filter: String::new(),
             project_editor_open: false,
@@ -2257,6 +2440,7 @@ impl Tasuke {
             conversation_search: String::new(),
             search_palette: None,
             transcript_find: crate::search::TranscriptFind::default(),
+            sidebar_project_filter: SidebarProjectFilter::All,
             polling: false,
             last_poll: None,
             suspended: false,
@@ -2502,6 +2686,10 @@ impl Tasuke {
                         address: "100.85.67.110:8739".into(),
                         session_id: Some("rem-s1".into()),
                         model_label: Some("Gemma 4 31B".into()),
+                        model: None,
+                        provider: None,
+                        effort: None,
+                        transcript_loaded: true,
                         starting: false,
                         loading: false,
                         disconnected: false,
@@ -2532,6 +2720,10 @@ impl Tasuke {
                         address: "100.85.67.110:8739".into(),
                         session_id: Some("rem-s2".into()),
                         model_label: Some("Gemma 4 31B".into()),
+                        model: None,
+                        provider: None,
+                        effort: None,
+                        transcript_loaded: true,
                         starting: false,
                         loading: false,
                         disconnected: false,
@@ -2704,12 +2896,7 @@ impl Tasuke {
             match change {
                 PermissionChange::Mode { act, mode } => {
                     c.act = act;
-                    let clamped = if is_remote && mode == PermissionMode::Bypass {
-                        PermissionMode::Auto
-                    } else {
-                        mode
-                    };
-                    c.permission_mode = if act { clamped } else { PermissionMode::Manual };
+                    c.permission_mode = if act { mode } else { PermissionMode::Manual };
                     c.auto_approve = c.act && c.permission_mode != PermissionMode::Manual;
                     mode_changed = true;
                 }
@@ -2722,8 +2909,7 @@ impl Tasuke {
                 c.sync_command_mode();
             }
         }
-        // Remote chats clamp Bypass->Auto, keep desktop/screen/clipboard off, and
-        // never overwrite the user's local chat defaults.
+        // Remote chats keep desktop/screen/clipboard off and never overwrite local defaults.
         if !touched || is_remote {
             return;
         }
@@ -2769,15 +2955,18 @@ impl Tasuke {
             .map(|c| c.id)
         {
             let last_rev = self.last_project_rev;
+            let filter_active = self.sidebar_project_filter != SidebarProjectFilter::All;
             if let Some(c) = self.conversation_mut(existing_id)
                 && c.draft.text().trim().is_empty()
                 && c.draft_attachments.is_empty()
             {
                 c.set_permissions(defaults);
-                if c.project_set_rev.is_none_or(|rev| rev < last_rev) {
-                    c.project = default_project;
-                    c.project_set_rev = None;
-                }
+                c.project = default_project;
+                c.project_set_rev = None;
+                c.pending_worktree = false;
+                c.pending_worktree_branch.clear();
+                c.pending_worktree_base.clear();
+                let _ = (last_rev, filter_active);
             }
             return existing_id;
         }
@@ -2836,8 +3025,14 @@ impl Tasuke {
     }
 
     fn set_conversation_completed(&mut self, id: ConvId, completed: bool) {
+        let is_live = matches!(self.backend, Backend::Live(_));
+        let stream = self.stream.clone();
         let Some(c) = self.conversation_mut(id) else { return };
-        if c.is_remote() || c.is_empty() {
+        if c.is_empty() && !c.is_remote() {
+            return;
+        }
+        let remote_target = c.remote.as_ref().and_then(|r| Some((r.address.clone(), r.session_id.clone()?)));
+        if c.is_remote() && remote_target.is_none() {
             return;
         }
         if completed && (c.is_busy() || c.needs_you()) {
@@ -2847,7 +3042,11 @@ impl Tasuke {
             return;
         }
         #[cfg(feature = "live")]
-        if let Some(session) = c.session.as_mut() {
+        if let Some((addr, sid)) = remote_target {
+            if is_live {
+                crate::live::remote_set_completed(id, addr, sid, completed, stream);
+            }
+        } else if let Some(session) = c.session.as_mut() {
             if completed && c.pinned && let Err(e) = session.set_pinned(false) {
                 self.sidebar_error = Some(format!("Couldn't save: {e}"));
                 return;
@@ -2857,6 +3056,8 @@ impl Tasuke {
                 return;
             }
         }
+        #[cfg(not(feature = "live"))]
+        let _ = (remote_target, is_live, stream);
         c.completed = completed;
         if completed {
             c.pinned = false;
@@ -2869,15 +3070,25 @@ impl Tasuke {
     }
 
     fn set_conversation_pinned(&mut self, id: ConvId, pinned: bool) {
+        let is_live = matches!(self.backend, Backend::Live(_));
+        let stream = self.stream.clone();
         let Some(c) = self.conversation_mut(id) else { return };
-        if c.is_remote() || c.is_empty() {
+        if c.is_empty() && !c.is_remote() {
+            return;
+        }
+        let remote_target = c.remote.as_ref().and_then(|r| Some((r.address.clone(), r.session_id.clone()?)));
+        if c.is_remote() && remote_target.is_none() {
             return;
         }
         if c.pinned == pinned && !(pinned && c.completed) {
             return;
         }
         #[cfg(feature = "live")]
-        if let Some(session) = c.session.as_mut() {
+        if let Some((addr, sid)) = remote_target {
+            if is_live {
+                crate::live::remote_set_pinned(id, addr, sid, pinned, stream);
+            }
+        } else if let Some(session) = c.session.as_mut() {
             if pinned && c.completed && let Err(e) = session.set_completed(false) {
                 self.sidebar_error = Some(format!("Couldn't save: {e}"));
                 return;
@@ -2887,6 +3098,8 @@ impl Tasuke {
                 return;
             }
         }
+        #[cfg(not(feature = "live"))]
+        let _ = (remote_target, is_live, stream);
         c.pinned = pinned;
         if pinned {
             c.completed = false;
@@ -3154,8 +3367,46 @@ impl Tasuke {
     }
 
     /// Default project slug to attach when starting a new conversation.
+    ///
+    /// Binds to a project ONLY when the user is explicitly filtered to that
+    /// project in the sidebar; `All` and `Unassigned` always start cleanly as
+    /// "No project" without inheriting `last_project`.
     pub fn default_new_conversation_project(&self) -> Option<String> {
-        self.last_project.as_ref().filter(|pid| self.loading || self.has_project(pid)).cloned()
+        match &self.sidebar_project_filter {
+            SidebarProjectFilter::Project(pid) if self.loading || self.has_project(pid) => Some(pid.clone()),
+            _ => None,
+        }
+    }
+
+    /// Best-guess default base branch for creating a worktree under `project_id`.
+    pub fn default_base_branch_for_project(&self, project_id: &str) -> String {
+        if let Some(proj) = self.projects.iter().find(|p| p.id == project_id) {
+            if let Some(repo) = self.git_rail.repo_for_project(proj)
+                && !repo.default_branch.trim().is_empty()
+            {
+                return repo.default_branch.clone();
+            }
+            if let Some(br) = proj.paths.first().and_then(|f| f.git_branch.as_deref())
+                && !br.trim().is_empty()
+                && !br.starts_with("detached@")
+            {
+                return br.to_owned();
+            }
+        }
+        "main".to_owned()
+    }
+
+    /// Record an inline restart notice in the conversation transcript (and
+    /// persist it into the session log in live mode) when scope/`cwd` changes.
+    fn push_workspace_restart_notice(&mut self, conv_id: ConvId, text: String) {
+        let now = self.now();
+        if let Some(c) = self.conversation_mut(conv_id) {
+            c.transcript.apply(Event::Notice { level: Level::Info, text: text.clone() }, now);
+        }
+        #[cfg(feature = "live")]
+        if matches!(self.backend, Backend::Live(_)) {
+            crate::live::record_conversation_notice(self, conv_id, &text);
+        }
     }
 
     /// Bump a project's recency timestamp locally and persist to `memory.db`.
@@ -3218,8 +3469,8 @@ impl Tasuke {
     }
 
     /// Reconcile `last_project` once disk projects and saved conversations
-    /// finish loading: drop deleted slugs, infer from the newest project
-    /// conversation on first run if unset, and sync untouched blank chats.
+    /// finish loading: drop deleted slugs and infer MRU order on first run,
+    /// without silently overwriting any blank conversation's project choice.
     #[cfg(feature = "live")]
     pub(crate) fn reconcile_last_project_after_load(&mut self) {
         let mut persist_update = false;
@@ -3238,17 +3489,6 @@ impl Tasuke {
         {
             self.last_project = Some(pid);
             self.last_project_rev += 1;
-        }
-        let default_project = self.default_new_conversation_project();
-        for c in &mut self.conversations {
-            if c.is_empty()
-                && c.turn.is_none()
-                && c.remote.is_none()
-                && c.draft.text().trim().is_empty()
-                && c.project_set_rev.is_none()
-            {
-                c.project = default_project.clone();
-            }
         }
         if persist_update && let Backend::Live(env) = &self.backend {
             crate::live::save_last_project(env, self.last_project.as_deref());
@@ -3517,6 +3757,7 @@ impl Tasuke {
         if matches!(self.page, Page::Conversation(_))
             || self.search_palette.is_some()
             || self.project_picker.is_some()
+            || self.worktree_popover.is_some()
             || self.composer_panel.is_some()
             || self.connect.is_some()
             || self.voice.recording_shortcut.is_some()
@@ -3684,6 +3925,11 @@ impl Tasuke {
             self.tables = snap.tables;
             self.snapshots = snap.snapshots;
             self.projects = snap.projects;
+            if let SidebarProjectFilter::Project(pid) = &self.sidebar_project_filter
+                && !self.has_project(pid)
+            {
+                self.sidebar_project_filter = SidebarProjectFilter::All;
+            }
             if let Some(pid) = self.last_project.as_deref()
                 && !self.has_project(pid)
             {
@@ -3843,6 +4089,14 @@ impl Tasuke {
                     out.push(("__global__".to_owned(), Some("global".to_owned())));
                 }
             }
+            ProjectPickerTarget::SidebarFilter => {
+                if matches_kw(&["all", "all projects", "everything", "clear", "reset"]) {
+                    out.push(("__all__".to_owned(), None));
+                }
+                if matches_kw(&["none", "no project", "unassigned", "general"]) {
+                    out.push(("__none__".to_owned(), Some("__none__".to_owned())));
+                }
+            }
         }
         for p in self.projects_mru(&picker.query) {
             out.push((p.id.clone(), Some(p.id.clone())));
@@ -3941,30 +4195,30 @@ impl Tasuke {
         let remote = self.conversation(id).and_then(|c| c.remote.clone());
         if let Some(r) = remote {
             let tools_only = self.machines.by_name(&r.machine).is_some_and(|m| m.reachable && !m.has_model);
-            let mut drop_notice = None;
-            if !attachments.is_empty() {
-                if text.is_empty() {
-                    if let Some(c) = self.conversation_mut(id) {
-                        c.draft_notice = Some("File attachments aren't sent to remote machines yet.".into());
-                    }
-                    return;
-                }
-                drop_notice =
-                    Some("File attachments aren't sent to remote machines yet; sent your message without them.".into());
-            }
             {
                 let Some(c) = self.conversation_mut(id) else { return };
                 if c.turn.is_some() || c.daemon_running || c.transcript.busy {
                     return;
                 }
                 if c.title.is_empty() {
-                    c.title = suggested_title_or_short(&text);
+                    c.title = if !text.is_empty() {
+                        suggested_title_or_short(&text)
+                    } else {
+                        attachments
+                            .first()
+                            .map(|a| suggested_title_or_short(&a.name))
+                            .unwrap_or_else(|| "Attachment".into())
+                    };
                 }
-                c.transcript.user(&text, now);
+                if attachments.is_empty() {
+                    c.transcript.user(&text, now);
+                } else {
+                    c.transcript.user_with_attachments(&text, attachments.clone(), now);
+                }
                 c.turn_model = None;
                 c.draft = EditorContent::new("");
                 c.draft_attachments.clear();
-                c.draft_notice = drop_notice;
+                c.draft_notice = None;
                 c.sent += 1;
                 c.updated = now;
             }
@@ -3995,7 +4249,7 @@ impl Tasuke {
                     self.schedule(id, cx);
                 }
                 #[cfg(feature = "live")]
-                Backend::Live(_) => crate::live::start_remote(self, id, &text, cx),
+                Backend::Live(_) => crate::live::start_remote(self, id, &text, &attachments, cx),
             }
             return;
         }
@@ -4006,6 +4260,86 @@ impl Tasuke {
             ModelState::NoAccount(p) => Some(p.company()),
             _ => None,
         };
+
+        // If the user toggled "Worktree" on a fresh project conversation, create
+        // the persistent git worktree right here on first send (never at toggle time).
+        let pending_wt_req = self.conversation(id).and_then(|c| {
+            if c.is_empty() && c.pending_worktree && c.worktree.is_none() && !c.pending_worktree_creating {
+                let pid = c.project.clone()?;
+                let root = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .and_then(|p| p.paths.first())
+                    .filter(|f| f.exists && f.git_branch.is_some())
+                    .map(|f| PathBuf::from(&f.path))?;
+                Some((
+                    pid,
+                    root,
+                    c.pending_worktree_branch.trim().to_owned(),
+                    c.pending_worktree_base.trim().to_owned(),
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((pid, repo_dir, branch, base)) = pending_wt_req {
+            if let Some(c) = self.conversation_mut(id) {
+                c.pending_worktree_creating = true;
+                c.draft = EditorContent::new("");
+                c.draft_attachments.clear();
+                c.draft_notice = Some("Creating git worktree…".into());
+            }
+            let slug_hint = if !text.is_empty() {
+                text.clone()
+            } else {
+                attachments.first().map(|a| a.name.clone()).unwrap_or_else(|| format!("chat-{}", id.0))
+            };
+            match &self.backend {
+                Backend::Fixture => {
+                    let branch_name = if branch.is_empty() {
+                        format!("tasuke/{}", suggest_worktree_slug(&slug_hint, id))
+                    } else {
+                        branch
+                    };
+                    let base_name = if base.is_empty() { "main".to_owned() } else { base };
+                    let wt = ThreadWorktree {
+                        path: PathBuf::from(format!("/home/alice/.local/share/tasuke/worktrees/{pid}/{}", branch_name.trim_start_matches("tasuke/"))),
+                        branch: branch_name,
+                        base_branch: Some(base_name),
+                        repo_root: repo_dir,
+                    };
+                    self.handle(
+                        Msg::PendingWorktreeCreated { conv_id: id, text, attachments, result: Ok(wt) },
+                        cx,
+                    );
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => {
+                    let data = env.data.clone();
+                    cx.spawn(move || {
+                        let res = tasuke_agent::worktree::create_persistent(
+                            &data,
+                            &pid,
+                            &repo_dir,
+                            (!branch.is_empty()).then_some(branch.as_str()),
+                            &slug_hint,
+                            (!base.is_empty()).then_some(base.as_str()),
+                            false,
+                        )
+                        .map(|created| ThreadWorktree {
+                            path: created.path,
+                            branch: created.branch.unwrap_or_else(|| "HEAD".into()),
+                            base_branch: Some(created.base_ref),
+                            repo_root: created.repo_root,
+                        });
+                        Msg::PendingWorktreeCreated { conv_id: id, text, attachments, result: res }
+                    });
+                }
+            }
+            return;
+        }
+
         let (active_project, reopened) = {
             let choice = self.models.current_choice();
             let Some(c) = self.conversation_mut(id) else { return };
@@ -4424,6 +4758,7 @@ impl Program for Tasuke {
         self.handle(msg, cx);
         if page != self.page || self.search_palette.is_some() || self.project_picker.is_some() || self.connect.is_some() {
             self.composer_panel = None;
+            self.worktree_popover = None;
             self.settings_menu_open = false;
         }
         if page != self.page {
@@ -4718,6 +5053,36 @@ impl Tasuke {
                     {
                         self.record_last_project(&pid);
                     }
+                    let lazy_fetch = self.conversation_mut(cid).and_then(|c| {
+                        let r = c.remote.as_mut()?;
+                        let sid = r.session_id.clone()?;
+                        if !r.transcript_loaded && !r.loading {
+                            r.loading = true;
+                            Some((r.address.clone(), sid))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((addr, sid)) = lazy_fetch {
+                        match &self.backend {
+                            Backend::Fixture => {
+                                let (transcript, still_running) = fixture::remote_session_replay(&sid, self.now());
+                                if let Some(c) = self.conversation_mut(cid) {
+                                    c.transcript = transcript;
+                                    c.daemon_running = still_running;
+                                    if let Some(r) = &mut c.remote {
+                                        r.loading = false;
+                                        r.transcript_loaded = true;
+                                    }
+                                }
+                                self.want_thumbs(cx);
+                            }
+                            #[cfg(feature = "live")]
+                            Backend::Live(_) => {
+                                crate::live::fetch_remote_transcript(cid, addr, sid, cx);
+                            }
+                        }
+                    }
                     cx.focus("composer");
                 }
                 #[cfg(feature = "live")]
@@ -4743,7 +5108,7 @@ impl Tasuke {
                 }
             }
             Msg::Rename(id) => {
-                if self.conversation(id).is_some_and(Conversation::is_remote) {
+                if self.conversation(id).is_some_and(|c| c.remote.as_ref().is_some_and(|r| r.session_id.is_none())) {
                     return;
                 }
                 self.reveal_group(id);
@@ -4766,14 +5131,26 @@ impl Tasuke {
                     self.rename_error = Some("Use 1–100 characters on one line.".into());
                     return;
                 }
+                let is_live = matches!(self.backend, Backend::Live(_));
+                let stream = self.stream.clone();
+                let remote_target = self
+                    .conversation(id)
+                    .and_then(|c| c.remote.as_ref())
+                    .and_then(|r| Some((r.address.clone(), r.session_id.clone()?)));
                 if let Some(c) = self.conversation_mut(id) {
                     #[cfg(feature = "live")]
-                    if let Some(session) = c.session.as_mut()
+                    if let Some((addr, sid)) = remote_target {
+                        if is_live {
+                            crate::live::remote_rename(id, addr, sid, name.clone(), stream);
+                        }
+                    } else if let Some(session) = c.session.as_mut()
                         && let Err(e) = session.rename(&name)
                     {
                         self.rename_error = Some(format!("Couldn't save: {e}"));
                         return;
                     }
+                    #[cfg(not(feature = "live"))]
+                    let _ = (remote_target, is_live, stream);
                     c.title = name;
                     c.title_manual = true;
                     c.title_generated = true;
@@ -4871,21 +5248,16 @@ impl Tasuke {
                             cx.focus("composer");
                         }
                         PasteOutcome::Attachments { items, notice } => {
-                            if c.is_remote() {
-                                c.draft_notice =
-                                    Some("File attachments are only available in local conversations.".into());
-                            } else {
-                                for att in items {
-                                    if !c.draft_attachments.iter().any(|existing| existing.path == att.path) {
-                                        if att.is_image() {
-                                            need_thumbs = true;
-                                        }
-                                        c.draft_attachments.push(att);
+                            for att in items {
+                                if !c.draft_attachments.iter().any(|existing| existing.path == att.path) {
+                                    if att.is_image() {
+                                        need_thumbs = true;
                                     }
+                                    c.draft_attachments.push(att);
                                 }
-                                c.draft_notice = notice;
-                                cx.focus("composer");
                             }
+                            c.draft_notice = notice;
+                            cx.focus("composer");
                         }
                         PasteOutcome::Error(err) => {
                             c.draft_notice = Some(err);
@@ -4900,23 +5272,16 @@ impl Tasuke {
             Msg::Drop(id, dropped) => {
                 let paths = attachments::parse_file_urls(&dropped.urls);
                 if !paths.is_empty() {
-                    if self.conversation(id).is_some_and(Conversation::is_remote) {
-                        if let Some(c) = self.conversation_mut(id) {
-                            c.draft_notice =
-                                Some("File attachments are only available in local conversations.".into());
+                    cx.spawn(move || {
+                        let (items, notice) = attachments::attachments_from_paths(paths);
+                        if !items.is_empty() {
+                            Msg::PasteReady(id, PasteOutcome::Attachments { items, notice })
+                        } else if let Some(msg) = notice {
+                            Msg::PasteReady(id, PasteOutcome::Error(msg))
+                        } else {
+                            Msg::PasteReady(id, PasteOutcome::Empty)
                         }
-                    } else {
-                        cx.spawn(move || {
-                            let (items, notice) = attachments::attachments_from_paths(paths);
-                            if !items.is_empty() {
-                                Msg::PasteReady(id, PasteOutcome::Attachments { items, notice })
-                            } else if let Some(msg) = notice {
-                                Msg::PasteReady(id, PasteOutcome::Error(msg))
-                            } else {
-                                Msg::PasteReady(id, PasteOutcome::Empty)
-                            }
-                        });
-                    }
+                    });
                 } else if let Some(text) = dropped.text.filter(|t| !t.is_empty()) {
                     if let Some(c) = self.conversation_mut(id) {
                         c.draft.perform(EditorAction::Paste(text));
@@ -4926,12 +5291,6 @@ impl Tasuke {
                 }
             }
             Msg::AttachPick(id) => {
-                if self.conversation(id).is_some_and(Conversation::is_remote) {
-                    if let Some(c) = self.conversation_mut(id) {
-                        c.draft_notice = Some("File attachments are only available in local conversations.".into());
-                    }
-                    return;
-                }
                 let initial = self
                     .conversation(id)
                     .and_then(|c| c.project.as_deref())
@@ -5206,6 +5565,7 @@ impl Tasuke {
                 self.trigger_remote_palette_search(cx);
                 cx.focus("session-search-input");
             }
+            Msg::SidebarProjectFilter(filter) => self.sidebar_project_filter = filter,
             Msg::Stop(id) => {
                 let now = self.now();
                 let stream = self.stream.clone();
@@ -5292,7 +5652,7 @@ impl Tasuke {
                             self.schedule(id, cx);
                         }
                         #[cfg(feature = "live")]
-                        Backend::Live(_) => crate::live::start_remote(self, id, &text, cx),
+                        Backend::Live(_) => crate::live::start_remote(self, id, &text, &[], cx),
                     }
                     return;
                 }
@@ -6790,7 +7150,7 @@ impl Tasuke {
                 }
                 match &self.backend {
                     Backend::Fixture => {
-                        if matches!(target, PickFolderTarget::Draft) {
+                        if matches!(target, PickFolderTarget::Draft | PickFolderTarget::DraftRoot) {
                             self.project_notice = None;
                         }
                         let sample = ProjectPathItem {
@@ -6811,6 +7171,10 @@ impl Tasuke {
                                 .project_draft_folders
                                 .last()
                                 .and_then(|p| std::path::Path::new(&p.path).parent().map(PathBuf::from)),
+                            PickFolderTarget::DraftRoot => self
+                                .project_draft_folders
+                                .first()
+                                .and_then(|p| std::path::Path::new(&p.path).parent().map(PathBuf::from)),
                             PickFolderTarget::Project(pid) => self
                                 .projects
                                 .iter()
@@ -6819,7 +7183,8 @@ impl Tasuke {
                                 .and_then(|p| std::path::Path::new(&p.path).parent().map(PathBuf::from)),
                         };
                         let title = match &target {
-                            PickFolderTarget::Draft => "Choose project folder".to_owned(),
+                            PickFolderTarget::Draft => "Choose tracked folder".to_owned(),
+                            PickFolderTarget::DraftRoot => "Choose workspace root".to_owned(),
                             PickFolderTarget::Project(pid) => {
                                 let label = self
                                     .projects
@@ -6848,6 +7213,26 @@ impl Tasuke {
                     }
                 };
                 match target {
+                    PickFolderTarget::DraftRoot => {
+                        self.project_editor_open = true;
+                        if let Some(first) = picked.into_iter().next() {
+                            if self.project_draft_name.trim().is_empty()
+                                && let Some(stem) = std::path::Path::new(&first.path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| !s.is_empty())
+                            {
+                                self.project_draft_name = prettify_folder_name(stem);
+                            }
+                            self.project_draft_folders.retain(|p| p.path != first.path);
+                            if self.project_draft_folders.is_empty() {
+                                self.project_draft_folders.push(first);
+                            } else {
+                                self.project_draft_folders[0] = first;
+                            }
+                        }
+                        cx.focus("project-name");
+                    }
                     PickFolderTarget::Draft => {
                         self.project_editor_open = true;
                         if self.project_draft_name.trim().is_empty()
@@ -7032,6 +7417,9 @@ impl Tasuke {
                 if self.memory_scope_filter.as_deref() == Some(id.as_str()) {
                     self.memory_scope_filter = None;
                 }
+                if matches!(&self.sidebar_project_filter, SidebarProjectFilter::Project(pid) if pid == &id) {
+                    self.sidebar_project_filter = SidebarProjectFilter::All;
+                }
                 if self.memory_draft_project.as_deref() == Some(id.as_str()) {
                     self.memory_draft_project = None;
                 }
@@ -7045,20 +7433,359 @@ impl Tasuke {
             Msg::NewUnassignedConversation => self.start_group_chat(None, cx),
             Msg::NewProjectConversation(project_id) => self.start_group_chat(Some(project_id), cx),
             Msg::SetConversationProject(conv_id, project_id) => {
+                let (was_project, had_worktree, was_non_empty) = self
+                    .conversation(conv_id)
+                    .map(|c| (c.project.clone(), c.worktree.is_some(), !c.is_empty()))
+                    .unwrap_or((None, false, false));
                 if let Some(pid) = project_id.as_deref() {
                     self.record_last_project(pid);
                 }
                 let set_rev = self.last_project_rev;
+                let changed = was_project != project_id;
                 if let Some(c) = self.conversation_mut(conv_id) {
                     c.project = project_id.clone();
                     c.project_set_rev = Some(set_rev);
+                    if changed {
+                        c.worktree = None;
+                        c.pending_worktree = false;
+                        c.pending_worktree_branch.clear();
+                        c.pending_worktree_base.clear();
+                    }
                 }
                 if self.page == Page::Conversation(conv_id) {
                     self.reveal_group(conv_id);
                 }
                 #[cfg(feature = "live")]
                 if let Backend::Live(_) = &self.backend {
-                    crate::live::set_conversation_project(self, conv_id, project_id);
+                    crate::live::set_conversation_project(self, conv_id, project_id.clone());
+                }
+                if (changed || had_worktree) && was_non_empty {
+                    let notice = match project_id.as_deref() {
+                        Some(pid) => {
+                            let label = self.project_name(pid).to_owned();
+                            format!("Restarted in {label} · new agent session, history replayed")
+                        }
+                        None => "Switched to No project · new agent session, history replayed".to_owned(),
+                    };
+                    self.push_workspace_restart_notice(conv_id, notice);
+                }
+            }
+            Msg::SetPendingWorktree(conv_id, enabled) => {
+                let default_base = self
+                    .conversation(conv_id)
+                    .and_then(|c| c.project.as_deref())
+                    .map(|pid| self.default_base_branch_for_project(pid))
+                    .unwrap_or_default();
+                if let Some(c) = self.conversation_mut(conv_id)
+                    && c.is_empty()
+                    && !c.is_busy()
+                {
+                    c.pending_worktree = enabled;
+                    if enabled && c.pending_worktree_base.trim().is_empty() {
+                        c.pending_worktree_base = default_base;
+                    }
+                }
+            }
+            Msg::PendingWorktreeBranch(conv_id, v) => {
+                if let Some(c) = self.conversation_mut(conv_id) {
+                    c.pending_worktree_branch = v;
+                }
+            }
+            Msg::PendingWorktreeBase(conv_id, v) => {
+                if let Some(c) = self.conversation_mut(conv_id) {
+                    c.pending_worktree_base = v;
+                }
+            }
+            Msg::PendingWorktreeCreated { conv_id, text, attachments, result } => {
+                match result {
+                    Ok(wt) => {
+                        if let Some(c) = self.conversation_mut(conv_id) {
+                            c.pending_worktree_creating = false;
+                            c.pending_worktree = false;
+                            c.pending_worktree_branch.clear();
+                            c.pending_worktree_base.clear();
+                            c.draft_notice = None;
+                            c.worktree = Some(wt.clone());
+                        }
+                        #[cfg(feature = "live")]
+                        if matches!(self.backend, Backend::Live(_)) {
+                            crate::live::set_conversation_worktree(self, conv_id, Some(wt));
+                        }
+                        self.send(conv_id, text, attachments, cx);
+                    }
+                    Err(e) => {
+                        if let Some(c) = self.conversation_mut(conv_id) {
+                            c.pending_worktree_creating = false;
+                            c.draft = EditorContent::new(&text);
+                            c.draft_attachments = attachments;
+                            c.draft_notice = Some(format!("Couldn't create worktree: {e}"));
+                        }
+                    }
+                }
+            }
+            Msg::WorktreePopoverOpen(conv_id) => {
+                if self.worktree_popover.as_ref().is_some_and(|p| p.conv_id == conv_id) {
+                    self.worktree_popover = None;
+                    return;
+                }
+                let Some(c) = self.conversation(conv_id) else { return };
+                if c.is_remote() {
+                    return;
+                }
+                let existing_wt = c.worktree.clone();
+                let proj_id = c.project.clone();
+                let title_hint = c.title.clone();
+                let default_base = proj_id
+                    .as_deref()
+                    .map(|pid| self.default_base_branch_for_project(pid))
+                    .unwrap_or_else(|| "main".to_owned());
+                let branch = existing_wt
+                    .as_ref()
+                    .map(|w| w.branch.clone())
+                    .unwrap_or_else(|| format!("tasuke/{}", suggest_worktree_slug(&title_hint, conv_id)));
+                let base = existing_wt
+                    .as_ref()
+                    .and_then(|w| w.base_branch.clone())
+                    .unwrap_or(default_base);
+                self.project_picker = None;
+                self.composer_panel = None;
+                self.worktree_popover = Some(WorktreePopoverState {
+                    conv_id,
+                    branch,
+                    base,
+                    carry_changes: false,
+                    busy: false,
+                    error: None,
+                    clean: if self.backend.is_fixture() { Some(true) } else { None },
+                });
+                #[cfg(feature = "live")]
+                if let Some(wt) = existing_wt
+                    && matches!(self.backend, Backend::Live(_))
+                {
+                    let path = wt.path;
+                    cx.spawn(move || {
+                        let clean = tasuke_agent::worktree::is_worktree_clean(&path).unwrap_or(false);
+                        Msg::WorktreeCleanChecked { conv_id, clean }
+                    });
+                }
+            }
+            Msg::WorktreePopoverClose => {
+                self.worktree_popover = None;
+            }
+            Msg::WorktreePopoverBranch(v) => {
+                if let Some(p) = &mut self.worktree_popover {
+                    p.branch = v;
+                    p.error = None;
+                }
+            }
+            Msg::WorktreePopoverBase(v) => {
+                if let Some(p) = &mut self.worktree_popover {
+                    p.base = v;
+                    p.error = None;
+                }
+            }
+            Msg::WorktreePopoverCarry(v) => {
+                if let Some(p) = &mut self.worktree_popover {
+                    p.carry_changes = v;
+                }
+            }
+            Msg::WorktreeCleanChecked { conv_id, clean } => {
+                if let Some(p) = &mut self.worktree_popover
+                    && p.conv_id == conv_id
+                {
+                    p.clean = Some(clean);
+                }
+            }
+            Msg::WorktreeMoveSubmit(conv_id) => {
+                let Some(pop) = self.worktree_popover.as_mut().filter(|p| p.conv_id == conv_id && !p.busy) else {
+                    return;
+                };
+                let (branch, base, carry) = (pop.branch.trim().to_owned(), pop.base.trim().to_owned(), pop.carry_changes);
+                let Some(c) = self.conversation(conv_id) else { return };
+                if c.is_busy() || c.is_remote() {
+                    return;
+                }
+                let Some(pid) = c.project.clone() else { return };
+                let Some(repo_dir) = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .and_then(|p| p.paths.first())
+                    .filter(|f| f.exists && f.git_branch.is_some())
+                    .map(|f| PathBuf::from(&f.path))
+                else {
+                    if let Some(p) = &mut self.worktree_popover {
+                        p.error = Some("Project workspace root is not an existing git repository.".into());
+                    }
+                    return;
+                };
+                let title_hint = c.title.clone();
+                if let Some(p) = &mut self.worktree_popover {
+                    p.busy = true;
+                    p.error = None;
+                }
+                match &self.backend {
+                    Backend::Fixture => {
+                        let b = if branch.is_empty() {
+                            format!("tasuke/{}", suggest_worktree_slug(&title_hint, conv_id))
+                        } else {
+                            branch
+                        };
+                        let wt = ThreadWorktree {
+                            path: PathBuf::from(format!("/home/alice/.local/share/tasuke/worktrees/{pid}/{}", b.trim_start_matches("tasuke/"))),
+                            branch: b,
+                            base_branch: Some(if base.is_empty() { "main".into() } else { base }),
+                            repo_root: repo_dir,
+                        };
+                        self.handle(Msg::WorktreeMoveResult { conv_id, result: Ok(wt) }, cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => {
+                        let data = env.data.clone();
+                        cx.spawn(move || {
+                            let res = tasuke_agent::worktree::create_persistent(
+                                &data,
+                                &pid,
+                                &repo_dir,
+                                (!branch.is_empty()).then_some(branch.as_str()),
+                                &title_hint,
+                                (!base.is_empty()).then_some(base.as_str()),
+                                carry,
+                            )
+                            .map(|created| ThreadWorktree {
+                                path: created.path,
+                                branch: created.branch.unwrap_or_else(|| "HEAD".into()),
+                                base_branch: Some(created.base_ref),
+                                repo_root: created.repo_root,
+                            });
+                            Msg::WorktreeMoveResult { conv_id, result: res }
+                        });
+                    }
+                }
+            }
+            Msg::WorktreeMoveResult { conv_id, result } => {
+                match result {
+                    Ok(wt) => {
+                        self.worktree_popover = None;
+                        let non_empty = self.conversation(conv_id).is_some_and(|c| !c.is_empty());
+                        if let Some(c) = self.conversation_mut(conv_id) {
+                            c.worktree = Some(wt.clone());
+                            c.pending_worktree = false;
+                        }
+                        #[cfg(feature = "live")]
+                        if matches!(self.backend, Backend::Live(_)) {
+                            crate::live::set_conversation_worktree(self, conv_id, Some(wt.clone()));
+                        }
+                        if non_empty {
+                            let short = crate::ui::projects::compact_path(&wt.path.display().to_string(), 44);
+                            self.push_workspace_restart_notice(
+                                conv_id,
+                                format!("Restarted in {short} ({}) · new agent session, history replayed", wt.branch),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(p) = &mut self.worktree_popover
+                            && p.conv_id == conv_id
+                        {
+                            p.busy = false;
+                            p.error = Some(e);
+                        }
+                    }
+                }
+            }
+            Msg::WorktreeSwitchLocal(conv_id) => {
+                let (had_wt, non_empty, root_label) = {
+                    let Some(c) = self.conversation(conv_id) else { return };
+                    if c.is_busy() {
+                        return;
+                    }
+                    let root = c
+                        .project
+                        .as_deref()
+                        .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                        .and_then(|p| p.paths.first())
+                        .map(|f| crate::ui::projects::compact_path(&f.path, 44))
+                        .unwrap_or_else(|| "local checkout".into());
+                    (c.worktree.is_some(), !c.is_empty(), root)
+                };
+                self.worktree_popover = None;
+                if !had_wt {
+                    return;
+                }
+                if let Some(c) = self.conversation_mut(conv_id) {
+                    c.worktree = None;
+                }
+                #[cfg(feature = "live")]
+                if matches!(self.backend, Backend::Live(_)) {
+                    crate::live::set_conversation_worktree(self, conv_id, None);
+                }
+                if non_empty {
+                    self.push_workspace_restart_notice(
+                        conv_id,
+                        format!("Restarted in {root_label} (local checkout) · new agent session, history replayed"),
+                    );
+                }
+            }
+            Msg::WorktreeRemove(conv_id) => {
+                let Some(wt) = self.conversation(conv_id).and_then(|c| {
+                    if c.is_busy() { None } else { c.worktree.clone() }
+                }) else {
+                    return;
+                };
+                if let Some(p) = &mut self.worktree_popover
+                    && p.conv_id == conv_id
+                {
+                    p.busy = true;
+                    p.error = None;
+                }
+                match &self.backend {
+                    Backend::Fixture => {
+                        self.handle(Msg::WorktreeRemoveResult { conv_id, result: Ok(()) }, cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        cx.spawn(move || {
+                            let res = tasuke_agent::worktree::remove_worktree(&wt.repo_root, &wt.path, false);
+                            Msg::WorktreeRemoveResult { conv_id, result: res }
+                        });
+                    }
+                }
+            }
+            Msg::WorktreeRemoveResult { conv_id, result } => {
+                match result {
+                    Ok(()) => {
+                        self.worktree_popover = None;
+                        let non_empty = self.conversation(conv_id).is_some_and(|c| !c.is_empty());
+                        let root_label = self
+                            .conversation(conv_id)
+                            .and_then(|c| c.project.as_deref())
+                            .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                            .and_then(|p| p.paths.first())
+                            .map(|f| crate::ui::projects::compact_path(&f.path, 44))
+                            .unwrap_or_else(|| "local checkout".into());
+                        if let Some(c) = self.conversation_mut(conv_id) {
+                            c.worktree = None;
+                        }
+                        #[cfg(feature = "live")]
+                        if matches!(self.backend, Backend::Live(_)) {
+                            crate::live::set_conversation_worktree(self, conv_id, None);
+                        }
+                        if non_empty {
+                            self.push_workspace_restart_notice(
+                                conv_id,
+                                format!("Removed worktree · restarted in {root_label} · new agent session, history replayed"),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(p) = &mut self.worktree_popover
+                            && p.conv_id == conv_id
+                        {
+                            p.busy = false;
+                            p.error = Some(e);
+                        }
+                    }
                 }
             }
             Msg::ProjectPickerOpen(target) => {
@@ -7092,7 +7819,16 @@ impl Tasuke {
                 let q_lo = picker.query.trim().to_ascii_lowercase();
                 let exact_special = matches!(
                     q_lo.as_str(),
-                    "none" | "no project" | "clear" | "detach" | "global" | "all" | "all memories" | "global only"
+                    "none"
+                        | "no project"
+                        | "unassigned"
+                        | "clear"
+                        | "detach"
+                        | "global"
+                        | "all"
+                        | "all projects"
+                        | "all memories"
+                        | "global only"
                 );
                 let choices = self.picker_choices(&picker);
                 picker.highlighted = if !q_lo.is_empty() && !exact_special {
@@ -7144,6 +7880,14 @@ impl Tasuke {
                     ProjectPickerTarget::MemoryFilter => {
                         // Filtering memories is read-only and should not bump project recency.
                         self.memory_scope_filter = choice;
+                    }
+                    ProjectPickerTarget::SidebarFilter => {
+                        // Filtering the sidebar is read-only and should not bump project recency.
+                        self.sidebar_project_filter = match choice.as_deref() {
+                            None => SidebarProjectFilter::All,
+                            Some("__none__") => SidebarProjectFilter::Unassigned,
+                            Some(pid) => SidebarProjectFilter::Project(pid.to_owned()),
+                        };
                     }
                 }
             }
@@ -8215,12 +8959,82 @@ impl Tasuke {
                         self.machines.local_port = snap.local_port;
                         self.machines.local_share_models = snap.local_share_models;
                         self.machines.local_models_port = snap.local_models_port;
+                        self.machines.local_web_enabled = snap.local_web_enabled;
+                        self.machines.local_web_port = snap.local_web_port;
+                        self.machines.local_web_urls = snap.local_web_urls;
                         if let Some(tel) = snap.local_telemetry {
                             self.machines.record_history("__local__", &tel);
                             self.machines.local_telemetry = Some(tel);
                         }
                         for (name, tel) in peer_tels {
                             self.machines.record_history(&name, &tel);
+                        }
+                        // Reconcile reachable peers' sessions directly into the unified sidebar
+                        // as lazy stubs (fetching full transcripts only when opened).
+                        let peer_sessions: Vec<(String, String, Option<String>, RemoteSessionItem)> = self
+                            .machines
+                            .machines
+                            .iter()
+                            .filter(|m| m.reachable)
+                            .flat_map(|m| {
+                                let label = m.model_display();
+                                m.sessions
+                                    .iter()
+                                    .cloned()
+                                    .map(move |s| (m.name.clone(), m.address.clone(), label.clone(), s))
+                            })
+                            .collect();
+                        for (m_name, m_addr, model_label, s) in peer_sessions {
+                            if let Some(c) = self.conversations.iter_mut().find(|c| {
+                                c.remote.as_ref().is_some_and(|r| {
+                                    r.machine.eq_ignore_ascii_case(&m_name)
+                                        && r.session_id.as_deref() == Some(s.id.as_str())
+                                })
+                            }) {
+                                if let Some(r) = &mut c.remote {
+                                    r.address = m_addr;
+                                    if r.model.is_none() && r.provider.is_none() && model_label.is_some() {
+                                        r.model_label = model_label;
+                                    }
+                                }
+                                if !s.title.is_empty() && self.renaming != Some(c.id) {
+                                    c.title = s.title;
+                                }
+                                if s.project.is_some() {
+                                    c.project = s.project;
+                                }
+                                c.pinned = s.pinned;
+                                c.completed = s.completed;
+                                c.updated = c.updated.max(s.updated);
+                                if c.turn.is_none() {
+                                    c.daemon_running = s.running;
+                                }
+                            } else {
+                                let id = self.add_conversation(s.updated, true, PermissionMode::Manual, false, false, false);
+                                if let Some(c) = self.conversation_mut(id) {
+                                    c.title = if !s.title.is_empty() { s.title } else { "Remote conversation".into() };
+                                    c.project = s.project;
+                                    c.pinned = s.pinned;
+                                    c.completed = s.completed;
+                                    c.daemon_running = s.running;
+                                    if s.running {
+                                        c.turn_started = Some(s.updated);
+                                    }
+                                    c.remote = Some(RemoteConv {
+                                        machine: m_name,
+                                        address: m_addr,
+                                        session_id: Some(s.id),
+                                        model_label,
+                                        model: None,
+                                        provider: None,
+                                        effort: None,
+                                        transcript_loaded: false,
+                                        starting: false,
+                                        loading: false,
+                                        disconnected: false,
+                                    });
+                                }
+                            }
                         }
                         self.machines.error = None;
                         self.sync_peer_models();
@@ -8286,8 +9100,97 @@ impl Tasuke {
                     self.machines.error = Some(e);
                 }
             },
+            Msg::MachinesSetWebEnabled(enabled) => match &self.backend {
+                Backend::Fixture => {
+                    self.machines.local_web_enabled = enabled;
+                    if self.machines.local_web_port == 0 {
+                        self.machines.local_web_port = 8740;
+                    }
+                    if enabled && self.machines.local_web_urls.is_empty() {
+                        self.machines.local_web_urls = vec![format!("http://100.64.0.1:{}", self.machines.local_web_port)];
+                    } else if !enabled {
+                        self.machines.local_web_urls.clear();
+                        self.machines.web_pair_code = None;
+                    }
+                    self.machines.notice = Some(if enabled {
+                        format!("Web gateway listening on :{}.", self.machines.local_web_port)
+                    } else {
+                        "Stopped web gateway.".to_owned()
+                    });
+                    self.machines.error = None;
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => {
+                    let paths = env.paths.clone();
+                    cx.spawn(move || Msg::MachinesWebEnabledUpdated(crate::live::set_web_enabled(&paths, enabled)));
+                }
+            },
+            Msg::MachinesWebEnabledUpdated(res) => match res {
+                Ok((enabled, port, urls, msg)) => {
+                    self.machines.local_web_enabled = enabled;
+                    self.machines.local_web_port = port;
+                    self.machines.local_web_urls = urls;
+                    if !enabled {
+                        self.machines.web_pair_code = None;
+                    }
+                    self.machines.notice = Some(msg);
+                    self.machines.error = None;
+                }
+                Err(e) => {
+                    self.machines.error = Some(e);
+                }
+            },
+            Msg::MachinesCreateWebPairCode => match &self.backend {
+                Backend::Fixture => {
+                    let urls = if self.machines.local_web_urls.is_empty() {
+                        vec!["http://100.64.0.1:8740".to_owned()]
+                    } else {
+                        self.machines.local_web_urls.clone()
+                    };
+                    self.machines.web_pair_code = Some(("ABCD-2345".into(), self.now() + 300_000, urls));
+                    self.machines.error = None;
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    cx.spawn(|| Msg::MachinesWebPairCodeReady(crate::live::create_web_pair_code()));
+                }
+            },
+            Msg::MachinesWebPairCodeReady(res) => match res {
+                Ok(pair) => {
+                    self.machines.web_pair_code = Some(pair);
+                    self.machines.error = None;
+                }
+                Err(e) => {
+                    self.machines.error = Some(e);
+                }
+            },
             Msg::UsePeerModel(host, id) => {
                 self.select_model(ModelChoice::Peer { host, id });
+            }
+            Msg::RemoteSelectModel(conv_id, provider, model) => {
+                let peer_default = self
+                    .conversation(conv_id)
+                    .and_then(|c| c.remote.as_ref())
+                    .and_then(|r| self.machines.by_name(&r.machine))
+                    .and_then(MachineEntry::model_display);
+                if let Some(c) = self.conversation_mut(conv_id)
+                    && let Some(r) = &mut c.remote
+                {
+                    r.provider = provider;
+                    r.model = model.clone();
+                    r.model_label = match (provider, model) {
+                        (Some(p), Some(m)) => Some(format!("{}/{}", p.as_str(), m)),
+                        (None, Some(m)) => Some(m),
+                        _ => peer_default,
+                    };
+                }
+            }
+            Msg::RemoteSelectEffort(conv_id, effort) => {
+                if let Some(c) = self.conversation_mut(conv_id)
+                    && let Some(r) = &mut c.remote
+                {
+                    r.effort = effort;
+                }
             }
             Msg::NewRemoteConversation(machine) => {
                 self.composer_panel = None;
@@ -8330,6 +9233,10 @@ impl Tasuke {
                         address: entry.address,
                         session_id: None,
                         model_label,
+                        model: None,
+                        provider: None,
+                        effort: None,
+                        transcript_loaded: true,
                         starting: false,
                         loading: false,
                         disconnected: false,
@@ -8373,6 +9280,8 @@ impl Tasuke {
                         .map(|s| s.title.clone())
                         .filter(|t| !t.is_empty())
                         .unwrap_or_else(|| "Remote conversation".to_owned());
+                    c.pinned = summary.as_ref().is_some_and(|s| s.pinned);
+                    c.completed = summary.as_ref().is_some_and(|s| s.completed);
                     c.project = summary.and_then(|s| s.project);
                     c.daemon_running = running;
                     if running {
@@ -8383,6 +9292,10 @@ impl Tasuke {
                         address: address.clone(),
                         session_id: Some(session_id.clone()),
                         model_label,
+                        model: None,
+                        provider: None,
+                        effort: None,
+                        transcript_loaded: false,
                         starting: false,
                         loading: true,
                         disconnected: false,
@@ -8398,6 +9311,7 @@ impl Tasuke {
                             c.daemon_running = still_running;
                             if let Some(r) = &mut c.remote {
                                 r.loading = false;
+                                r.transcript_loaded = true;
                             }
                         }
                         self.want_thumbs(cx);
@@ -8445,28 +9359,25 @@ impl Tasuke {
                         };
                         let model_label = entry.model_display();
                         if let Some(c) = self.conversation_mut(conv_id) {
-                            let mode = if c.permission_mode == PermissionMode::Bypass {
-                                PermissionMode::Auto
-                            } else {
-                                c.permission_mode
-                            };
                             c.remote = Some(RemoteConv {
                                 machine: entry.name,
                                 address: entry.address,
                                 session_id: None,
                                 model_label,
+                                model: None,
+                                provider: None,
+                                effort: None,
+                                transcript_loaded: true,
                                 starting: false,
                                 loading: false,
                                 disconnected: false,
                             });
                             c.project = None;
                             c.project_set_rev = None;
-                            c.draft_attachments.clear();
                             c.draft_notice = None;
                             c.screen_vision = false;
                             c.clipboard = false;
                             c.desktop = false;
-                            c.permission_mode = if c.act { mode } else { PermissionMode::Manual };
                             c.auto_approve = c.act && c.permission_mode != PermissionMode::Manual;
                         }
                     }
@@ -8517,12 +9428,21 @@ impl Tasuke {
                         r.loading = false;
                     }
                     match result {
-                        Ok((mut loaded, title, project, updated, running)) => {
+                        Ok((mut loaded, title, project, updated, running, pinned, completed)) => {
+                            if let Some(r) = &mut c.remote {
+                                r.transcript_loaded = true;
+                            }
                             if let Some(t) = title.filter(|t| !t.is_empty()) {
                                 c.title = t;
                             }
                             if let Some(p) = project {
                                 c.project = Some(p);
+                            }
+                            if let Some(pin) = pinned {
+                                c.pinned = pin;
+                            }
+                            if let Some(done) = completed {
+                                c.completed = done;
                             }
                             c.updated = c.updated.max(updated);
                             // Preserve local button clicks that happened while the transcript RPC was in flight.

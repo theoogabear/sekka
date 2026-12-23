@@ -251,8 +251,12 @@ pub struct Options {
     /// Active project slug for this turn (defaults from the session's project).
     pub project: Option<String>,
     /// Default working directory for `run_command` and relative file paths
-    /// (defaults from the active project's primary directory when set).
+    /// (defaults from the active session's worktree or active project's primary
+    /// directory when set).
     pub working_dir: Option<PathBuf>,
+    /// Active git worktree branch name when this turn runs in a session-bound
+    /// persistent git worktree.
+    pub worktree_branch: Option<String>,
     pub data_dir: DataDir,
     /// `tasuke-helper`, run through pkexec for `run_as_root`.
     pub helper: PathBuf,
@@ -321,6 +325,7 @@ impl Options {
             session: None,
             project: None,
             working_dir: None,
+            worktree_branch: None,
             data_dir: DataDir::user(),
             helper: default_helper(),
             user_command_prefix: Vec::new(),

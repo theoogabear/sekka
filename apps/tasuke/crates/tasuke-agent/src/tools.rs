@@ -407,6 +407,26 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
             &["machine"],
         ));
     }
+    if g.memory_notes || g.search_conversations {
+        t.push(function(
+            "list_projects",
+            "List configured Tasuke projects with their workspace root, tracked folders, git branch, and repo slug (read-only). Use this instead of scanning the home directory when the user refers to a project or repository.",
+            json!({
+                "query": {"type": "string", "description": "Optional substring filter matching project id, name, description, or folder path."},
+                "limit": {"type": "integer", "description": "Maximum projects to return (default 20, range 1..100)."},
+            }),
+            &[],
+        ));
+        t.push(function(
+            "list_worktrees",
+            "List git worktrees, branches, dirty counts, and bound Tasuke threads for a project or the current git repository (read-only).",
+            json!({
+                "project": {"type": "string", "description": "Optional project id/name; omit to inspect the active project or current working directory."},
+                "include_clean": {"type": "boolean", "description": "Include clean worktrees (default true). Set false to return only dirty worktrees."},
+            }),
+            &[],
+        ));
+    }
     if g.subagents && o.delegation_depth < o.max_delegation_depth {
         t.push(function(
             "list_agents",
@@ -935,6 +955,20 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
                 let machine = need_non_empty("machine")?.trim().to_owned();
                 let session_id = text_arg(&args, "session_id").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 ToolCall::MachineSession { machine, session_id }
+            }
+            "list_projects" => {
+                let query = text_arg(&args, "query").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 100) as u32)
+                    .unwrap_or(20);
+                ToolCall::ListProjects { query, limit }
+            }
+            "list_worktrees" => {
+                let project = text_arg(&args, "project").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let include_clean = args.get("include_clean").and_then(Value::as_bool).unwrap_or(true);
+                ToolCall::ListWorktrees { project, include_clean }
             }
             "list_agents" => ToolCall::ListAgents,
             "pr_failed_logs" => {
@@ -1582,6 +1616,10 @@ pub(crate) fn execute(
         ToolCall::MachineSession { machine, session_id } => {
             execute_machine_session(o, machine, session_id.as_deref())
         }
+        ToolCall::ListProjects { query, limit } => execute_list_projects(o, query.as_deref(), *limit),
+        ToolCall::ListWorktrees { project, include_clean } => {
+            execute_list_worktrees(o, project.as_deref(), *include_clean)
+        }
         ToolCall::ListAgents => crate::delegate::execute_list_agents(o),
         ToolCall::PrFailedLogs { pr } => {
             let cwd = o
@@ -1999,6 +2037,165 @@ fn execute_machine_session(o: &Options, machine: &str, session_id: Option<&str>)
             }
         }
     }
+}
+
+fn execute_list_projects(o: &Options, query: Option<&str>, limit: u32) -> Outcome {
+    let mem = match Memory::load(&o.data_dir) {
+        Ok(m) => m,
+        Err(e) => return Outcome::text(ToolOutput::failed(format!("Couldn't open projects: {e}"))),
+    };
+    let needle = query.map(|q| q.trim().to_ascii_lowercase()).filter(|q| !q.is_empty());
+    let active_proj = o
+        .project
+        .as_deref()
+        .map(crate::projects::normalize_project_id)
+        .filter(|p| !p.is_empty());
+    let cap = (limit as usize).clamp(1, 100);
+    let mut out = Vec::new();
+    for proj in mem.projects() {
+        if let Some(ref q) = needle {
+            let hit = proj.id.to_ascii_lowercase().contains(q)
+                || proj.name.to_ascii_lowercase().contains(q)
+                || proj.description.to_ascii_lowercase().contains(q)
+                || proj.paths.iter().any(|p| p.to_string_lossy().to_ascii_lowercase().contains(q));
+            if !hit {
+                continue;
+            }
+        }
+        let root = proj.workspace_root().map(|p| {
+            let exists = p.is_dir();
+            let branch = exists.then(|| crate::projects::inspect_git_branch(p)).flatten();
+            let repo = exists.then(|| crate::projects::inspect_git_repo_slug(p)).flatten();
+            json!({
+                "path": p.display().to_string(),
+                "exists": exists,
+                "branch": branch,
+                "repo": repo,
+            })
+        });
+        let tracked: Vec<Value> = proj
+            .tracked_folders()
+            .iter()
+            .map(|p| {
+                let exists = p.is_dir();
+                let branch = exists.then(|| crate::projects::inspect_git_branch(p)).flatten();
+                json!({
+                    "path": p.display().to_string(),
+                    "exists": exists,
+                    "branch": branch,
+                })
+            })
+            .collect();
+        out.push(json!({
+            "id": proj.id,
+            "name": proj.name,
+            "description": proj.description,
+            "root": root,
+            "tracked": tracked,
+            "last_used": proj.updated.0,
+            "current": active_proj.as_deref() == Some(proj.id.as_str()),
+        }));
+        if out.len() >= cap {
+            break;
+        }
+    }
+    let body = serde_json::to_string_pretty(&json!({ "projects": out })).unwrap_or_else(|_| "{}".into());
+    Outcome::text(ToolOutput::done(body))
+}
+
+fn execute_list_worktrees(o: &Options, project: Option<&str>, include_clean: bool) -> Outcome {
+    let mem = Memory::load(&o.data_dir).ok();
+    let target_proj_id = project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(o.project.as_deref());
+
+    let (resolved_project, repo_dir): (Option<String>, Option<PathBuf>) = if let Some(pid) = target_proj_id {
+        let found = mem.as_ref().and_then(|m| {
+            m.project(pid).or_else(|| {
+                let lower = pid.to_ascii_lowercase();
+                m.projects().iter().find(|p| p.name.to_ascii_lowercase() == lower)
+            })
+        });
+        if let Some(proj) = found {
+            match proj.primary_dir() {
+                Some(dir) => (Some(proj.id.clone()), Some(dir.to_path_buf())),
+                None => {
+                    let msg = match proj.workspace_root() {
+                        Some(r) => format!("Project '{}' workspace root is missing: {}", proj.name, r.display()),
+                        None => format!("Project '{}' has no workspace root folder configured.", proj.name),
+                    };
+                    return Outcome::text(ToolOutput::failed(msg));
+                }
+            }
+        } else if Path::new(pid).is_dir() {
+            (None, Some(PathBuf::from(pid)))
+        } else {
+            return Outcome::text(ToolOutput::failed(format!(
+                "No project named '{pid}'. Call list_projects to see configured projects."
+            )));
+        }
+    } else {
+        (None, o.working_dir.clone().filter(|d| d.is_dir()))
+    };
+
+    let Some(dir) = repo_dir else {
+        return Outcome::text(ToolOutput::failed(
+            "No active project or working directory. Pass a `project` argument (call list_projects first).",
+        ));
+    };
+
+    let Some(snap) = crate::git_state::inspect_repo(&dir, &std::collections::HashMap::new()) else {
+        return Outcome::text(ToolOutput::failed(format!("Not a git repository: {}", dir.display())));
+    };
+
+    // Map canonical worktree path -> bound Tasuke session id (if any).
+    let mut thread_by_path: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
+    if let Ok(sessions) = crate::session::Session::list(&o.data_dir) {
+        for s in sessions {
+            if let Some(wt) = s.worktree() {
+                let key = std::fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+                thread_by_path.entry(key).or_insert_with(|| s.id().as_str().to_owned());
+            }
+        }
+    }
+
+    let worktrees: Vec<Value> = snap
+        .worktrees
+        .iter()
+        .filter(|wt| include_clean || !wt.dirty.is_clean())
+        .map(|wt| {
+            let p = Path::new(&wt.path);
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let managed = crate::worktree::is_managed_worktree(&o.data_dir, p);
+            let thread = thread_by_path.get(&canon).cloned();
+            json!({
+                "path": wt.path,
+                "branch": wt.branch,
+                "head": wt.head_oid,
+                "is_primary": wt.is_primary,
+                "managed_by_tasuke": managed,
+                "dirty": {
+                    "staged": wt.dirty.staged,
+                    "unstaged": wt.dirty.modified,
+                    "untracked": wt.dirty.untracked,
+                },
+                "locked": wt.locked,
+                "prunable": wt.prunable,
+                "thread": thread,
+            })
+        })
+        .collect();
+
+    let payload = json!({
+        "project": resolved_project,
+        "repo_root": snap.root,
+        "default_branch": snap.default_branch,
+        "truncated": snap.worktrees_truncated,
+        "worktrees": worktrees,
+    });
+    let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+    Outcome::text(ToolOutput::done(body))
 }
 
 fn execute_remote_tool_direct(o: &Options, call: &ToolCall) -> Outcome {
@@ -3097,5 +3294,71 @@ mod tests {
             .filter_map(|v| v.pointer("/function/name").and_then(Value::as_str).map(str::to_owned))
             .collect();
         assert!(offered.contains(&"machine_telemetry".to_owned()), "{offered:?}");
+    }
+
+    #[test]
+    fn list_projects_and_list_worktrees_return_structured_read_only_data() {
+        let root = std::env::temp_dir().join(format!("tasuke-tools-proj-wt-{}", crate::ids::random_hex(5)));
+        let repo = root.join("sekka");
+        let tracked = root.join("docs");
+        let data_dir = crate::options::DataDir::new(root.join("data"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&tracked).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@sekka.local"]);
+        run_git(&["config", "user.name", "Tasuke Test"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let mut mem = Memory::load(&data_dir).unwrap();
+        mem.upsert_project("sekka", "Sekka", &[repo.clone(), tracked.clone()], "Sekka OS").unwrap();
+        drop(mem);
+
+        let wt = crate::worktree::create_persistent(&data_dir, "sekka", &repo, Some("tasuke/demo"), "demo", Some("main"), false).unwrap();
+        let mut sess = crate::session::Session::create_in_project(&data_dir, Some("sekka")).unwrap();
+        sess.set_worktree(Some(crate::session::SessionWorktree {
+            path: wt.path.clone(),
+            branch: "tasuke/demo".into(),
+            base_branch: Some("main".into()),
+            repo_root: repo.clone(),
+        }))
+        .unwrap();
+
+        let mut o = Options::new("", "test");
+        o.data_dir = data_dir.clone();
+        o.project = Some("sekka".into());
+        o.act = false;
+
+        let lp = ToolCall::ListProjects { query: Some("sek".into()), limit: 10 };
+        assert_eq!(approval(&lp, &o, false), Approval::None);
+        let lp_out = execute_list_projects(&o, Some("sek"), 10);
+        let lp_json: Value = serde_json::from_str(&lp_out.output.text).unwrap();
+        assert_eq!(lp_json["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(lp_json["projects"][0]["id"], "sekka");
+        assert_eq!(lp_json["projects"][0]["current"], true);
+        assert_eq!(lp_json["projects"][0]["root"]["branch"], "main");
+        assert_eq!(lp_json["projects"][0]["tracked"].as_array().unwrap().len(), 1);
+
+        let lw = ToolCall::ListWorktrees { project: Some("sekka".into()), include_clean: true };
+        assert_eq!(approval(&lw, &o, false), Approval::None);
+        let lw_out = execute_list_worktrees(&o, Some("sekka"), true);
+        let lw_json: Value = serde_json::from_str(&lw_out.output.text).unwrap();
+        assert_eq!(lw_json["project"], "sekka");
+        assert_eq!(lw_json["default_branch"], "main");
+        assert_eq!(lw_json["truncated"], false);
+        let wts = lw_json["worktrees"].as_array().unwrap();
+        assert_eq!(wts.len(), 2, "{lw_json}");
+        let managed = wts.iter().find(|w| w["branch"] == "tasuke/demo").unwrap();
+        assert_eq!(managed["managed_by_tasuke"], true);
+        assert_eq!(managed["thread"], sess.id().as_str());
+
+        let _ = crate::worktree::remove_worktree(&repo, &wt.path, true);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

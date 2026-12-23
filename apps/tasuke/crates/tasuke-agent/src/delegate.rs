@@ -23,7 +23,6 @@ use tasuke_models::{
 
 use crate::agent::Agent;
 use crate::event::{Decision, Event, FinishReason, ToolOutput, ToolStatus};
-use crate::ids::random_hex;
 use crate::options::{Coords, DEFAULT_PORT, Options, home_dir};
 use crate::session::Session;
 use crate::tools::Outcome;
@@ -284,40 +283,17 @@ struct WorktreeGuard {
 
 impl WorktreeGuard {
     fn create(cwd: &Path) -> Result<Self, String> {
-        let root_out = Command::new("git")
-            .args(["rev-parse", "--show-toplevel"])
-            .current_dir(cwd)
-            .output()
-            .map_err(|e| format!("running git to locate repository: {e}"))?;
-        if !root_out.status.success() {
-            return Err(format!(
-                "isolation='worktree' requires a git repository (not found at {})",
-                cwd.display()
-            ));
-        }
-        let repo_root = PathBuf::from(String::from_utf8_lossy(&root_out.stdout).trim());
-        let head_out = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repo_root)
-            .output()
-            .map_err(|e| format!("reading git HEAD: {e}"))?;
-        if !head_out.status.success() {
-            return Err("cannot create a git worktree: repository has no HEAD commit yet".into());
-        }
-        let base_head = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
-        let path = std::env::temp_dir().join(format!("tasuke-worktree-{}", random_hex(8)));
-        let add_out = Command::new("git")
-            .args(["worktree", "add", "--detach"])
-            .arg(&path)
-            .arg("HEAD")
-            .current_dir(&repo_root)
-            .output()
-            .map_err(|e| format!("creating git worktree: {e}"))?;
-        if !add_out.status.success() {
-            let err = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
-            return Err(format!("git worktree add failed: {err}"));
-        }
-        Ok(Self { repo_root, path, base_head })
+        let created = crate::worktree::create_ephemeral(cwd).map_err(|e| {
+            if e.contains("requires a git repository") {
+                format!(
+                    "isolation='worktree' requires a git repository (not found at {})",
+                    cwd.display()
+                )
+            } else {
+                e
+            }
+        })?;
+        Ok(Self { repo_root: created.repo_root, path: created.path, base_head: created.base_head })
     }
 
     /// Inspect worktree state after the child finishes. Removes clean worktrees
@@ -342,11 +318,7 @@ impl WorktreeGuard {
         let head_moved = !head_now.is_empty() && head_now != self.base_head;
 
         if dirty.is_empty() && !head_moved {
-            let _ = Command::new("git")
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.path)
-                .current_dir(&self.repo_root)
-                .output();
+            let _ = crate::worktree::remove_worktree(&self.repo_root, &self.path, true);
             return "cleaned up (no changes)".into();
         }
 
@@ -689,6 +661,7 @@ pub(crate) fn execute_delegate_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::random_hex;
 
     #[test]
     fn parse_target_recognizes_cloud_local_peer_and_rejects_invalid_prefixes() {

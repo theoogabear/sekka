@@ -534,6 +534,26 @@ impl ToolCall {
                 };
                 d(Icon::LayoutList, "Inspecting", "Inspected", target, false)
             }
+            "list_projects" => {
+                let q = self.arg("query").unwrap_or("").trim();
+                d(
+                    Icon::FolderGit,
+                    "Listing projects",
+                    "Listed projects",
+                    if q.is_empty() { String::new() } else { format!("matching “{q}”") },
+                    false,
+                )
+            }
+            "list_worktrees" => {
+                let p = self.arg("project").unwrap_or("").trim();
+                d(
+                    Icon::GitBranch,
+                    "Listing worktrees",
+                    "Listed worktrees",
+                    p.to_owned(),
+                    false,
+                )
+            }
             "list_agents" => {
                 d(Icon::Cloud, "Listing available models", "Listed available models", String::new(), false)
             }
@@ -578,6 +598,8 @@ impl ToolCall {
                 | "machine_run"
                 | "machine_read_file"
                 | "machine_session"
+                | "list_projects"
+                | "list_worktrees"
                 | "list_agents"
         )
     }
@@ -696,6 +718,12 @@ fn describe_acp(raw_title: &str, kind: &str, raw_detail: &str) -> Described {
             "machine_edit_file" => make(Icon::Pencil, "Changing", "Changed", clean, true, Kind::Other),
             "machine_dispatch" => make(Icon::Cloud, "Dispatching to", "Dispatched to", clean, false, Kind::Command),
             "machine_session" => make(Icon::LayoutList, "Inspecting", "Inspected", clean, false, Kind::Other),
+            "list_projects" => {
+                make(Icon::FolderGit, "Listing projects", "Listed projects", clean, false, Kind::Other)
+            }
+            "list_worktrees" => {
+                make(Icon::GitBranch, "Listing worktrees", "Listed worktrees", clean, false, Kind::Other)
+            }
             "list_agents" => {
                 make(Icon::Cloud, "Listing available models", "Listed available models", String::new(), false, Kind::Other)
             }
@@ -774,6 +802,8 @@ fn acp_is_looks_only(args: &Value) -> bool {
                 | "machine_telemetry"
                 | "machine_read_file"
                 | "machine_session"
+                | "list_projects"
+                | "list_worktrees"
                 | "list_agents"
                 | "pr_failed_logs"
         ) {

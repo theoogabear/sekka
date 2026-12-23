@@ -41,6 +41,8 @@ pub const BRIDGED_TOOL_NAMES: &[&str] = &[
     "system_usage",
     "load_skill",
     "search_conversations",
+    "list_projects",
+    "list_worktrees",
     "remember",
     "tag_memory",
     "forget",

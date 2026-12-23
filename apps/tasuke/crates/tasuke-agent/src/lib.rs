@@ -60,6 +60,7 @@ mod turn;
 mod usage;
 pub mod usage_history;
 pub mod vision;
+pub mod worktree;
 
 pub use acp::shutdown_warm_acp;
 pub use claude_cli::shutdown_warm_claude;
@@ -80,7 +81,7 @@ pub use memory::{
     SqlQueryResult, StateEntry, StateHistoryEntry, TableContents, TableLook, TableRow, TableRows,
 };
 pub use options::{Axis, Config, Coords, DEFAULT_PORT, DataDir, Options, read_api_key};
-pub use session::{Entry, Session};
+pub use session::{Entry, Session, SessionWorktree};
 pub use session_search::{
     SearchRole, SearchSort, SessionSearchHit, SessionSearchIndex, SessionSearchMatch, SessionSearchQuery,
     SessionSearchResults,
@@ -89,3 +90,13 @@ pub use skills::{Skill, Skills};
 pub use title::{generate_title, sanitize_title};
 pub use usage_history::UsageIndex;
 pub use vision::{CaptureTarget, CapturedFrame, CropRect, PreflightInfo, VisionBuffer, VisionPolicy, WindowContext};
+
+/// Encode raw bytes as standard base64.
+pub fn encode_base64(data: &[u8]) -> String {
+    crate::llm::base64(data)
+}
+
+/// Decode standard base64 (ignoring ASCII whitespace) into raw bytes.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    crate::provider_tools::decode_base64(input)
+}

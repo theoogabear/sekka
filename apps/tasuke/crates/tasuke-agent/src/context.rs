@@ -53,14 +53,25 @@ pub(crate) fn system_prompt(options: &Options, project_block: &str, memory_block
 pub(crate) fn remembered(options: &Options) -> (String, String) {
     crate::memory::Memory::load(&options.data_dir)
         .map(|m| {
+            let session = options.session.as_ref().map(|s| s.as_str());
             let project = options
                 .project
                 .as_deref()
                 .and_then(|pid| m.project(pid))
-                .map(crate::projects::project_context_block)
+                .map(|proj| {
+                    crate::projects::project_context_line(
+                        proj,
+                        options.working_dir.as_deref(),
+                        options.worktree_branch.as_deref(),
+                    )
+                })
                 .unwrap_or_default();
-            let session = options.session.as_ref().map(|s| s.as_str());
-            (project, m.prompt_block_for(options.project.as_deref(), session))
+            let memory = if options.project.is_some() {
+                m.prompt_block_for(options.project.as_deref(), session)
+            } else {
+                m.prompt_block_for_unassigned(session)
+            };
+            (project, memory)
         })
         .unwrap_or_default()
 }

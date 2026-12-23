@@ -316,6 +316,8 @@ pub fn load(t: &mut Tasuke) {
     t.machines.local_port = remote.port();
     t.machines.local_share_models = remote.share_models;
     t.machines.local_models_port = remote.models_port();
+    t.machines.local_web_enabled = remote.web_enabled;
+    t.machines.local_web_port = remote.web_port();
     t.loading = true;
     let id = t.new_conversation_id();
     t.page = crate::app::Page::Conversation(id);
@@ -542,6 +544,7 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
             c.title_manual = s.has_manual_title();
             c.title_generated = s.has_explicit_title();
             c.project = s.project().map(str::to_owned);
+            c.worktree = s.worktree().cloned().map(crate::app::ThreadWorktree::from_agent);
             c.completed = s.is_completed();
             c.pinned = s.is_pinned();
             c.transcript = transcript;
@@ -684,6 +687,7 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
         conv.title_manual = session.has_manual_title();
         conv.title_generated = session.has_explicit_title();
         conv.project = session.project().map(str::to_owned);
+        conv.worktree = session.worktree().cloned().map(crate::app::ThreadWorktree::from_agent);
         conv.completed = session.is_completed();
         conv.pinned = session.is_pinned();
         conv.transcript = transcript;
@@ -858,6 +862,26 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                 c.project = project_id;
             }
         }
+        DaemonEvent::SessionWorktreeChanged { session_id, worktree } => {
+            if let Some(c) = t.conversations.iter_mut().find(|c| c.session.as_ref().is_some_and(|s| s.id() == &session_id)) {
+                c.worktree = worktree.map(crate::app::ThreadWorktree::from_agent);
+            }
+        }
+        DaemonEvent::SessionMetaChanged { session_id, title, pinned, completed } => {
+            if let Some(c) = t.conversations.iter_mut().find(|c| c.session.as_ref().is_some_and(|s| s.id() == &session_id)) {
+                if let Some(name) = title.filter(|n| !n.is_empty()) {
+                    c.title = name;
+                    c.title_manual = true;
+                    c.title_generated = true;
+                }
+                if let Some(p) = pinned {
+                    c.pinned = p;
+                }
+                if let Some(done) = completed {
+                    c.completed = done;
+                }
+            }
+        }
         DaemonEvent::VisionCaptured { info } => {
             t.voice.last_vision = Some(format_vision_info(&info));
         }
@@ -967,11 +991,19 @@ pub fn probe_machines(paths: &Paths, refresh_telemetry: bool) -> Result<Machines
     let local_port = remote.port();
     let local_share_models = remote.share_models;
     let local_models_port = remote.models_port();
+    let local_web_enabled = remote.web_enabled;
+    let local_web_port = remote.web_port();
+    let local_web_urls = tasuke_daemon::DaemonClient::default_user()
+        .with_timeout(Duration::from_secs(1))
+        .status()
+        .map(|s| s.web_urls)
+        .unwrap_or_default();
     let discovered = tasuke_daemon::Fleet::from_paths(paths)
         .discover()
         .map_err(|e| e.to_string())?;
 
     let mut sessions_by_idx: Vec<Vec<RemoteSessionItem>> = vec![Vec::new(); discovered.len()];
+    let mut models_by_idx: Vec<Option<crate::app::PeerAvailableModels>> = vec![None; discovered.len()];
     let mut telemetry_by_idx: Vec<(Option<tasuke_models::MachineTelemetry>, bool)> =
         vec![(None, false); discovered.len()];
     let mut local_telemetry = None;
@@ -985,10 +1017,8 @@ pub fn probe_machines(paths: &Paths, refresh_telemetry: bool) -> Result<Machines
             .map(|(idx, m)| {
                 let addr = m.address.clone();
                 scope.spawn(move || {
-                    let list = tasuke_daemon::DaemonClient::machine(&addr)
-                        .with_timeout(Duration::from_secs(2))
-                        .list_sessions()
-                        .unwrap_or_default();
+                    let client = tasuke_daemon::DaemonClient::machine(&addr).with_timeout(Duration::from_secs(2));
+                    let list = client.list_sessions().unwrap_or_default();
                     let mut items: Vec<RemoteSessionItem> = list
                         .into_iter()
                         .map(|s| RemoteSessionItem {
@@ -998,12 +1028,52 @@ pub fn probe_machines(paths: &Paths, refresh_telemetry: bool) -> Result<Machines
                             created: millis(s.created),
                             updated: millis(s.updated),
                             running: s.running,
+                            pinned: s.pinned,
+                            completed: s.completed,
                         })
                         .collect();
-                    items.sort_by_key(|s| (!s.running, Reverse(s.updated)));
-                    items.truncate(8);
+                    items.sort_by_key(|s| (!s.running, !s.pinned, Reverse(s.updated)));
+                    items.truncate(50);
+                    let avail = client.list_models().ok().map(|m| crate::app::PeerAvailableModels {
+                        active_model: m.active_model,
+                        active_provider: m.active_provider,
+                        active_effort: m.active_effort,
+                        local: m
+                            .local
+                            .into_iter()
+                            .map(|opt| crate::app::PeerModelOption {
+                                id: opt.id,
+                                name: opt.name,
+                                provider: opt.provider,
+                                vision: opt.vision,
+                                loaded: opt.loaded,
+                                effort_supported: opt.effort_supported,
+                            })
+                            .collect(),
+                        cloud: m
+                            .cloud
+                            .into_iter()
+                            .map(|p| crate::app::PeerProviderModels {
+                                provider: p.provider,
+                                label: p.label,
+                                connected: p.connected,
+                                models: p
+                                    .models
+                                    .into_iter()
+                                    .map(|opt| crate::app::PeerModelOption {
+                                        id: opt.id,
+                                        name: opt.name,
+                                        provider: opt.provider,
+                                        vision: opt.vision,
+                                        loaded: opt.loaded,
+                                        effort_supported: opt.effort_supported,
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                    });
                     let tel = fetch_peer_telemetry(&addr, refresh_telemetry);
-                    (idx, items, tel)
+                    (idx, items, avail, tel)
                 })
             })
             .collect();
@@ -1012,8 +1082,9 @@ pub fn probe_machines(paths: &Paths, refresh_telemetry: bool) -> Result<Machines
             local_telemetry = t;
         }
         for h in handles {
-            if let Ok((idx, items, tel)) = h.join() {
+            if let Ok((idx, items, avail, tel)) = h.join() {
                 sessions_by_idx[idx] = items;
+                models_by_idx[idx] = avail;
                 telemetry_by_idx[idx] = tel;
             }
         }
@@ -1022,8 +1093,9 @@ pub fn probe_machines(paths: &Paths, refresh_telemetry: bool) -> Result<Machines
     let machines = discovered
         .into_iter()
         .zip(sessions_by_idx)
+        .zip(models_by_idx)
         .zip(telemetry_by_idx)
-        .map(|((m, sessions), (telemetry, telemetry_unsupported))| {
+        .map(|(((m, sessions), available_models), (telemetry, telemetry_unsupported))| {
             let status = m.status;
             let hostname = status.as_ref().and_then(|s| s.hostname.clone());
             let model = status.as_ref().and_then(|s| s.model.clone());
@@ -1035,6 +1107,8 @@ pub fn probe_machines(paths: &Paths, refresh_telemetry: bool) -> Result<Machines
             let projects = caps.map(|c| c.projects.clone()).unwrap_or_default();
             let shared_models_port = caps.and_then(|c| c.shared_models_port);
             let shared_models = caps.map(|c| c.shared_models.clone()).unwrap_or_default();
+            let web_port = status.as_ref().and_then(|s| s.web_port);
+            let web_urls = status.as_ref().map(|s| s.web_urls.clone()).unwrap_or_default();
             let active_turns = status.as_ref().map_or(0, |s| s.active_turns);
             MachineEntry {
                 name: m.name,
@@ -1056,6 +1130,9 @@ pub fn probe_machines(paths: &Paths, refresh_telemetry: bool) -> Result<Machines
                 subscribed: false,
                 shared_models_port,
                 shared_models,
+                available_models,
+                web_port,
+                web_urls,
                 telemetry,
                 telemetry_unsupported,
             }
@@ -1068,6 +1145,9 @@ pub fn probe_machines(paths: &Paths, refresh_telemetry: bool) -> Result<Machines
         local_port,
         local_share_models,
         local_models_port,
+        local_web_enabled,
+        local_web_port,
+        local_web_urls,
         local_telemetry,
     })
 }
@@ -1211,6 +1291,10 @@ fn ensure_remote_conv(
             address: address.to_owned(),
             session_id: Some(session_id.as_str().to_owned()),
             model_label,
+            model: None,
+            provider: None,
+            effort: None,
+            transcript_loaded: false,
             starting: false,
             loading: true,
             disconnected: false,
@@ -1248,9 +1332,11 @@ fn update_machine_session(
                 created: at,
                 updated: at,
                 running: running.unwrap_or(true),
+                pinned: false,
+                completed: false,
             },
         );
-        m.sessions.truncate(8);
+        m.sessions.truncate(50);
     }
     m.active_turns = match running {
         Some(true) => m.sessions.iter().filter(|s| s.running).count().max(1),
@@ -1268,7 +1354,7 @@ pub fn on_remote_daemon_event(
 ) {
     use tasuke_daemon::DaemonEvent;
     match ev {
-        DaemonEvent::TurnPrompt { session_id, text, at, .. } => {
+        DaemonEvent::TurnPrompt { session_id, text, attachments, at, .. } => {
             let when = millis(at);
             let existing = find_remote_conv(t, &machine, &session_id).or_else(|| {
                 // Bind an outbound `NewRemoteConversation` whose initial `start_turn`
@@ -1291,6 +1377,10 @@ pub fn on_remote_daemon_event(
                         address: address.clone(),
                         session_id: Some(session_id.as_str().to_owned()),
                         model_label,
+                        model: None,
+                        provider: None,
+                        effort: None,
+                        transcript_loaded: true,
                         starting: false,
                         loading: false,
                         disconnected: false,
@@ -1307,7 +1397,8 @@ pub fn on_remote_daemon_event(
                     r.disconnected = false;
                 }
                 c.daemon_running = true;
-                if c.title.is_empty() {
+                c.completed = false;
+                if c.title.is_empty() && !text.is_empty() {
                     c.title = agent::session::suggested_title(&text);
                 }
                 let already_last = matches!(
@@ -1315,7 +1406,12 @@ pub fn on_remote_daemon_event(
                     Some(crate::transcript::Body::User { text: prev, .. }) if prev == &text
                 );
                 if !already_last {
-                    c.transcript.user(&text, when);
+                    if attachments.is_empty() {
+                        c.transcript.user(&text, when);
+                    } else {
+                        let mapped = attachments.into_iter().map(crate::attachments::Attachment::from_agent).collect();
+                        c.transcript.user_with_attachments(&text, mapped, when);
+                    }
                     c.turn_started = Some(now);
                 } else {
                     c.turn_started.get_or_insert(now);
@@ -1397,6 +1493,41 @@ pub fn on_remote_daemon_event(
                 s.project = project_id;
             }
         }
+        DaemonEvent::SessionWorktreeChanged { .. } => {}
+        DaemonEvent::SessionMetaChanged { session_id, title, pinned, completed } => {
+            if let Some(id) = find_remote_conv(t, &machine, &session_id)
+                && let Some(c) = t.conversation_mut(id)
+            {
+                if let Some(ref name) = title
+                    && !name.is_empty()
+                {
+                    c.title = name.clone();
+                    c.title_manual = true;
+                    c.title_generated = true;
+                }
+                if let Some(p) = pinned {
+                    c.pinned = p;
+                }
+                if let Some(done) = completed {
+                    c.completed = done;
+                }
+            }
+            if let Some(m) = t.machines.by_name_mut(&machine)
+                && let Some(s) = m.sessions.iter_mut().find(|s| s.id == session_id.as_str())
+            {
+                if let Some(name) = title
+                    && !name.is_empty()
+                {
+                    s.title = name;
+                }
+                if let Some(p) = pinned {
+                    s.pinned = p;
+                }
+                if let Some(done) = completed {
+                    s.completed = done;
+                }
+            }
+        }
         DaemonEvent::VoiceStateChanged { .. }
         | DaemonEvent::VoiceSessionChanged { .. }
         | DaemonEvent::VisionCaptured { .. }
@@ -1404,19 +1535,29 @@ pub fn on_remote_daemon_event(
     }
 }
 
-/// Submit a prompt to a peer `tasuke-daemon` asynchronously; streamed events arrive
-/// over the peer's subscription socket while `RemoteTurnStarted` binds its session id.
-pub fn start_remote(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
-    let Some((address, existing_sid, act, permission_mode, project)) = t.conversation(id).and_then(|c| {
-        let r = c.remote.as_ref()?;
-        Some((
-            r.address.clone(),
-            r.session_id.clone(),
-            c.act,
-            c.permission_mode,
-            c.project.clone(),
-        ))
-    }) else {
+/// Submit a prompt (and optional uploaded attachments) to a peer `tasuke-daemon`.
+pub fn start_remote(
+    t: &mut Tasuke,
+    id: ConvId,
+    text: &str,
+    attachments: &[crate::attachments::Attachment],
+    cx: &mut Cx<Msg>,
+) {
+    let Some((address, existing_sid, act, permission_mode, project, model, provider, effort)) =
+        t.conversation(id).and_then(|c| {
+            let r = c.remote.as_ref()?;
+            Some((
+                r.address.clone(),
+                r.session_id.clone(),
+                c.act,
+                c.permission_mode,
+                c.project.clone(),
+                r.model.clone(),
+                r.provider,
+                r.effort,
+            ))
+        })
+    else {
         return;
     };
     sync_peer_subscriptions(t);
@@ -1430,32 +1571,59 @@ pub fn start_remote(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
         }
     }
     let prompt = text.to_owned();
-    let mode = if permission_mode == tasuke_models::PermissionMode::Bypass {
-        tasuke_models::PermissionMode::Auto
-    } else {
-        permission_mode
-    };
+    let local_atts = attachments.to_vec();
     cx.spawn(move || {
         use std::time::Duration;
-        let sid_opt = match existing_sid {
+        let client = tasuke_daemon::DaemonClient::machine(&address).with_timeout(Duration::from_secs(10));
+        let mut sid_opt = match existing_sid {
             Some(raw) => match agent::SessionId::parse(&raw) {
                 Some(parsed) => Some(parsed),
                 None => return Msg::RemoteTurnStarted { conv_id: id, result: Err(format!("invalid session id {raw:?}")) },
             },
             None => None,
         };
+        let mut uploaded = Vec::with_capacity(local_atts.len());
+        if !local_atts.is_empty() {
+            let sid = match sid_opt.take() {
+                Some(existing) => existing,
+                None => match client.create_session() {
+                    Ok(created) => created,
+                    Err(e) => return Msg::RemoteTurnStarted { conv_id: id, result: Err(format!("Couldn't create remote session for attachment: {e}")) },
+                },
+            };
+            for att in &local_atts {
+                let raw = match std::fs::read(&att.path) {
+                    Ok(b) => b,
+                    Err(e) => return Msg::RemoteTurnStarted { conv_id: id, result: Err(format!("Couldn't read {}: {e}", att.name)) },
+                };
+                if raw.len() > tasuke_daemon::MAX_ATTACHMENT_UPLOAD_BYTES {
+                    return Msg::RemoteTurnStarted {
+                        conv_id: id,
+                        result: Err(format!("{} exceeds the 10 MiB remote attachment limit.", att.name)),
+                    };
+                }
+                match client.upload_attachment(sid.clone(), &att.name, &att.mime, agent::encode_base64(&raw)) {
+                    Ok(staged) => uploaded.push(staged),
+                    Err(e) => return Msg::RemoteTurnStarted { conv_id: id, result: Err(format!("Couldn't upload {} to peer: {e}", att.name)) },
+                }
+            }
+            sid_opt = Some(sid);
+        }
         let overrides = tasuke_daemon::TurnOverrides {
             act: Some(act),
-            permission_mode: Some(mode),
+            permission_mode: Some(permission_mode),
             desktop_control: Some(false),
             screen_vision: Some(false),
             clipboard: Some(false),
             tts_output: Some(false),
+            model,
+            provider,
+            thinking_effort: effort,
+            attachments: uploaded,
             project,
             ..tasuke_daemon::TurnOverrides::default()
         };
-        let res = tasuke_daemon::DaemonClient::machine(&address)
-            .with_timeout(Duration::from_secs(10))
+        let res = client
             .start_turn(sid_opt, prompt, tasuke_daemon::TurnSource::Chat, overrides, None)
             .map(|(sid, _)| sid.as_str().to_owned())
             .map_err(|e| e.to_string());
@@ -1581,16 +1749,96 @@ pub fn fetch_remote_transcript(conv_id: ConvId, address: String, session_id: Str
         let sessions = client.list_sessions().unwrap_or_default();
         let meta = sessions.into_iter().find(|s| s.id == sid);
         let running = meta.as_ref().is_some_and(|s| s.running);
+        let pinned = meta.as_ref().map(|s| s.pinned);
+        let completed = meta.as_ref().map(|s| s.completed);
         let created = meta.as_ref().map_or(0, |s| millis(s.created));
         let updated = meta.as_ref().map_or(created, |s| millis(s.updated));
         let title = meta.as_ref().map(|s| s.title.clone());
         let project = meta.and_then(|s| s.project);
         let res = client
             .get_transcript(sid)
-            .map(|entries| (replay_remote_entries(entries, created, running), title, project, updated, running))
+            .map(|entries| (replay_remote_entries(entries, created, running), title, project, updated, running, pinned, completed))
             .map_err(|e| e.to_string());
         Msg::RemoteTranscriptLoaded { conv_id, result: res }
     });
+}
+
+pub fn remote_rename(
+    conv_id: ConvId,
+    address: String,
+    session_id: String,
+    title: String,
+    stream: Option<MsgSender<Msg>>,
+) {
+    let _ = std::thread::Builder::new().name("tasuke-gui-remote-rename".into()).spawn(move || {
+        let Some(sid) = agent::SessionId::parse(&session_id) else { return };
+        if let Err(e) = tasuke_daemon::DaemonClient::machine(&address)
+            .with_timeout(std::time::Duration::from_secs(5))
+            .rename_session(sid, title)
+            && let Some(s) = stream
+        {
+            s.send(Msg::RemoteActionError(conv_id, format!("Couldn't rename on peer: {e}")));
+        }
+    });
+}
+
+pub fn remote_set_pinned(
+    conv_id: ConvId,
+    address: String,
+    session_id: String,
+    pinned: bool,
+    stream: Option<MsgSender<Msg>>,
+) {
+    let _ = std::thread::Builder::new().name("tasuke-gui-remote-pin".into()).spawn(move || {
+        let Some(sid) = agent::SessionId::parse(&session_id) else { return };
+        if let Err(e) = tasuke_daemon::DaemonClient::machine(&address)
+            .with_timeout(std::time::Duration::from_secs(5))
+            .set_session_pinned(sid, pinned)
+            && let Some(s) = stream
+        {
+            s.send(Msg::RemoteActionError(conv_id, format!("Couldn't update pin on peer: {e}")));
+        }
+    });
+}
+
+pub fn remote_set_completed(
+    conv_id: ConvId,
+    address: String,
+    session_id: String,
+    completed: bool,
+    stream: Option<MsgSender<Msg>>,
+) {
+    let _ = std::thread::Builder::new().name("tasuke-gui-remote-complete".into()).spawn(move || {
+        let Some(sid) = agent::SessionId::parse(&session_id) else { return };
+        if let Err(e) = tasuke_daemon::DaemonClient::machine(&address)
+            .with_timeout(std::time::Duration::from_secs(5))
+            .set_session_completed(sid, completed)
+            && let Some(s) = stream
+        {
+            s.send(Msg::RemoteActionError(conv_id, format!("Couldn't update completed state on peer: {e}")));
+        }
+    });
+}
+
+pub fn set_web_enabled(paths: &Paths, enabled: bool) -> Result<(bool, u16, Vec<String>, String), String> {
+    let updated = tasuke_daemon::remote::RemoteSettings::set_web_enabled(paths, enabled, enabled, None, None, None)?;
+    let client = tasuke_daemon::DaemonClient::default_user().with_timeout(std::time::Duration::from_secs(4));
+    client.reload_config().map_err(|e| format!("Saved config, but couldn't reload daemon: {e}"))?;
+    let urls = client.status().map(|s| s.web_urls).unwrap_or_default();
+    let msg = if enabled {
+        format!("Web gateway listening on :{}.", updated.web_port())
+    } else {
+        "Stopped web gateway.".to_owned()
+    };
+    Ok((enabled, updated.web_port(), urls, msg))
+}
+
+pub fn create_web_pair_code() -> Result<(String, Millis, Vec<String>), String> {
+    let (code, expires_at, urls) = tasuke_daemon::DaemonClient::default_user()
+        .with_timeout(std::time::Duration::from_secs(4))
+        .create_web_pair_code(Some(300))
+        .map_err(|e| e.to_string())?;
+    Ok((code, millis(expires_at), urls))
 }
 
 pub fn remote_decide(
@@ -1980,7 +2228,14 @@ pub fn start(
     let Some(c) = t.conversation_mut(id) else { return };
     if c.session.is_none() {
         match agent::Session::create_in_project(&data, c.project.as_deref()) {
-            Ok(s) => c.session = Some(s),
+            Ok(mut s) => {
+                if let Some(wt) = c.worktree.as_ref()
+                    && let Err(e) = s.set_worktree(Some(wt.to_agent()))
+                {
+                    log::warn!("persisting initial session worktree: {e}");
+                }
+                c.session = Some(s);
+            }
             Err(e) => {
                 c.transcript.apply(
                     Event::Error { text: format!("The conversation couldn't be saved: {e}"), retryable: true },
@@ -2060,7 +2315,14 @@ pub fn start_in_process(
     let Some(c) = t.conversation_mut(id) else { return };
     if c.session.is_none() {
         match agent::Session::create_in_project(&data, c.project.as_deref()) {
-            Ok(s) => c.session = Some(s),
+            Ok(mut s) => {
+                if let Some(wt) = c.worktree.as_ref()
+                    && let Err(e) = s.set_worktree(Some(wt.to_agent()))
+                {
+                    log::warn!("persisting initial session worktree: {e}");
+                }
+                c.session = Some(s);
+            }
             Err(e) => {
                 c.transcript.apply(
                     Event::Error { text: format!("The conversation couldn't be saved: {e}"), retryable: true },
@@ -3520,6 +3782,37 @@ pub fn set_conversation_project(t: &mut Tasuke, conv_id: ConvId, project_id: Opt
     }
 }
 
+pub fn set_conversation_worktree(
+    t: &mut Tasuke,
+    conv_id: ConvId,
+    worktree: Option<crate::app::ThreadWorktree>,
+) {
+    use tasuke_daemon::DaemonClient;
+    let Some(c) = t.conversation_mut(conv_id) else { return };
+    if let Some(session) = c.session.as_mut() {
+        let agent_wt = worktree.as_ref().map(crate::app::ThreadWorktree::to_agent);
+        if let Err(e) = session.set_worktree(agent_wt.clone()) {
+            log::warn!("updating session worktree: {e}");
+        } else {
+            let sid = session.id().clone();
+            let _ = std::thread::Builder::new().name("tasuke-gui-set-worktree".into()).spawn(move || {
+                let _ = DaemonClient::default_user()
+                    .with_timeout(std::time::Duration::from_millis(600))
+                    .set_session_worktree(sid, agent_wt);
+            });
+        }
+    }
+}
+
+pub fn record_conversation_notice(t: &mut Tasuke, conv_id: ConvId, text: &str) {
+    let Some(c) = t.conversation_mut(conv_id) else { return };
+    if let Some(session) = c.session.as_mut()
+        && let Err(e) = session.record_notice(text)
+    {
+        log::warn!("recording workspace notice: {e}");
+    }
+}
+
 pub fn clear_state(env: &Env, scope: &str, key: &str) -> Result<(), String> {
     with_memory(&env.data, |m| m.delete_state(scope, key).map(|_| ()))
 }
@@ -4420,9 +4713,10 @@ mod tests {
         load(&mut app);
         assert_eq!(app.last_project.as_deref(), Some("sekka-os"));
         let Page::Conversation(start_id) = app.page else { panic!("expected startup conversation") };
-        assert_eq!(app.conversation(start_id).unwrap().project.as_deref(), Some("sekka-os"));
+        // Startup blank conversation stays cleanly unassigned ("No project") — never inherits last_project.
+        assert_eq!(app.conversation(start_id).unwrap().project, None);
 
-        // Reconciling when sekka-os exists keeps it on the startup blank conversation.
+        // Reconciling when sekka-os exists preserves last_project for MRU ordering without rebinding the blank chat.
         app.projects = vec![
             ProjectItem {
                 id: "sekka-os".into(),
@@ -4442,9 +4736,10 @@ mod tests {
         app.loading = false;
         app.reconcile_last_project_after_load();
         assert_eq!(app.last_project.as_deref(), Some("sekka-os"));
-        assert_eq!(app.conversation(start_id).unwrap().project.as_deref(), Some("sekka-os"));
+        assert_eq!(app.conversation(start_id).unwrap().project, None);
 
-        // 2. When [window].last_project is unset, reconcile infers the newest saved project conversation.
+        // 2. When [window].last_project is unset, reconcile infers MRU order from the newest saved project
+        //    conversation without silently binding the blank chat.
         save_last_project(&env, None);
         assert_eq!(read_last_project(&env.config()), None);
         let mut fresh = Tasuke::empty(Backend::Live(mk_env()), Clock::system(), false);
@@ -4461,7 +4756,7 @@ mod tests {
         fresh.loading = false;
         fresh.reconcile_last_project_after_load();
         assert_eq!(fresh.last_project.as_deref(), Some("other"));
-        assert_eq!(fresh.conversation(fresh_blank).unwrap().project.as_deref(), Some("other"));
+        assert_eq!(fresh.conversation(fresh_blank).unwrap().project, None);
 
         // 3. Stale [window].last_project pointing to a deleted project is cleared from config and blank chat.
         save_last_project(&env, Some("deleted-proj"));

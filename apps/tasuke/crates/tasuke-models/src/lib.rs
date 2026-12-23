@@ -71,3 +71,24 @@ pub use usage_report::{
     BucketModelSlice, CostBreakdown, ModelRates, ModelUsageRow, SessionUsageRow, UsageBucket, UsageRange, UsageReport,
     UsageTotals, estimate_cost_breakdown_usd, estimate_cost_usd, format_bucket_label, reference_rates,
 };
+
+/// Compute the raw SHA-256 digest of `data`.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Compute the lowercase hex-encoded SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = sha256_bytes(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
