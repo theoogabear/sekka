@@ -1742,6 +1742,8 @@ fn inline_picker_preserves_the_draft_selection_attachments_and_focus() {
     let id = current(&h);
     let attachment = Attachment::from_path("Cargo.toml").unwrap();
     h.program_mut().conversation_mut(id).unwrap().draft_attachments.push(attachment.clone());
+    // Lay the attachment out before finding the field, which it moves down.
+    h.send(Msg::DismissDraftNotice(id));
     h.click(w, h.find_id(w, "composer").unwrap().center());
     h.type_text(w, "hello");
     h.named(w, NamedKey::ArrowLeft, Modifiers::SHIFT);
@@ -4720,4 +4722,70 @@ fn changes_open_from_the_conversation_and_come_back_to_it() {
     assert!(!h.program().review.open.contains("scripts/backup.sh"), "what was closed stays closed");
     h.send(Msg::PageBack);
     assert_eq!(current(&h), id);
+}
+
+/// The first page has the composer under the greeting with things to ask
+/// below it; a sent message takes it to the window's foot. The panels that
+/// open from it stay beside it in both places.
+#[test]
+fn the_composer_sits_mid_page_until_something_is_sent() {
+    use aizome_kit::Size;
+
+    let gap = |a: aizome_kit::layout::Rect, b: aizome_kit::layout::Rect| (b.y0 - a.y1).max(a.y0 - b.y1).max(0.0);
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    let greeting = format!("{}.", h.program().clock().greeting());
+
+    for (width, height) in [(1180.0, 780.0), (1600.0, 1200.0), (760.0, 520.0)] {
+        h.resize(w, Size::new(width, height));
+        let hello = h.find(w, &greeting).expect("the greeting");
+        let field = h.find_id(w, "composer").expect("the composer");
+        let send = h.find_id(w, "composer-send").expect("send");
+        let ask = h.find(w, "THINGS TO ASK").expect("things to ask");
+        assert!(hello.y1 <= field.y0, "{width}x{height}: greeting {hello:?} over the composer {field:?}");
+        assert!(send.y1 <= ask.y0, "{width}x{height}: composer {send:?} over the things to ask {ask:?}");
+        assert!(send.y1 < height * 0.7, "{width}x{height}: mid-page, not at the foot: {send:?}");
+
+        // One column: the greeting starts at the composer's edge.
+        assert!((hello.x0 - field.x0).abs() <= 2.0, "{width}x{height}: greeting {hello:?}, composer {field:?}");
+        let in_column = |r: aizome_kit::layout::Rect| r.x0 >= field.x0 - 2.0 && r.x1 <= field.x1 + 2.0;
+
+        h.send(Msg::ModelPickerOpen);
+        let picker = h.find_id(w, "composer-panel").expect("the picker");
+        assert!(in_column(picker), "{width}x{height}: picker {picker:?} past the composer {field:?}");
+        let search = h.find_id(w, "model-picker-search").expect("the picker's search");
+        assert!(search.y0 >= 0.0 && search.y1 <= height, "{width}x{height}: picker on the page: {search:?}");
+        h.send(Msg::ComposerPanelClose);
+        h.send(Msg::PermissionsOpen(id));
+        let panel = h.find_id(w, "composer-panel").expect("the permissions panel");
+        assert!(panel.y0 >= 0.0 && panel.y1 <= height, "{width}x{height}: panel on the page: {panel:?}");
+        assert!(in_column(panel), "{width}x{height}: panel {panel:?} past the composer {field:?}");
+        assert!(gap(panel, send) <= 24.0, "{width}x{height}: panel {panel:?} beside the composer {send:?}");
+        h.send(Msg::ComposerPanelClose);
+    }
+
+    // A long draft grows downward: the line being typed on doesn't jump.
+    h.resize(w, Size::new(1180.0, 780.0));
+    let before = h.find_id(w, "composer").unwrap();
+    h.type_text(w, "one");
+    h.send(Msg::Edit(id, aizome_kit::EditorAction::Insert("\ntwo\nthree\nfour".into())));
+    let after = h.find_id(w, "composer").unwrap();
+    assert!(after.height() > before.height());
+    assert_eq!(after.y0, before.y0);
+
+    // In a window too short for a tall draft, all of the composer still shows.
+    h.resize(w, Size::new(760.0, 520.0));
+    h.send(Msg::Edit(id, aizome_kit::EditorAction::Insert("\n5\n6\n7\n8\n9\n10\n11".into())));
+    let send = h.find_id(w, "composer-send").unwrap();
+    assert!(send.y1 <= 520.0, "{send:?}");
+
+    h.resize(w, Size::new(1180.0, 780.0));
+    h.send(Msg::Send(id));
+    h.advance(Duration::from_secs(1));
+    let field = h.find_id(w, "composer").unwrap();
+    assert!(field.y0 > 780.0 * 0.75, "at the foot once sent: {field:?}");
+    // It kept the keyboard on the way.
+    h.type_text(w, "more");
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "more");
 }

@@ -1,6 +1,6 @@
-//! A conversation: its first page (a greeting on a piece of cloth, the
-//! composer, things to ask) until something is sent, then its transcript
-//! with the composer under it.
+//! A conversation: its first page (a greeting, the composer, things to
+//! ask) until something is sent, then its transcript with the composer
+//! under it.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -24,6 +24,8 @@ use crate::transcript::Body;
 use crate::widgets::composer::{composer, paste_catch};
 use crate::widgets::follow::{JumpAnchor, follow_scroll, jump_column};
 use crate::widgets::prose::prose;
+use crate::widgets::seat::{self, Seat};
+use crate::widgets::tap::tap;
 
 /// Answers' text size.
 pub(crate) const ANSWER: f64 = 14.0;
@@ -101,17 +103,21 @@ fn markdown_image(app: &Tasuke, path: &Path, alt: &str, url: &str) -> Element<Ms
     context_menu(clickable, menu).into()
 }
 
-pub fn view(app: &Tasuke, c: &Conversation) -> Element<Msg> {
+pub fn view(app: &Tasuke, c: &Conversation, at: &Seat) -> Element<Msg> {
     let id = c.id;
     let hl = (!c.is_empty()).then(|| ActiveHighlights::build(c, &app.transcript_find)).flatten();
-    let body = if c.is_empty() { home(app, c) } else { transcript(app, c, hl.as_ref()) };
-    let mut parts: Vec<Element<Msg>> = vec![header(app, c)];
+    let mut top: Vec<Element<Msg>> = vec![header(app, c)];
     if app.transcript_find.open && !c.is_empty() {
-        parts.push(super::search::find_bar(app, c, hl.as_ref()));
+        top.push(super::search::find_bar(app, c, hl.as_ref()));
     }
-    parts.push(container(body).width(Fill).height(Fill).into());
-    parts.push(composer_bar(app, c));
-    let content = column_of(parts).width(Fill).height(Fill);
+    let top = column_of(top).width(Fill).into();
+    let composer = composer_bar(app, c).key("composer-bar");
+    let content = if c.is_empty() {
+        let (above, below) = home(app, c);
+        seat::centered(top, above, composer, below, at)
+    } else {
+        seat::docked(top, transcript(app, c, hl.as_ref()), composer, at)
+    };
     let droppable = mouse_area(content).on_drop(move |d| Msg::Drop(id, d)).width(Fill).height(Fill);
     paste_catch(droppable, move |plain| Msg::Paste(id, plain))
 }
@@ -380,58 +386,45 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     .into()
 }
 
-/// What a suggestion is: the kind of help it shows.
+/// Something to ask, on the first page.
 struct Suggestion {
     icon: Icon,
     text: &'static str,
-    kind: &'static str,
 }
 
+/// One of each kind of help: a check-up, finding a problem, doing something,
+/// a how-to, fixing a problem, and just asking.
 static SUGGESTIONS: [Suggestion; 6] = [
-    Suggestion { icon: Icon::Activity, text: "Give my computer a check-up", kind: "Check-up" },
-    Suggestion { icon: Icon::HardDrive, text: "Why is my disk filling up?", kind: "Find a problem" },
-    Suggestion { icon: Icon::Sun, text: "Switch to the Day theme", kind: "Do it for me" },
-    Suggestion { icon: Icon::ScreenShare, text: "How do I share my screen?", kind: "How to" },
-    Suggestion { icon: Icon::Volume2, text: "My sound stopped working", kind: "Fix a problem" },
-    Suggestion { icon: Icon::MessageSquare, text: "What's a swap file?", kind: "Just ask" },
+    Suggestion { icon: Icon::Activity, text: "Give my computer a check-up" },
+    Suggestion { icon: Icon::HardDrive, text: "Why is my disk filling up?" },
+    Suggestion { icon: Icon::Sun, text: "Switch to the Day theme" },
+    Suggestion { icon: Icon::ScreenShare, text: "How do I share my screen?" },
+    Suggestion { icon: Icon::Volume2, text: "My sound stopped working" },
+    Suggestion { icon: Icon::MessageSquare, text: "What's a swap file?" },
 ];
 
-static PROJECT_SUGGESTIONS: [Suggestion; 6] = [
-    Suggestion { icon: Icon::FolderOpen, text: "Walk me through this project's layout", kind: "Explore" },
-    Suggestion { icon: Icon::GitBranch, text: "Summarize recent changes and open branches", kind: "Git status" },
-    Suggestion { icon: Icon::ListChecks, text: "Run the test suite and report any failures", kind: "Tests" },
-    Suggestion { icon: Icon::Wrench, text: "Review my uncommitted changes for bugs", kind: "Code review" },
-    Suggestion { icon: Icon::CircleAlert, text: "Find TODOs and rough edges worth cleaning up", kind: "Find issues" },
-    Suggestion { icon: Icon::FileText, text: "Help me plan a new feature in this project", kind: "Plan" },
+static PROJECT_SUGGESTIONS: [Suggestion; 4] = [
+    Suggestion { icon: Icon::FolderOpen, text: "Walk me through this project's layout" },
+    Suggestion { icon: Icon::GitBranch, text: "Summarize recent changes and open branches" },
+    Suggestion { icon: Icon::Wrench, text: "Review my uncommitted changes for bugs" },
+    Suggestion { icon: Icon::FileText, text: "Help me plan a new feature in this project" },
 ];
 
 static REMOTE_SUGGESTIONS: [Suggestion; 4] = [
-    Suggestion { icon: Icon::Activity, text: "Check system load, memory, and thermals", kind: "Check-up" },
-    Suggestion { icon: Icon::HardDrive, text: "Why is the disk filling up?", kind: "Find a problem" },
-    Suggestion { icon: Icon::Server, text: "Check failing systemd units", kind: "Services" },
-    Suggestion { icon: Icon::Terminal, text: "Show recent system errors in the journal", kind: "Logs" },
+    Suggestion { icon: Icon::Activity, text: "Check system load, memory, and thermals" },
+    Suggestion { icon: Icon::HardDrive, text: "Why is the disk filling up?" },
+    Suggestion { icon: Icon::Server, text: "Check failing systemd units" },
+    Suggestion { icon: Icon::Terminal, text: "Show recent system errors in the journal" },
 ];
 
-fn suggestion(id: ConvId, s: &'static Suggestion, hovered: bool) -> Element<Msg> {
-    let card = container(
-        row![
-            icon(s.icon).size(16.0).role(Role::Accent),
-            column![text(s.text).size(13.5), text(s.kind).size(11.0).role(Role::Text3)].spacing(2.0).width(Fill),
-        ]
-        .spacing(12.0),
-    )
-    .padding([10.0, 14.0])
-    .fill(if hovered { Tone::Raised } else { Tone::Chrome })
-    .border(if hovered { Edge::Line2 } else { Edge::Color(Color::TRANSPARENT) })
-    .width(Fill);
-    let which = s.text;
-    mouse_area(card)
-        .on_press(Msg::Suggest(id, s.text.to_owned()))
-        .on_hover(move |inside| Msg::Hover(inside.then_some(which)))
-        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
-        .width(Fill)
-        .key(s.text)
-        .into()
+fn suggestion(id: ConvId, s: &'static Suggestion) -> Element<Msg> {
+    let line = row![icon(s.icon).size(15.0).role(Role::Accent), text(s.text).size(13.5).width(Fill)]
+        .spacing(11.0)
+        .align(Align::Center)
+        .padding([0.0, 12.0])
+        .height(34.0)
+        .width(Fill);
+    Element::from(tap(line, Msg::Suggest(id, s.text.to_owned())).named(s.text)).width(Fill).key(s.text)
 }
 
 /// The model as a line: "Gemma 4 31B runs on this computer · asleep".
@@ -523,83 +516,59 @@ fn home_suggestions(project_name: Option<&str>) -> &'static [Suggestion] {
     if project_name.is_some() { &PROJECT_SUGGESTIONS } else { &SUGGESTIONS }
 }
 
-fn home(app: &Tasuke, c: &Conversation) -> Element<Msg> {
-    let id = c.id;
+/// The first page's two parts, over the composer and under it: the
+/// greeting, and things to ask with where what's asked goes.
+fn home(app: &Tasuke, c: &Conversation) -> (Element<Msg>, Element<Msg>) {
     let project_name = active_project_name(app, c);
     let greeting = home_greeting(app.clock().greeting(), project_name);
-    if let Some(r) = &c.remote {
-        let pairs: Vec<Element<Msg>> = REMOTE_SUGGESTIONS
-            .chunks(2)
-            .map(|pair| {
-                row_of(pair.iter().map(|s| suggestion(id, s, app.hovered == Some(s.text))).collect())
-                    .spacing(10.0)
-                    .width(Fill)
-                    .into()
-            })
-            .collect();
-        let intro = if !c.act {
-            format!(
-                "Ask about {}. Look only is on, so it inspects without changing files.",
-                r.machine
-            )
-        } else {
-            format!(
-                "This conversation runs on {}. It inspects freely there, asks here before making changes, and \
-                 never runs as root or touches the desktop remotely.",
-                r.machine
-            )
-        };
-        let model_note = match &r.model_label {
-            Some(m) => format!(" Sent directly over your tailnet to {} ({} · {}).", r.machine, r.address, m),
-            None => format!(" Sent directly over your tailnet to {} ({}).", r.machine, r.address),
-        };
-        let privacy_line = row![
-            super::lead(icon(Icon::Server).size(13.0).role(Role::Text3)),
-            text(model_note.trim_start().to_owned()).size(12.0).role(Role::Text3).wrap().line_height(1.4),
-        ]
-        .spacing(6.0)
-        .align(Align::Start);
-        let content = column![
-            text(greeting).size(28.0).weight(700.0).wrap(),
-            text(intro).size(14.0).role(Role::Text2).wrap().line_height(1.4),
-            space(6.0),
-            column_of(pairs).spacing(10.0).width(Fill),
-            container(privacy_line).padding([10.0, 0.0, 0.0, 0.0]),
-        ]
-        .spacing(8.0)
-        .max_width(READING);
-        return scroll(container(content).center().padding([8.0, 32.0]).width(Fill)).height(Fill).into();
-    }
-    let pairs: Vec<Element<Msg>> = home_suggestions(project_name)
-        .chunks(2)
-        .map(|pair| {
-            row_of(pair.iter().map(|s| suggestion(id, s, app.hovered == Some(s.text))).collect())
-                .spacing(10.0)
-                .width(Fill)
-                .into()
-        })
-        .collect();
-    let intro = home_intro(c.act, c.permission_mode, project_name);
-    let show_model_problem = app.chip.name.is_empty()
-        || matches!(
-            app.chip.state,
-            ModelState::Missing | ModelState::Off | ModelState::Failed | ModelState::NoAccount(_)
-        );
-    let mut hero_items: Vec<Element<Msg>> = vec![
+    let (intro, suggestions, privacy_line) = match &c.remote {
+        Some(r) => {
+            let intro = if !c.act {
+                format!("Ask about {}. Look only is on, so it inspects without changing files.", r.machine)
+            } else {
+                format!(
+                    "This conversation runs on {}. It inspects freely there, asks here before making changes, and \
+                     never runs as root or touches the desktop remotely.",
+                    r.machine
+                )
+            };
+            let sent = match &r.model_label {
+                Some(m) => format!("Sent directly over your tailnet to {} ({} · {}).", r.machine, r.address, m),
+                None => format!("Sent directly over your tailnet to {} ({}).", r.machine, r.address),
+            };
+            (intro, &REMOTE_SUGGESTIONS[..], note(Icon::Server, Role::Text3, sent))
+        }
+        None => (home_intro(c.act, c.permission_mode, project_name), home_suggestions(project_name), privacy(app)),
+    };
+    let show_model_problem = c.remote.is_none()
+        && (app.chip.name.is_empty()
+            || matches!(
+                app.chip.state,
+                ModelState::Missing | ModelState::Off | ModelState::Failed | ModelState::NoAccount(_)
+            ));
+    let mut hello: Vec<Element<Msg>> = vec![
         text(greeting).size(28.0).weight(700.0).wrap().into(),
         text(intro).size(14.0).role(Role::Text2).wrap().line_height(1.4).into(),
     ];
     if show_model_problem {
-        hero_items.push(container(model_line(app)).padding([2.0, 0.0, 10.0, 0.0]).into());
-    } else {
-        hero_items.push(space(6.0));
+        hello.push(container(model_line(app)).padding([2.0, 0.0, 0.0, 0.0]).into());
     }
-    hero_items.push(column_of(pairs).spacing(10.0).width(Fill).into());
-    hero_items.push(container(privacy(app)).padding([10.0, 0.0, 0.0, 0.0]).into());
-    let content = column_of(hero_items).spacing(8.0).max_width(READING);
-    // A tall draft, long permission summary or larger type can squeeze the greeting.
-    // Keep the privacy line reachable at the minimum window size.
-    scroll(container(content).center().padding([8.0, 32.0]).width(Fill)).height(Fill).into()
+    let mut asks: Vec<Element<Msg>> = vec![
+        container(text("Things to ask").mono().size(10.5).letter_spacing(1.2).caps().role(Role::Text3))
+            .padding([0.0, 12.0, 6.0, 12.0])
+            .into(),
+    ];
+    asks.extend(suggestions.chunks(2).map(|pair| {
+        row_of(pair.iter().map(|s| suggestion(c.id, s)).collect()).spacing(8.0).width(Fill).into()
+    }));
+    asks.push(container(privacy_line).padding([14.0, 12.0, 0.0, 12.0]).width(Fill).into());
+    // Each scrolls when a tall draft or a small window leaves it no room.
+    let part = |items: Vec<Element<Msg>>, spacing: f64, top: f64, bottom: f64| -> Element<Msg> {
+        // Two boxes, as a fill takes no notice of its own widest.
+        let read = container(column_of(items).spacing(spacing).width(Fill)).max_width(READING);
+        scroll(container(read).align_x(Align::Center).padding([top, 32.0, bottom, 32.0]).width(Fill)).into()
+    };
+    (part(hello, 8.0, 12.0, 14.0).key(("hello", c.id.0)), part(asks, 0.0, 10.0, 12.0).key(("asks", c.id.0)))
 }
 
 /// Where what's asked goes: nowhere, or to the cloud model's or speech provider's company.

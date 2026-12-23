@@ -6,5 +6,6 @@ pub mod halves;
 pub mod lists;
 pub mod prose;
 pub mod right_rail;
+pub mod seat;
 pub mod tap;
 pub mod wrap;

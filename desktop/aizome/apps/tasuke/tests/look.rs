@@ -1207,3 +1207,27 @@ fn changes_and_a_held_queue_in_night_and_day() {
         assert_golden(&mut h, w, format!("tests/snapshots/queue-held-{name}.png"), 1.0);
     }
 }
+
+/// A project's first page, with a cloud model and Bypass on: the longest
+/// greeting and introduction the page has.
+#[test]
+fn project_first_page_in_night_and_day() {
+    use tasuke_window::app::{Msg, Page, ProjectItem};
+    for (theme, name) in THEMES {
+        let mut app = Tasuke::fixture("cloud-home").expect("cloud-home fixture");
+        let last_used = app.now();
+        app.projects = vec![ProjectItem {
+            id: "sekka".into(),
+            name: "Sekka".into(),
+            paths: Vec::new(),
+            description: String::new(),
+            last_used,
+        }];
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.send(Msg::NewProjectConversation("sekka".into()));
+        let Page::Conversation(id) = h.program().page else { panic!("expected conversation") };
+        h.send(Msg::CommandMode(id, 3));
+        assert_golden(&mut h, w, format!("tests/snapshots/project-home-{name}.png"), 1.0);
+    }
+}

@@ -1893,8 +1893,6 @@ pub enum Msg {
     CopyFile(PathBuf),
     /// Worker-prepared multi-MIME clipboard payload ready to publish.
     ClipboardPrepared(Result<PreparedClip, String>),
-    /// The pointer came onto a suggestion, or left them.
-    Hover(Option<&'static str>),
     /// Time to look at the model server again.
     Poll,
     /// What the look found.
@@ -2378,8 +2376,6 @@ pub struct Tasuke {
     pub fixture: Option<String>,
     /// What's open over the composer.
     pub composer_menu: Option<ComposerMenu>,
-    /// What suggestion card the pointer is over.
-    pub hovered: Option<&'static str>,
     /// What the sidebar's conversations are narrowed to.
     pub conversation_search: String,
     /// Open state of the floating cross-session search palette (`Cmd+Shift+F`).
@@ -2545,7 +2541,6 @@ impl Tasuke {
             wanted: Vec::new(),
             fixture: None,
             composer_menu: None,
-            hovered: None,
             conversation_search: String::new(),
             search_palette: None,
             transcript_find: crate::search::TranscriptFind::default(),
@@ -9900,7 +9895,6 @@ impl Tasuke {
                 self.first_run = None;
                 self.page = Page::Models;
             }
-            Msg::Hover(which) => self.hovered = which,
         }
     }
 

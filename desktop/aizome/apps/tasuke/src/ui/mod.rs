@@ -36,6 +36,7 @@ use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as s
 use aizome_kit::{column, row};
 
 use crate::app::{ComposerPanel, Connect, Msg, Page, Tasuke};
+use crate::widgets::seat::{Seat, beside};
 
 /// The widest a reading column gets.
 pub(crate) const READING: f64 = 720.0;
@@ -52,9 +53,10 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     if let Some(step) = &app.first_run {
         return first_run::view(app, step);
     }
+    let seat = Seat::default();
     let page: Element<Msg> = match app.page {
         Page::Conversation(id) => match app.conversation(id) {
-            Some(c) => conversation::view(app, c),
+            Some(c) => conversation::view(app, c, &seat),
             None => space(0.0),
         },
         Page::Projects => projects::view(app),
@@ -83,14 +85,14 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     } else if let Some(pop) = &app.worktree_popover {
         layers.push(conversation::worktree_popover_overlay(app, pop));
     } else if let Some(panel) = &app.composer_panel {
-        let (body, align_end, max_w, fixed_w) = match panel {
-            ComposerPanel::Models(picker) => (Some(model_picker::panel(app, picker)), false, Some(540.0), None),
-            ComposerPanel::Machines(id) => (app.conversation(*id).map(|c| machines::picker_panel(app, c)), false, None, Some(360.0)),
-            ComposerPanel::Permissions(id) => (app.conversation(*id).map(|c| permissions::panel(app, c)), true, None, Some(350.0)),
-            ComposerPanel::Context(id) => (app.conversation(*id).map(|c| context::panel(app, c)), true, None, Some(350.0)),
+        let (body, align_end, width) = match panel {
+            ComposerPanel::Models(picker) => (Some(model_picker::panel(app, picker)), false, None),
+            ComposerPanel::Machines(id) => (app.conversation(*id).map(|c| machines::picker_panel(app, c)), false, Some(360.0)),
+            ComposerPanel::Permissions(id) => (app.conversation(*id).map(|c| permissions::panel(app, c)), true, Some(350.0)),
+            ComposerPanel::Context(id) => (app.conversation(*id).map(|c| context::panel(app, c)), true, Some(350.0)),
         };
         if let Some(body) = body {
-            layers.push(composer_overlay(body, align_end, max_w, fixed_w));
+            layers.push(composer_overlay(body, align_end, width, &seat));
         }
     } else if app.settings_menu_open && matches!(app.page, Page::Conversation(_)) {
         // Clicking anywhere in the main pane dismisses the sidebar gear menu.
@@ -121,26 +123,27 @@ fn close_panel() -> Element<Msg> {
     icon_button(Icon::X).cancel().on_press(Msg::ComposerPanelClose).label("Close").tooltip("Close (Esc)").into()
 }
 
-fn composer_overlay(body: Element<Msg>, align_end: bool, max_w: Option<f64>, fixed_w: Option<f64>) -> Element<Msg> {
+/// A panel opened from the composer: `width` wide at one end of its column,
+/// or the whole of it.
+fn composer_overlay(body: Element<Msg>, align_end: bool, width: Option<f64>, seat: &Seat) -> Element<Msg> {
     let backdrop = mouse_area(container(space(0.0)).width(Fill).height(Fill))
         .on_press(Msg::ComposerPanelClose)
         .width(Fill)
         .height(Fill);
-    // Anchor to the control strip, whose baseline stays fixed as the draft grows.
     let inner = container(body).padding(12.0).width(Fill);
-    let panel = match (max_w, fixed_w) {
-        (Some(max), _) => container(inner).floating().width(Fill).max_width(max),
-        (_, Some(w)) => container(inner).floating().width(w),
-        _ => container(inner).floating().width(394.0),
+    let panel = container(inner).floating();
+    let panel = match width {
+        Some(w) => panel.width(w),
+        None => panel.width(Fill),
     };
-    let anchor = container(panel).width(Fill).max_width(READING).align_x(if align_end { Align::End } else { Align::Start });
+    let anchor = container(panel.id("composer-panel")).width(Fill).align_x(if align_end { Align::End } else { Align::Start });
+    let anchor = container(anchor).max_width(READING);
     let positioned = container(anchor)
-        .padding([8.0, 32.0, 58.0, 32.0])
+        .padding([0.0, 32.0])
         .align_x(Align::Center)
-        .align_y(Align::End)
-        .width(Fill)
-        .height(Fill);
-    stack_of(vec![backdrop.into(), positioned.into()]).width(Fill).height(Fill).into()
+        .width(Fill);
+    let positioned = beside(positioned.into(), seat).width(Fill).height(Fill);
+    stack_of(vec![backdrop.into(), positioned]).width(Fill).height(Fill).into()
 }
 
 pub(crate) fn brand_name(app: &Tasuke) -> Element<Msg> {
