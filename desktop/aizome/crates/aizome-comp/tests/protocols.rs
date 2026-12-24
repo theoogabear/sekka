@@ -2,7 +2,8 @@
 //! XBGR, shm buffers released once, as soon as their pixels are uploaded
 //! (GLES) and not before, a sync subsurface's with its parent's commit,
 //! and drag and drop with an icon surface that moves by wl_surface.offset
-//! and data source actions (version 3).
+//! and data source actions (version 3), and what a copy the compositor
+//! refuses hears.
 
 mod common;
 
@@ -21,6 +22,10 @@ use wayland_client::protocol::{
     wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1, zwp_primary_selection_offer_v1,
+    zwp_primary_selection_source_v1,
+};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
@@ -51,6 +56,9 @@ struct Probe {
     // Bound outputs with their geometry x-origin, so tests identify outputs unambiguously.
     output_x: Vec<(wl_output::WlOutput, i32)>,
     layer_configures: Vec<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
+    // As a copy source: those cancelled, in order.
+    cancelled: Vec<wl_data_source::WlDataSource>,
+    primary_cancelled: Vec<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1>,
 }
 
 struct Client {
@@ -712,6 +720,47 @@ fn backed_up_client_overflow_logs_warning() {
     assert_eq!(count, 1, "expected exactly one backed-up disconnect warning, got {count}:\n{log}");
 }
 
+/// Only the focused app may copy. One that tries without the focus (its
+/// copy was slow, and the screenshot picker or another window took the keys
+/// meanwhile) hears its source cancelled: Chromium and Electron believe they
+/// own the clipboard until they do, and paste their own copy over whatever
+/// was really copied since.
+#[test]
+fn a_copy_refused_for_want_of_focus_is_cancelled() {
+    let c = Compositor::start(Options::default());
+    let mut away = Client::new(&c, "org.example.away");
+    let mut focused = Client::new(&c, "org.example.focused");
+    let id = c.window("org.example.focused").unwrap().id;
+    c.ok(Request::Focus { id });
+    c.wait_windows("the focus", |w| w.iter().any(|w| w.id == id && w.focused));
+    let copy = |p: &mut Client| {
+        let ddm: wl_data_device_manager::WlDataDeviceManager = p.globals.bind(&p.qh, 3..=3, ()).unwrap();
+        let source = ddm.create_data_source(&p.qh, ());
+        source.offer("text/plain;charset=utf-8".into());
+        ddm.get_data_device(&p.seat, &p.qh, ()).set_selection(Some(&source), 0);
+        let pdm: zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 =
+            p.globals.bind(&p.qh, 1..=1, ()).unwrap();
+        let primary = pdm.create_source(&p.qh, ());
+        primary.offer("text/plain;charset=utf-8".into());
+        pdm.get_device(&p.seat, &p.qh, ()).set_selection(Some(&primary), 0);
+        p.roundtrip();
+        (source, primary)
+    };
+
+    let (kept, kept_primary) = copy(&mut focused);
+    let (refused, refused_primary) = copy(&mut away);
+    assert_eq!(away.state.cancelled, [refused], "the refused copy is cancelled");
+    assert_eq!(away.state.primary_cancelled, [refused_primary], "the refused selection is cancelled");
+    focused.roundtrip();
+    assert!(focused.state.cancelled.is_empty(), "the focused app's copy stays on the clipboard");
+    assert!(focused.state.primary_cancelled.is_empty(), "the focused app's selection stays");
+
+    // It really was the clipboard's: the next copy replaces it.
+    let (_next, _next_primary) = copy(&mut focused);
+    assert_eq!(focused.state.cancelled, [kept], "a replaced copy is cancelled");
+    assert_eq!(focused.state.primary_cancelled, [kept_primary], "a replaced selection is cancelled");
+}
+
 // ---- dispatch ---------------------------------------------------------------
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Probe {
@@ -744,6 +793,8 @@ ignore!(
     xdg_positioner::XdgPositioner,
     zwlr_layer_shell_v1::ZwlrLayerShellV1,
     wl_data_device_manager::WlDataDeviceManager,
+    zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
     wayland_client::protocol::wl_callback::WlCallback
 );
 
@@ -916,7 +967,7 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for Probe {
 impl Dispatch<wl_data_source::WlDataSource, ()> for Probe {
     fn event(
         p: &mut Self,
-        _: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
         _: &(),
         _: &Connection,
@@ -928,7 +979,39 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for Probe {
             wl_data_source::Event::Send { mime_type, fd } => p.send_requests.push((mime_type, fd)),
             wl_data_source::Event::DndDropPerformed => p.drop_performed = true,
             wl_data_source::Event::DndFinished => p.finished = true,
+            wl_data_source::Event::Cancelled => p.cancelled.push(source.clone()),
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        _: zwp_primary_selection_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+
+    wayland_client::event_created_child!(Probe, zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, [
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> for Probe {
+    fn event(
+        p: &mut Self,
+        source: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        event: zwp_primary_selection_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_source_v1::Event::Cancelled = event {
+            p.primary_cancelled.push(source.clone());
         }
     }
 }
