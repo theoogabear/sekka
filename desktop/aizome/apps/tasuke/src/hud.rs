@@ -116,6 +116,8 @@ impl HudState {
                     }
                 }
             }
+            // The HUD takes no typing; the window asks.
+            DaemonEvent::SecretRequested { .. } | DaemonEvent::SecretClosed { .. } => None,
             DaemonEvent::VisionCaptured { info } => {
                 let place = info
                     .window

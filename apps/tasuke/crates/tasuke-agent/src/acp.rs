@@ -126,6 +126,8 @@ struct AcpProcess {
 impl AcpProcess {
     fn spawn(spec: WrapperSpec, paths: &Paths, bypass_permissions: bool) -> Result<Self, String> {
         let mut cmd = spec.build_command(paths, bypass_permissions)?;
+        // One server can serve several conversations, so none is named.
+        crate::askpass::offer(&mut cmd, None);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1464,6 +1466,9 @@ pub(crate) fn build_appended_context(options: &Options, mcp_attached: bool) -> S
             "Act is off (read-only mode): only inspect, explain, and answer questions. Do not modify files or run state-changing commands."
                 .to_owned(),
         );
+    }
+    if options.act && !options.no_new_privs {
+        sections.push(crate::askpass::NOTE.to_owned());
     }
     if mcp_attached {
         let mut note = "Tasuke's local MCP server (`tasuke`) is attached for Tasuke memory, Sekka skills, project/worktree lookup (`list_projects`, `list_worktrees`), conversation search, and system usage.".to_owned();

@@ -10,7 +10,7 @@ use std::time::Duration;
 use tasuke_agent::{CallId, CaptureTarget, Decision, PreflightInfo, SessionId};
 
 use crate::protocol::{
-    AvailableModels, DaemonEvent, DaemonStatus, MAX_LINE_BYTES, RemoteToolResult, Request, Response, ResponseData,
+    AvailableModels, DaemonEvent, DaemonStatus, MAX_LINE_BYTES, RemoteToolResult, Request, Response, ResponseData, Secret,
     SessionSummary, TranscriptEntry, TurnOverrides, TurnSource, WebDeviceSummary, WireRequest,
 };
 use crate::server::default_socket_path;
@@ -372,6 +372,21 @@ impl DaemonClient {
             title: title.into(),
             body: body.into(),
         })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    /// Have the person type a secret in Tasuke's window, and wait for it.
+    pub fn ask_secret(&self, prompt: impl Into<String>, session_id: Option<SessionId>) -> io::Result<Secret> {
+        match self.exchange(Request::AskSecret { prompt: prompt.into(), session_id })? {
+            ResponseData::Secret { value } => Ok(value),
+            other => Err(unexpected("secret", other)),
+        }
+    }
+
+    pub fn answer_secret(&self, id: u64, value: Option<Secret>) -> io::Result<()> {
+        match self.exchange(Request::AnswerSecret { id, value })? {
             ResponseData::Accepted => Ok(()),
             other => Err(unexpected("accepted", other)),
         }

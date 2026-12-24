@@ -216,7 +216,7 @@ pub(super) fn details(
     container(column_of(parts).spacing(6.0).width(Fill)).padding([2.0, 0.0, 6.0, INDENT]).width(Fill).into()
 }
 
-fn code_box(s: &str) -> Element<Msg> {
+pub(super) fn code_box(s: &str) -> Element<Msg> {
     container(prose([(Span::new(s.to_owned()), None)]).font(FontSpec::mono(12.0)).role(Role::Text2).line_height(1.4))
         .padding([8.0, 10.0])
         .fill(Tone::Sunk)

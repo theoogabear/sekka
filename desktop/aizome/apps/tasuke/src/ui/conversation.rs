@@ -1229,6 +1229,9 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let mut stack: Vec<Element<Msg>> = Vec::new();
     stack.extend(super::agents::dock(app, c).map(|e| e.key("agents")));
     stack.extend(super::agents::queue(c).map(|e| e.key("queue")));
+    if let Some(ask) = crate::secret::asked_in(&app.secrets, &app.conversations, c) {
+        stack.push(super::secret::ask(ask).key(("secret", ask.id)));
+    }
     stack.push(Element::from(boxed).key("composer-box"));
     container(column_of(stack).spacing(6.0).max_width(READING))
         .align_x(Align::Center)

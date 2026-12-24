@@ -17,6 +17,7 @@ pub mod model_proxy;
 pub mod pocket;
 pub mod protocol;
 pub mod remote;
+mod secret;
 pub mod server;
 mod stream;
 pub mod telemetry;
@@ -34,7 +35,7 @@ pub use kokoro::{KOKORO_VOICES, resolve_speaker};
 pub use pocket::POCKET_VOICES;
 pub use protocol::{
     AvailableModels, DaemonEvent, DaemonStatus, MAX_ATTACHMENT_UPLOAD_BYTES, NodeCapabilities, PROTOCOL_VERSION,
-    RemoteModelOption, RemoteProviderModels, RemoteToolResult, Request, Response, ResponseData, SessionSummary,
+    RemoteModelOption, RemoteProviderModels, RemoteToolResult, Request, Response, ResponseData, Secret, SecretRequest, SessionSummary,
     TranscriptEntry, TtsEngineStatus, TurnOverrides, TurnSource, WebDeviceSummary,
 };
 pub use server::{DaemonConfig, DaemonHandle, RESTART_EXIT_CODE, default_socket_path};

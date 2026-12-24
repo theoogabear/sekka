@@ -3607,6 +3607,27 @@ restart is waiting. `systemctl --user restart tasuke-agent` and plain `tasuke
 daemon restart` still restart at once. A daemon from before this existed can't
 wait: it keeps running after the switch until it is restarted by hand.
 
+### Passwords and keys for commands
+
+An outside agent (Claude Code, Antigravity) runs its commands without a
+terminal, so `sudo` has nowhere to ask. Tasuke starts those agents with
+`SUDO_ASKPASS` set to `$XDG_RUNTIME_DIR/tasuke/tasuke-askpass`, a link to
+`tasuke` the daemon makes, and with `/run/wrappers/bin` first on the PATH.
+`sudo -A CMD` then has the window show the command and a password box over the
+composer. `tasuke secret --env NAME -- CMD` asks for an API key the same way,
+gives it to `CMD` alone and takes it out of what `CMD` prints.
+
+- The model can run the askpass program itself and read its output, so the
+  daemon (`crates/tasuke-daemon/src/secret.rs`) takes the asker's process from
+  `SO_PEERCRED` and says "sudo" only when its parent is a `sudo` running as
+  root. Any other asker gets a box that says it isn't a system password box.
+- `tasuke secret` hides the key from ordinary output. A command that sets out
+  to encode or store it still can: the box shows the command for that reason.
+- Requests go to windows on this computer only, never to other machines or the
+  web gateway, and answers are taken only from the local socket. The secret is
+  never part of a conversation, and its types print as `Secret(…)`.
+- Tasuke's own agent keeps using `run_as_root` and polkit.
+
 ### Reaching Tasuke on your other machines
 
 `tasuke-daemon` serves its newline-delimited JSON protocol on the user's

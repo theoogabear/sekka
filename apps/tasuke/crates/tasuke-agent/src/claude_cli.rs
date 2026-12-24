@@ -187,8 +187,10 @@ struct ClaudeProcess {
 }
 
 impl ClaudeProcess {
-    fn spawn(binary: &Path, cwd: &Path, args: &[String]) -> Result<Self, String> {
-        let mut child = cc_model::command(binary)
+    fn spawn(binary: &Path, cwd: &Path, args: &[String], session: Option<&str>) -> Result<Self, String> {
+        let mut cmd = cc_model::command(binary);
+        crate::askpass::offer(&mut cmd, session);
+        let mut child = cmd
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -786,7 +788,7 @@ fn run_attempt(
                 &warm_key.mcp_config_json,
                 resume_sid,
             );
-            let mut p = match ClaudeProcess::spawn(&warm_key.binary_path, cwd, &args) {
+            let mut p = match ClaudeProcess::spawn(&warm_key.binary_path, cwd, &args, Some(session.id().as_str())) {
                 Ok(p) => p,
                 Err(e) => {
                     out.send(Event::Error { text: e, retryable: true });
@@ -1461,7 +1463,7 @@ pub(crate) fn generate_title_claude(spec: WrapperSpec, options: &Options, prompt
         model.to_owned(),
     ];
 
-    let mut proc = ClaudeProcess::spawn(&binary, &cwd, &args).ok()?;
+    let mut proc = ClaudeProcess::spawn(&binary, &cwd, &args, None).ok()?;
     if proc.control_call("initialize", &[], None, TITLE_TIMEOUT).is_err() {
         proc.shutdown();
         return None;

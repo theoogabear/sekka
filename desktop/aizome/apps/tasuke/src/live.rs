@@ -1103,8 +1103,33 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
         DaemonEvent::VisionCaptured { info } => {
             t.voice.last_vision = Some(format_vision_info(&info));
         }
+        DaemonEvent::SecretRequested { request: r } => {
+            let ask = crate::secret::SecretAsk {
+                id: r.id,
+                session: r.session_id.map(|s| s.as_str().to_owned()),
+                prompt: r.prompt,
+                command: r.command,
+                sudo: r.sudo,
+                again: r.again,
+                typed: String::new(),
+            };
+            t.handle(Msg::SecretAsked(ask), cx);
+        }
+        DaemonEvent::SecretClosed { id } => t.handle(Msg::SecretOver(id), cx),
         DaemonEvent::WatcherAlert { .. } => {}
     }
+}
+
+/// Hand what the person typed to the command that waits, or refuse it.
+pub fn answer_secret(id: u64, value: Option<String>) {
+    let _ = std::thread::Builder::new().name("tasuke-gui-secret".into()).spawn(move || {
+        if let Err(e) = tasuke_daemon::DaemonClient::default_user()
+            .with_timeout(std::time::Duration::from_secs(5))
+            .answer_secret(id, value.map(tasuke_daemon::Secret::new))
+        {
+            log::warn!("answering a request for a secret: {e}");
+        }
+    });
 }
 
 pub fn daemon_cancel(session_id: agent::SessionId) {
@@ -1787,6 +1812,8 @@ pub fn on_remote_daemon_event(
         DaemonEvent::VoiceStateChanged { .. }
         | DaemonEvent::VoiceSessionChanged { .. }
         | DaemonEvent::VisionCaptured { .. }
+        | DaemonEvent::SecretRequested { .. }
+        | DaemonEvent::SecretClosed { .. }
         | DaemonEvent::WatcherAlert { .. } => {}
     }
 }

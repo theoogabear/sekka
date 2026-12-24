@@ -29,6 +29,7 @@ pub mod queue;
 pub mod review;
 pub mod script;
 pub mod search;
+pub mod secret;
 pub mod server;
 pub mod shortcuts;
 pub mod thumb;

@@ -28,6 +28,29 @@ let
     printf '%s\n' "$@" > "$XDG_RUNTIME_DIR/tasuke/llama-args"
     exec ${pkgs.python3}/bin/python3 -I ${fakeOpenai} 8737 "$XDG_RUNTIME_DIR/tasuke/llama-requests.jsonl"
   '';
+  # Stands in for the window: a wrong password first, then alice's, and a key
+  # for anything that isn't sudo. Writes down what it was asked.
+  secretWindow = pkgs.writeText "secret-window.py" ''
+    import json, socket, sys
+
+    def connect(request):
+        s = socket.socket(socket.AF_UNIX)
+        s.connect("/run/user/1000/tasuke/agent.sock")
+        s.sendall((json.dumps(request) + "\n").encode())
+        return s.makefile()
+
+    log = open(sys.argv[1], "a", buffering=1)
+    passwords = ["not-it", "alice-pw-93"]
+    for line in connect({"op": "subscribe"}):
+        event = json.loads(line)
+        if event.get("ok"):
+            log.write("ready\n")
+        if "request" not in event:
+            continue
+        log.write(json.dumps(event["request"]) + "\n")
+        value = passwords.pop(0) if event["request"]["sudo"] else "sk-vm-4417"
+        connect({"op": "answer_secret", "id": event["request"]["id"], "value": value}).readline()
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "tasuke";
@@ -45,6 +68,8 @@ pkgs.testers.runNixOSTest {
       users.users.alice = {
         isNormalUser = true;
         uid = 1000;
+        extraGroups = [ "wheel" ];
+        password = "alice-pw-93";
         # Her user manager, and so tasuke-llm.service, runs from boot.
         linger = true;
       };
@@ -142,6 +167,28 @@ pkgs.testers.runNixOSTest {
         )
         assert agent("ActiveState") == "active", agent("ActiveState")
         assert agent("NRestarts") == "1", agent("NRestarts")
+
+    with subtest("sudo and tasuke secret ask in the window, and the model can't pose as sudo"):
+        ASKED = "/tmp/tasuke-test/asked"
+        machine.succeed(
+            "systemd-run --uid=alice --unit=secret-window"
+            f" ${pkgs.python3}/bin/python3 -I ${secretWindow} {ASKED}"
+        )
+        machine.wait_until_succeeds(f"grep -q ready {ASKED}", timeout=30)
+        env = "XDG_RUNTIME_DIR=/run/user/1000 SUDO_ASKPASS=/run/user/1000/tasuke/tasuke-askpass"
+        out = as_alice(f"{env} timeout 60 /run/wrappers/bin/sudo -A id -un 2>&1")
+        assert out.strip().splitlines()[-1] == "root", out
+        assert "alice-pw-93" not in out, out
+        # Its own askpass program, run by hand as the model could.
+        out = as_alice(f"{env} timeout 60 /run/user/1000/tasuke/tasuke-askpass '[sudo] password for alice:'")
+        assert out.strip() == "sk-vm-4417", out
+        out = as_alice(f"{env} timeout 60 tasuke secret --env KEY -- sh -c 'echo got=$KEY; echo e=$KEY >&2; exit 3' 2>&1; echo $?")
+        assert "got=[hidden]" in out and "e=[hidden]" in out and out.strip().endswith("3"), out
+        asked = [json.loads(l) for l in machine.succeed(f"cat {ASKED}").splitlines() if l.startswith("{")]
+        assert [a["sudo"] for a in asked] == [True, True, False, False], asked
+        assert [a["again"] for a in asked] == [False, True, False, False], asked
+        assert asked[0]["command"] == "sudo -A id -un", asked
+        assert "alice-pw-93" not in machine.succeed("journalctl --no-pager | grep -v 'systemd-run\\|COMMAND=' || true")
 
     with subtest("the opt-in weekly checkup is a low-priority user timer"):
         machine.wait_until_succeeds(

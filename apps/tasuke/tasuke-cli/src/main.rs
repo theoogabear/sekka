@@ -20,6 +20,7 @@ mod mcp_serve;
 mod memory;
 mod models;
 mod projects;
+mod secret;
 mod table;
 mod tools_cmd;
 mod usage_cmd;
@@ -58,6 +59,8 @@ usage: tasuke COMMAND [options]
   web [status|enable|disable|pair|devices|revoke]
                                        manage the mobile/web gateway and paired browser devices
   mcp-serve [options]                  serve Tasuke-unique tools over stdio MCP for wrapper harnesses
+  secret --env NAME [--prompt TEXT] -- COMMAND
+                                       run COMMAND with a key the person types in the window
   sessions [list|search QUERY] [--json] list or full-text search saved conversations
   hud [open|close|status]              open, close, or check the click-through Jarvis HUD
   voice start|stop|toggle|interrupt|speak|chime|session|config|engines|status
@@ -82,7 +85,12 @@ usage: tasuke COMMAND [options]
 ";
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = std::env::args();
+    let asks = args.next().is_some_and(|me| me.rsplit('/').next() == Some(tasuke_agent::askpass::ASKPASS_NAME));
+    let argv: Vec<String> = args.collect();
+    if asks {
+        return ExitCode::from(u8::try_from(secret::askpass(&argv)).unwrap_or(1));
+    }
     let Some((command, rest)) = argv.split_first() else {
         eprint!("{USAGE}");
         return ExitCode::from(2);
@@ -98,6 +106,7 @@ fn main() -> ExitCode {
         "machines" | "machine" => machines::run(rest),
         "web" => web::run(rest),
         "mcp-serve" => mcp_serve::run(rest),
+        "secret" => secret::run(rest),
         "sessions" | "session" => daemon::run_sessions(rest),
         "hud" => daemon::run_hud(rest),
         "voice" => daemon::run_voice(rest),

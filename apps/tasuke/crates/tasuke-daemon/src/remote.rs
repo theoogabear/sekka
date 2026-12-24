@@ -592,6 +592,7 @@ pub fn permitted(req: &Request) -> Result<(), String> {
         Request::ReloadConfig => refuse("Reloading settings"),
         Request::Notify { .. } => refuse("Showing alerts"),
         Request::Shutdown | Request::RestartWhenIdle => refuse("Stopping the daemon"),
+        Request::AskSecret { .. } | Request::AnswerSecret { .. } => refuse("Passwords and keys"),
     }
 }
 
@@ -764,7 +765,12 @@ pub(crate) mod tests {
             preflight_frame_id: Some(1),
         };
         assert!(permitted(&with_frame).is_err());
-        for req in [Request::Shutdown, Request::RestartWhenIdle, Request::VoiceStart, Request::ReloadConfig] {
+        for req in [
+            Request::AskSecret { prompt: "p".into(), session_id: None },
+            Request::AnswerSecret { id: 1, value: None },
+            Request::Shutdown,
+            Request::RestartWhenIdle,
+            Request::VoiceStart, Request::ReloadConfig] {
             assert!(permitted(&req).is_err(), "{req:?}");
         }
     }

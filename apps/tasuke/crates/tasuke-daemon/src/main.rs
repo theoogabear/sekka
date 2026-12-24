@@ -94,6 +94,7 @@ fn main() {
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
     }
 
+    let paths = cfg.paths.clone();
     let handle = match DaemonHandle::start(cfg) {
         Ok(h) => h,
         Err(e) => {
@@ -102,6 +103,9 @@ fn main() {
         }
     };
     eprintln!("tasuke-daemon listening on {}", handle.socket().display());
+    if let Err(e) = tasuke_agent::askpass::install(&paths) {
+        log::warn!("sudo can't ask for passwords in the window: {e}");
+    }
     if started_by_systemd() {
         handle.allow_restart();
     }

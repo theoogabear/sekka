@@ -5075,3 +5075,49 @@ fn the_composer_sits_mid_page_until_something_is_sent() {
     h.type_text(w, "more");
     assert_eq!(h.program().conversation(id).unwrap().draft.text(), "more");
 }
+
+fn sudo_asks(id: u64) -> Msg {
+    Msg::SecretAsked(tasuke_window::secret::SecretAsk {
+        id,
+        session: None,
+        prompt: "[sudo] password for alice:".into(),
+        command: "sudo -A nixos-rebuild switch --flake /etc/nixos".into(),
+        sudo: true,
+        again: false,
+        typed: String::new(),
+    })
+}
+
+#[test]
+fn a_password_is_typed_in_its_box_and_kept_nowhere() {
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    h.send(sudo_asks(7));
+    // Focused, so typing goes there at once.
+    h.type_text(w, "hunter2");
+    assert_eq!(h.program().secrets[0].typed, "hunter2");
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "");
+    assert!(!format!("{:?}", h.program().secrets).contains("hunter2"));
+    assert!(h.find_id(w, "secret-send").is_some());
+    h.send(Msg::SecretSend(7));
+    assert!(h.program().secrets.is_empty());
+    assert!(h.find_id(w, "secret-field").is_none());
+    assert!(h.program().conversation(id).unwrap().is_empty(), "nothing joins the conversation");
+}
+
+#[test]
+fn a_password_box_never_takes_the_message_being_written() {
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    h.send(Msg::Edit(id, aizome_kit::EditorAction::Insert("Also check ".into())));
+    h.send(sudo_asks(8));
+    assert!(h.find_id(w, "secret-field").is_some());
+    h.type_text(w, "the disk");
+    assert_eq!(h.program().secrets[0].typed, "");
+    // The command gave up, or was stopped.
+    h.send(Msg::SecretOver(8));
+    assert!(h.find_id(w, "secret-field").is_none());
+    assert!(h.program().conversation(id).unwrap().draft.text().starts_with("Also check "));
+}

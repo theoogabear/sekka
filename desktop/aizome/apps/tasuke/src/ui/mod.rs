@@ -27,6 +27,7 @@ pub(crate) mod projects;
 mod prompt;
 mod rows;
 mod search;
+mod secret;
 mod sidebar;
 mod tools;
 mod usage;

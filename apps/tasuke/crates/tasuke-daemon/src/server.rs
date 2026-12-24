@@ -26,7 +26,7 @@ use crate::chime::{self, ChimeKind};
 use crate::client::{DaemonClient, read_json_line, write_json_line};
 use crate::protocol::{
     AvailableModels, DaemonEvent, DaemonStatus, MAX_ATTACHMENT_UPLOAD_BYTES, NodeCapabilities, PROTOCOL_VERSION,
-    RemoteModelOption, RemoteProviderModels, RemoteToolResult, Request, Response, ResponseData, SessionSummary,
+    RemoteModelOption, RemoteProviderModels, RemoteToolResult, Request, Response, ResponseData, Secret, SecretRequest, SessionSummary,
     TranscriptEntry, TurnOverrides, TurnSource, WireRequest,
 };
 use crate::model_proxy::BusyGuard;
@@ -95,6 +95,8 @@ pub const RESTART_EXIT_CODE: i32 = 75;
 /// enough for a window to send the next message it has queued.
 const RESTART_IDLE_GRACE: Duration = Duration::from_secs(3);
 
+/// How long a program waits for a secret, as long as sudo itself would.
+const SECRET_WAIT: Duration = Duration::from_secs(300);
 const PENDING_TOOL_TTL: Duration = Duration::from_secs(300);
 const MAX_PENDING_TOOLS: usize = 64;
 
@@ -103,6 +105,11 @@ struct PendingRemoteTool {
     options: Options,
     owner_key: Option<(String, String)>,
     created_at: Instant,
+}
+
+struct PendingSecret {
+    request: SecretRequest,
+    answer: Sender<Option<Secret>>,
 }
 
 struct ActiveVoiceCapture {
@@ -143,6 +150,8 @@ struct WakeMonitorHandle {
 struct Subscriber {
     filter: Option<SessionId>,
     tx: Sender<DaemonEvent>,
+    /// On this computer, so it may be told about secrets.
+    local: bool,
 }
 
 struct Inner {
@@ -156,6 +165,7 @@ struct Inner {
     restart_pending: AtomicBool,
     /// Tool calls, uploads and shared-model answers under way: work that isn't a turn.
     busy: Arc<AtomicUsize>,
+    next_secret_id: AtomicU64,
     next_turn_id: AtomicU64,
     next_voice_token: AtomicU64,
     voice_turn_seq: AtomicU64,
@@ -206,6 +216,9 @@ struct DaemonState {
     active_voice_capture: Option<ActiveVoiceCapture>,
     wake_monitor: Option<WakeMonitorHandle>,
     pending_tools: HashMap<String, PendingRemoteTool>,
+    pending_secrets: HashMap<u64, PendingSecret>,
+    /// The sudo last given a password: asking again, it refused it.
+    answered_sudo: Option<i32>,
 }
 
 impl Inner {
@@ -414,13 +427,19 @@ impl Inner {
             | DaemonEvent::SessionProjectChanged { session_id, .. }
             | DaemonEvent::SessionWorktreeChanged { session_id, .. }
             | DaemonEvent::SessionMetaChanged { session_id, .. } => Some(session_id),
-            DaemonEvent::VisionCaptured { .. }
+            DaemonEvent::SecretRequested { .. }
+            | DaemonEvent::SecretClosed { .. }
+            | DaemonEvent::VisionCaptured { .. }
             | DaemonEvent::VoiceStateChanged { .. }
             | DaemonEvent::VoiceSessionChanged { .. }
             | DaemonEvent::WatcherAlert { .. } => None,
         };
+        let secret = matches!(event, DaemonEvent::SecretRequested { .. } | DaemonEvent::SecretClosed { .. });
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.subscribers.retain(|sub| {
+            if secret && !sub.local {
+                return true;
+            }
             let matches = match (&sub.filter, session_id) {
                 (Some(wanted), Some(actual)) => wanted == actual,
                 (Some(_), None) => true,
@@ -439,6 +458,7 @@ impl Inner {
         st.active_turns.is_empty()
             && st.active_voice_capture.is_none()
             && st.pending_tools.is_empty()
+            && st.pending_secrets.is_empty()
             && self.busy.load(Ordering::SeqCst) == 0
             && !self.speech().is_some_and(|p| p.is_speaking())
     }
@@ -657,6 +677,7 @@ impl DaemonHandle {
             restartable: AtomicBool::new(false),
             restart_pending: AtomicBool::new(false),
             busy: Arc::new(AtomicUsize::new(0)),
+            next_secret_id: AtomicU64::new(0),
             next_turn_id: AtomicU64::new(0),
             next_voice_token: AtomicU64::new(0),
             voice_turn_seq: AtomicU64::new(0),
@@ -1074,7 +1095,7 @@ fn start_web_server(
     let subscribe_local: crate::web::LocalSubscribeFn = Arc::new(move || {
         let (tx, rx) = mpsc::channel();
         let mut st = sub_inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.subscribers.push(Subscriber { filter: None, tx });
+        st.subscribers.push(Subscriber { filter: None, tx, local: false });
         rx
     });
     let cfg = crate::web::WebConfig {
@@ -1215,15 +1236,20 @@ fn handle_connection(mut stream: Stream, inner: Arc<Inner>, origin: Origin) {
 
     if let Request::Subscribe { session_id } = wire.request {
         let (tx, rx) = mpsc::channel::<DaemonEvent>();
-        let (cur_state, cur_detail, cur_voice_session, active_snapshots) = {
+        let (cur_state, cur_detail, cur_voice_session, active_snapshots, secrets) = {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.subscribers.push(Subscriber { filter: session_id.clone(), tx });
+            st.subscribers.push(Subscriber { filter: session_id.clone(), tx, local: !origin.is_remote() });
             let active: Vec<(SessionId, u64, Option<Event>)> = st
                 .active_turns
                 .iter()
                 .map(|(sid, t)| (sid.clone(), t.turn_id, t.pending_approval.clone()))
                 .collect();
-            (st.voice_state, st.voice_state_detail.clone(), st.voice_session.clone(), active)
+            let secrets: Vec<SecretRequest> = if origin.is_remote() {
+                Vec::new()
+            } else {
+                st.pending_secrets.values().map(|p| p.request.clone()).collect()
+            };
+            (st.voice_state, st.voice_state_detail.clone(), st.voice_session.clone(), active, secrets)
         };
         if write_json_line(&mut stream, &Response::ok(ResponseData::Subscribed)).is_err() {
             return;
@@ -1237,6 +1263,9 @@ fn handle_connection(mut stream: Stream, inner: Arc<Inner>, origin: Origin) {
                 &DaemonEvent::VoiceStateChanged { state: cur_state, detail: cur_detail },
             );
             let _ = write_json_line(&mut stream, &DaemonEvent::VoiceSessionChanged { session_id: cur_voice_session });
+            for request in secrets {
+                let _ = write_json_line(&mut stream, &DaemonEvent::SecretRequested { request });
+            }
             for (sid, tid, pending_approval) in active_snapshots {
                 let _ = write_json_line(
                     &mut stream,
@@ -1258,6 +1287,12 @@ fn handle_connection(mut stream: Stream, inner: Arc<Inner>, origin: Origin) {
         return;
     }
 
+    if let Request::AskSecret { prompt, session_id } = wire.request {
+        let response = ask_secret(&stream, &inner, prompt, session_id);
+        let _ = write_json_line(&mut stream, &response);
+        return;
+    }
+
     if matches!(wire.request, Request::VoiceSpeak { .. }) {
         // Cold GPU TTS model loads (Qwen3-TTS / Chatterbox) can take 10–30 s on first call.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(70)));
@@ -1275,6 +1310,56 @@ fn handle_connection(mut stream: Stream, inner: Arc<Inner>, origin: Origin) {
     }
     let response = dispatch(wire.request, &inner, &origin);
     let _ = write_json_line(&mut stream, &response);
+}
+
+/// Have a window on this computer ask the person, and wait for what they type.
+fn ask_secret(stream: &Stream, inner: &Arc<Inner>, prompt: String, session_id: Option<SessionId>) -> Response {
+    let Stream::Unix(socket) = stream else { return Response::err("secrets are only asked for on this computer") };
+    let Some(asker) = crate::secret::asker(socket) else { return Response::err("couldn't tell what is asking") };
+    let id = inner.next_secret_id.fetch_add(1, Ordering::SeqCst) + 1;
+    let (tx, rx) = mpsc::channel();
+    let request = {
+        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.subscribers.iter().any(|s| s.local) {
+            return Response::err("Tasuke's window isn't open, so there is nowhere to ask. Open it and try again.");
+        }
+        let request = SecretRequest {
+            id,
+            session_id,
+            prompt: prompt.trim().chars().filter(|c| !c.is_control()).take(300).collect(),
+            command: asker.command,
+            sudo: asker.sudo.is_some(),
+            again: asker.sudo.is_some() && st.answered_sudo == asker.sudo,
+        };
+        st.pending_secrets.insert(id, PendingSecret { request: request.clone(), answer: tx });
+        request
+    };
+    inner.broadcast(DaemonEvent::SecretRequested { request });
+    let deadline = Instant::now() + SECRET_WAIT;
+    let answer = loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(answer) => break answer,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let over = Instant::now() >= deadline || inner.shutdown.load(Ordering::SeqCst);
+                if over || crate::secret::hung_up(std::os::fd::AsRawFd::as_raw_fd(socket)) {
+                    break None;
+                }
+            }
+        }
+    };
+    {
+        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_secrets.remove(&id);
+        if asker.sudo.is_some() {
+            st.answered_sudo = asker.sudo.filter(|_| answer.is_some());
+        }
+    }
+    inner.broadcast(DaemonEvent::SecretClosed { id });
+    match answer {
+        Some(value) => Response::ok(ResponseData::Secret { value }),
+        None => Response::err("the person didn't give it"),
+    }
 }
 
 /// The request's wire name, for the journal.
@@ -1855,6 +1940,17 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                 Response::ok(ResponseData::Accepted)
             } else {
                 Response::err(format!("no paired device {device_id:?}"))
+            }
+        }
+        Request::AskSecret { .. } => Response::err("secrets are only asked for on this computer"),
+        Request::AnswerSecret { id, value } => {
+            if origin.is_remote() {
+                return Response::err("secrets are only typed on this computer");
+            }
+            let pending = inner.state.lock().unwrap_or_else(|e| e.into_inner()).pending_secrets.remove(&id);
+            match pending {
+                Some(p) if p.answer.send(value).is_ok() => Response::ok(ResponseData::Accepted),
+                _ => Response::err("nothing is waiting for that any more"),
             }
         }
         Request::RestartWhenIdle => {
@@ -3202,6 +3298,56 @@ mod tests {
         daemon.allow_restart();
         daemon.client().restart_when_idle().unwrap();
         assert!(!daemon.serve(|| true));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_secret_goes_from_this_computers_window_to_the_program_that_waits() {
+        let (root, daemon) = restart_test_daemon("secret", None);
+        let client = daemon.client();
+        assert!(client.ask_secret("Key", None).unwrap_err().to_string().contains("isn't open"));
+
+        // Another machine's window, by way of the tailnet, is never told.
+        let (tx, elsewhere) = mpsc::channel();
+        daemon.inner.state.lock().unwrap().subscribers.push(Subscriber { filter: None, tx, local: false });
+        let mut window = client.subscribe(None).unwrap();
+        window.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut next = || loop {
+            match window.next_event().unwrap().unwrap() {
+                DaemonEvent::SecretRequested { request } => return Some(request),
+                DaemonEvent::SecretClosed { .. } => return None,
+                _ => {}
+            }
+        };
+
+        let asking = client.clone();
+        let asked = thread::spawn(move || asking.ask_secret("Key", None));
+        let request = next().expect("a request");
+        // This test isn't sudo, whatever it says.
+        assert!(!request.sudo && !request.again && request.prompt == "Key", "{request:?}");
+        assert!(!daemon.inner.is_idle(&mut daemon.inner.state.lock().unwrap()));
+        client.answer_secret(request.id, Some(Secret::new("sk-1"))).unwrap();
+        let secret = asked.join().unwrap().unwrap();
+        assert_eq!(secret.expose(), "sk-1");
+        assert!(!format!("{secret:?}").contains("sk-1"));
+        assert!(next().is_none(), "the box closes");
+        assert!(client.answer_secret(request.id, None).is_err());
+
+        // A command that is stopped takes its box with it.
+        let short = client.clone().with_timeout(Duration::from_millis(300));
+        assert!(short.ask_secret("Key", None).is_err());
+        assert!(next().is_some() && next().is_none());
+        assert!(elsewhere.try_iter().all(|e| {
+            !matches!(e, DaemonEvent::SecretRequested { .. } | DaemonEvent::SecretClosed { .. })
+        }));
+        let peer = Origin::Remote(crate::remote::Peer {
+            login: "a@b".into(),
+            machine: "m".into(),
+            addr: "100.64.0.2:1".parse().unwrap(),
+        });
+        assert!(!dispatch(Request::AnswerSecret { id: 1, value: None }, &daemon.inner, &peer).ok);
+        daemon.stop();
+        daemon.join();
         let _ = fs::remove_dir_all(root);
     }
 

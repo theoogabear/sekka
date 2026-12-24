@@ -73,6 +73,45 @@ pub struct TurnOverrides {
     pub project: Option<String>,
 }
 
+/// Something the person typed that nobody else may see. Never shown in logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Secret {
+        Secret(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
+/// A program on this computer waiting for the person to type a secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRequest {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// What the program says it wants.
+    pub prompt: String,
+    /// The command that gets it, read from the kernel and not from the asker.
+    pub command: String,
+    /// The real sudo is asking, for the person's password. Anything else
+    /// could keep or show what it's given.
+    pub sudo: bool,
+    /// sudo refused the last answer.
+    #[serde(default)]
+    pub again: bool,
+}
+
 /// One request envelope sent by a client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WireRequest {
@@ -278,6 +317,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
     },
+    /// Have the person type a secret in the window; answered once they have.
+    /// This computer only.
+    AskSecret {
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    /// What they typed for a [`SecretRequest`], or `None` to refuse.
+    AnswerSecret {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Secret>,
+    },
     /// Restart onto the installed version once nothing is running, so an update
     /// never cuts off a conversation. Only a daemon systemd started can.
     RestartWhenIdle,
@@ -351,6 +403,9 @@ pub enum ResponseData {
     },
     Telemetry(MachineTelemetry),
     SearchResults(SessionSearchResults),
+    Secret {
+        value: Secret,
+    },
     Accepted,
     Subscribed,
 }
@@ -592,6 +647,14 @@ pub enum DaemonEvent {
         pinned: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed: Option<bool>,
+    },
+    /// A program waits for a secret. Only this computer's windows are told.
+    SecretRequested {
+        request: SecretRequest,
+    },
+    /// It was answered, refused, or the program gave up.
+    SecretClosed {
+        id: u64,
     },
     /// Proactive alert hook for background watchers (thermals, builds, calendar, game triggers).
     WatcherAlert {

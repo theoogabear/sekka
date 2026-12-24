@@ -463,6 +463,8 @@ pub struct Conversation {
     pub asking: HashMap<(String, usize), Asking>,
     /// The list of working agents above the composer is open.
     pub agents_open: bool,
+    /// One of its commands waits for a password or key.
+    pub secret_waiting: bool,
     /// Inline feedback when a paste/drop/attach skipped a folder or failed.
     pub draft_notice: Option<String>,
     /// The name a draft never sent is saved by.
@@ -590,6 +592,7 @@ impl Conversation {
             queue: crate::queue::Queue::default(),
             asking: HashMap::new(),
             agents_open: false,
+            secret_waiting: false,
             draft_notice: None,
             draft_key: None,
             #[cfg(feature = "live")]
@@ -692,9 +695,17 @@ impl Conversation {
         self.turn_started.or_else(|| self.transcript.last_user_at()).unwrap_or(self.updated)
     }
 
+    /// Its saved session on this computer.
+    pub fn session_id(&self) -> Option<&str> {
+        #[cfg(feature = "live")]
+        return self.session.as_ref().map(|s| s.id().as_str());
+        #[cfg(not(feature = "live"))]
+        None
+    }
+
     /// A call is waiting for the person.
     pub fn needs_you(&self) -> bool {
-        self.transcript.pending_approval().is_some()
+        self.secret_waiting || self.transcript.pending_approval().is_some()
     }
 
     /// Scan this conversation's transcript (newest first) for a forge PR URL
@@ -2075,6 +2086,13 @@ pub enum Msg {
     ConnectProvider(CloudProvider),
     ConnectKey(String),
     ConnectCheck,
+    /// A command waits for a password or key.
+    SecretAsked(crate::secret::SecretAsk),
+    /// It was answered, or gave up.
+    SecretOver(u64),
+    SecretTyped(u64, crate::secret::Typed),
+    SecretSend(u64),
+    SecretRefuse(u64),
     /// Start OpenAI's official "Sign in with ChatGPT" OAuth flow (`force_consent`).
     ConnectChatGpt(bool),
     /// Authorization URL generated for the active ChatGPT browser sign-in flow.
@@ -2502,6 +2520,8 @@ pub struct Tasuke {
     pub search_palette: Option<crate::search::SearchPalette>,
     /// In-conversation find bar (`Cmd+F`) and active transcript match highlights.
     pub transcript_find: crate::search::TranscriptFind,
+    /// Passwords and keys commands wait for, oldest first.
+    pub secrets: Vec<crate::secret::SecretAsk>,
     /// Which project (if any) the sidebar conversation list is filtered to.
     pub sidebar_project_filter: SidebarProjectFilter,
     /// The model server, polled: a look under way, when the last ended,
@@ -2669,6 +2689,7 @@ impl Tasuke {
             conversation_search: String::new(),
             search_palette: None,
             transcript_find: crate::search::TranscriptFind::default(),
+            secrets: Vec::new(),
             sidebar_project_filter: SidebarProjectFilter::All,
             polling: false,
             last_poll: None,
@@ -3242,6 +3263,11 @@ impl Tasuke {
             c.project = default_project;
         }
         id
+    }
+
+    fn secret_over(&mut self, id: u64) {
+        self.secrets.retain(|a| a.id != id);
+        crate::secret::mark(&self.secrets, &mut self.conversations);
     }
 
     pub fn conversation(&self, id: ConvId) -> Option<&Conversation> {
@@ -5559,7 +5585,7 @@ impl Tasuke {
         }
     }
 
-    fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+    pub(crate) fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         match msg {
             Msg::Show(page) => {
                 if page == Page::Issues {
@@ -6900,6 +6926,9 @@ impl Tasuke {
                 self.voice.daemon_running = true;
             }
             Msg::DaemonDisconnected => {
+                // Asked again on reconnecting, if they still wait.
+                self.secrets.clear();
+                crate::secret::mark(&self.secrets, &mut self.conversations);
                 self.daemon_connected = false;
                 self.daemon_thin_client = false;
                 self.voice.daemon_running = false;
@@ -7057,6 +7086,47 @@ impl Tasuke {
                     }
                 }
                 cx.focus("connect-key");
+            }
+            Msg::SecretAsked(ask) => {
+                if self.secrets.iter().any(|a| a.id == ask.id) {
+                    return;
+                }
+                self.secrets.push(ask);
+                crate::secret::mark(&self.secrets, &mut self.conversations);
+                // Not while a message is being written: the rest of it, and the
+                // Return that sends it, would go in as the password.
+                if let Page::Conversation(id) = self.page
+                    && let Some(c) = self.conversation(id)
+                    && !c.has_draft()
+                    && crate::secret::asked_in(&self.secrets, &self.conversations, c).is_some()
+                {
+                    cx.focus("secret-field");
+                }
+            }
+            Msg::SecretOver(id) => self.secret_over(id),
+            Msg::SecretTyped(id, typed) => {
+                if let Some(a) = self.secrets.iter_mut().find(|a| a.id == id) {
+                    a.typed = typed.0;
+                }
+            }
+            Msg::SecretSend(id) => {
+                let typed = self.secrets.iter_mut().find(|a| a.id == id).map(|a| std::mem::take(&mut a.typed));
+                if let Some(value) = typed.filter(|t| !t.is_empty()) {
+                    #[cfg(feature = "live")]
+                    if matches!(self.backend, Backend::Live(_)) {
+                        crate::live::answer_secret(id, Some(value));
+                    }
+                    self.secret_over(id);
+                    cx.focus("composer");
+                }
+            }
+            Msg::SecretRefuse(id) => {
+                #[cfg(feature = "live")]
+                if matches!(self.backend, Backend::Live(_)) {
+                    crate::live::answer_secret(id, None);
+                }
+                self.secret_over(id);
+                cx.focus("composer");
             }
             Msg::ConnectKey(k) => {
                 if let Some(c) = self

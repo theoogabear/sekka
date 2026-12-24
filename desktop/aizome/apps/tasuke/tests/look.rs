@@ -1387,3 +1387,33 @@ fn what_was_asked_with_attachments() {
         assert_golden(&mut h, w, format!("tests/snapshots/asked-files-{name}.png"), 1.0);
     }
 }
+
+/// The box for sudo's password after a wrong one, and for a key a command wants.
+#[test]
+fn secrets_in_night_and_day() {
+    use tasuke_window::app::Msg;
+    use tasuke_window::secret::SecretAsk;
+    let ask = |sudo: bool| SecretAsk {
+        id: 1,
+        session: None,
+        prompt: if sudo { "[sudo] password for alice:" } else { "Your OpenWeather API key" }.into(),
+        command: if sudo {
+            "sudo -A nixos-rebuild switch --flake /etc/nixos#laptop"
+        } else {
+            "tasuke secret --env OWM_KEY --prompt 'Your OpenWeather API key' -- ./forecast.sh Oslo"
+        }
+        .into(),
+        sudo,
+        again: sudo,
+        typed: String::new(),
+    };
+    for (theme, name) in THEMES {
+        for (kind, sudo) in [("sudo", true), ("key", false)] {
+            let mut h = Harness::with(common::project_threads(), Appearance { theme, ..Appearance::default() }, false);
+            let w = h.window();
+            h.settle(Duration::from_secs(10), |t| t.thumbs.values().all(|t| !matches!(t, Thumb::Loading)));
+            h.send(Msg::SecretAsked(ask(sudo)));
+            assert_golden(&mut h, w, format!("tests/snapshots/secret-{kind}-{name}.png"), 1.0);
+        }
+    }
+}
