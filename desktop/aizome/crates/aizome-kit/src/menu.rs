@@ -312,6 +312,12 @@ impl MenuSpec {
         })
     }
 
+    /// Every enabled item `ev` is the shortcut of, here and in submenus, in
+    /// menu order.
+    pub fn find_shortcuts(&self, ev: &KeyEvent) -> Vec<&ActionSpec> {
+        self.actions().into_iter().filter(|a| a.enabled && a.shortcut.is_some_and(|s| s.matches(ev))).collect()
+    }
+
     /// Every action, depth first.
     pub fn actions(&self) -> Vec<&ActionSpec> {
         let mut out = Vec::new();

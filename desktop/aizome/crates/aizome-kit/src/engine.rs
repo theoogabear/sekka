@@ -2491,23 +2491,27 @@ impl Core {
         }
         let m = ev.modifiers;
         if ev.pressed && (m.super_key() || m.control()) {
-            let found = self.menubar.iter().find_map(|menu| menu.find_shortcut(&ev).cloned());
-            // A key text is edited with stays the text's.
-            let found = found.filter(|a| !(a.yields_to_text && self.editing_text(win)));
-            if let Some(a) = found {
-                let mut a = a;
-                // Settle Edit items against the focused widget.
+            let editing = self.editing_text(win);
+            let target = self.app_window_for(win);
+            let found = self.menubar.iter().flat_map(|menu| menu.find_shortcuts(&ev)).find_map(|a| {
+                // A key text is edited with stays the text's.
+                if a.yields_to_text && editing {
+                    return None;
+                }
+                // Settle Edit items against the focused widget. One it can't
+                // do leaves the key to a later item: an app's own Find… has
+                // the standard one's ❖F.
                 let mut probe = MenuSpec { title: String::new(), items: vec![ItemSpec::Action(a.clone())], icon: None };
-                self.settle_app_menu(&mut probe, Some(self.app_window_for(win)));
-                if let Some(ItemSpec::Action(s)) = probe.items.first() {
-                    a.enabled = s.enabled;
+                self.settle_app_menu(&mut probe, Some(target));
+                match probe.items.pop() {
+                    Some(ItemSpec::Action(a)) if a.enabled || a.msg.is_some() => Some(a),
+                    _ => None,
                 }
-                if a.enabled || a.msg.is_some() {
-                    let target = self.app_window_for(win);
-                    self.perform(&a, target, platform);
-                    self.stats.event(started.elapsed());
-                    return;
-                }
+            });
+            if let Some(a) = found {
+                self.perform(&a, target, platform);
+                self.stats.event(started.elapsed());
+                return;
             }
         }
         let w = &self.wins[&win];

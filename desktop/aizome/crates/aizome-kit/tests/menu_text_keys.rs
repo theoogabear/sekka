@@ -65,16 +65,23 @@ impl Program for Notes {
         .into()
     }
     fn menus(&self) -> MenuBar<Msg> {
-        MenuBar::standard(&self.info()).with_file_menu(
-            Menu::new("File")
-                .item(
-                    MenuItem::new("Delete Note", Msg::Did("delete"))
-                        .shortcut(Shortcut::cmd_key(ShortcutKey::Backspace))
-                        .yields_to_text(),
-                )
-                // The same kind of key, on an item that keeps it.
-                .item(MenuItem::new("Open Note", Msg::Did("open")).shortcut(Shortcut::cmd_key(ShortcutKey::Down))),
-        )
+        MenuBar::standard(&self.info())
+            .with_file_menu(
+                Menu::new("File")
+                    .item(
+                        MenuItem::new("Delete Note", Msg::Did("delete"))
+                            .shortcut(Shortcut::cmd_key(ShortcutKey::Backspace))
+                            .yields_to_text(),
+                    )
+                    // The same kind of key, on an item that keeps it.
+                    .item(MenuItem::new("Open Note", Msg::Did("open")).shortcut(Shortcut::cmd_key(ShortcutKey::Down))),
+            )
+            // The standard Edit menu has ❖F and ❖C as well, and comes first.
+            .with_menu(
+                Menu::new("View")
+                    .item(MenuItem::new("Find Note…", Msg::Did("find")).shortcut(Shortcut::cmd('F')))
+                    .item(MenuItem::new("Copy Note", Msg::Did("copy")).shortcut(Shortcut::cmd('C'))),
+            )
     }
 }
 
@@ -149,4 +156,20 @@ fn a_field_in_a_sheet_keeps_the_key() {
     h.named(w, NamedKey::ArrowDown, Modifiers::SUPER);
     assert!(h.program().did.is_empty());
     assert_eq!(h.program().draft, "another");
+}
+
+#[test]
+fn a_standard_item_that_cant_act_leaves_the_key_to_the_apps_own() {
+    let (mut h, w) = notes();
+    h.command(w, 'f');
+    assert_eq!(h.program().did, ["find"], "nothing has the keyboard");
+    let name = h.find_id(w, "name").unwrap();
+    h.click(w, name.center());
+    h.type_text(w, "groceries");
+    h.command(w, 'f');
+    assert_eq!(h.program().did, ["find", "find"], "a field has no find of its own");
+    // Edit's Copy can act on the selected text, so the key is still its.
+    h.command(w, 'a');
+    h.command(w, 'c');
+    assert_eq!(h.program().did, ["find", "find"]);
 }

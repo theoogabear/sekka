@@ -4669,6 +4669,32 @@ fn find_shows_a_match_in_the_cut_part_of_a_long_message() {
     assert!(!shows(&h, "snapshot 29."), "cut again");
 }
 
+/// The standard Edit menu lists ❖F and ❖G too, for text that has a find of
+/// its own; the composer has none, so they are the conversation's.
+#[test]
+fn find_opens_and_steps_from_the_keyboard() {
+    let app = Tasuke::fixture("home").expect("a fixture");
+    let mut h = harness_from(app);
+    let w = h.window();
+    let Page::Conversation(id) = h.program().page else { panic!("a conversation") };
+    let now = h.program().now();
+    h.program_mut().conversation_mut(id).unwrap().transcript.user("needle one, needle two", now - 1_000);
+    h.settle(Duration::from_millis(500), |_| false);
+
+    let field = h.find_id(w, "composer").expect("the composer");
+    h.click(w, field.center());
+    h.command(w, 'f');
+    h.settle(Duration::from_millis(500), |_| false);
+    assert!(h.program().transcript_find.open, "❖F with the composer focused");
+    assert!(h.find_id(w, "transcript-find-bar").is_some());
+
+    h.type_text(w, "needle");
+    assert_eq!(h.program().transcript_find.query, "needle", "the find field has the keyboard");
+    assert_eq!(h.program().transcript_find.active_hit, 0);
+    h.command(w, 'g');
+    assert_eq!(h.program().transcript_find.active_hit, 1, "❖G");
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }
