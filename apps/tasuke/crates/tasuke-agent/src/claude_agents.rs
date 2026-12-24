@@ -6,6 +6,9 @@
 //! messages say when each starts and ends. One running in the background
 //! outlives the `result` that ends Claude's reply; when it's done, Claude
 //! wakes, says so, and sends another `result`.
+//!
+//! A command left running in the background (`Bash` with `run_in_background`)
+//! wakes Claude the same way. `background_tasks_changed` lists what's running.
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,6 +24,12 @@ pub(crate) struct ClaudeAgents {
     /// By the tool call that started each.
     agents: HashMap<String, Subagent>,
     background: HashSet<String>,
+    /// What else runs in the background, commands above all: each one's id and
+    /// what it's for.
+    commands: Vec<(String, String)>,
+    /// Something in the background ended since Claude last looked, so Claude
+    /// wakes to hear of it once it has finished what it's saying.
+    unheard: bool,
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -35,6 +44,45 @@ pub(crate) fn owner(msg: &Value) -> Option<&str> {
 impl ClaudeAgents {
     pub(crate) fn any_in_background(&self) -> bool {
         self.background.iter().any(|id| self.agents.get(id).is_some_and(Subagent::is_running))
+    }
+
+    /// What the commands still running in the background are for.
+    pub(crate) fn commands(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.commands.iter().map(|(_, what)| what.as_str())
+    }
+
+    /// Claude has yet to say its last word on what it left in the background.
+    pub(crate) fn will_wake(&self) -> bool {
+        self.unheard || !self.commands.is_empty() || self.any_in_background()
+    }
+
+    /// Claude woke, or a tool answered it: what it's sent next tells it of all
+    /// that ended before. (Not `message_start`, which trails the request.)
+    pub(crate) fn heard(&mut self) {
+        self.unheard = false;
+    }
+
+    /// `background_tasks_changed`: all that's running now. Whether that ended
+    /// or began something.
+    pub(crate) fn running(&mut self, msg: &Value) -> bool {
+        if text(msg, "subtype") != Some("background_tasks_changed") {
+            return false;
+        }
+        let Some(tasks) = msg.get("tasks").and_then(Value::as_array) else { return false };
+        let now: Vec<_> = tasks
+            .iter()
+            .filter(|t| text(t, "task_type") != Some("local_agent"))
+            .filter_map(|t| {
+                let id = text(t, "task_id")?;
+                Some((id.to_owned(), text(t, "description").unwrap_or("a command").to_owned()))
+            })
+            .collect();
+        if self.commands.iter().any(|(id, _)| !now.iter().any(|(n, _)| n == id)) {
+            self.unheard = true;
+        }
+        let changed = now != self.commands;
+        self.commands = now;
+        changed
     }
 
     pub(crate) fn in_background(&self, call: &str) -> bool {
@@ -95,7 +143,9 @@ impl ClaudeAgents {
                     Some("failed") => SubagentStatus::Failed,
                     _ => SubagentStatus::Stopped,
                 };
-                self.end(call, status, text(msg, "summary").unwrap_or(""))
+                let ended = self.end(call, status, text(msg, "summary").unwrap_or(""));
+                self.unheard |= ended.is_some() && self.background.contains(call);
+                ended
             }
             _ => None,
         }

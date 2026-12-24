@@ -51,8 +51,13 @@ const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
 mod agents;
 use agents::ClaudeAgents;
 
-/// How long to wait for Claude to wake after its last background agent ends.
+/// How long to wait for Claude to wake after the last of what it left in the
+/// background ends.
 const WAKE_GRACE: Duration = Duration::from_secs(20);
+
+/// How long a turn waits, with Claude silent, for commands left running in the
+/// background. Claude Code stops most sooner itself; a server may never end.
+const COMMAND_WAIT: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(2 * 60 * 60) };
 
 struct ClaudeOut<'a> {
     /// The `delegate_task` calls under way in `tasuke mcp-serve`.
@@ -928,10 +933,12 @@ fn run_attempt(
     let mut streamed_thinking_ids: HashSet<String> = HashSet::new();
     let mut current_msg_id: Option<String> = None;
     let mut subagents = ClaudeAgents::default();
-    // Claude finished a reply with agents still working in the background: since
-    // when, and what its replies so far cost.
+    // Claude finished a reply with agents or commands still working in the
+    // background: since when, and what its replies so far cost.
     let mut between_replies: Option<Instant> = None;
     let mut earlier_replies = Usage::default();
+    // It has woken to hear from one, but not yet said anything.
+    let mut woken = false;
     // Written to Claude, but not yet read by it. One that arrives as Claude
     // finishes is read after that reply's `result`, and gets a reply of its own.
     let mut unread: Vec<SentSteer> = Vec::new();
@@ -969,8 +976,21 @@ fn run_attempt(
                 // Nothing is being written, so nothing would answer an interrupt.
                 break FinishReason::Cancelled;
             }
-            if !subagents.any_in_background() && since.elapsed() >= WAKE_GRACE {
-                break FinishReason::Answered;
+            if !woken && !subagents.any_in_background() {
+                let running = subagents.commands().collect::<Vec<_>>().join(", ");
+                if running.is_empty() {
+                    if since.elapsed() >= WAKE_GRACE {
+                        break FinishReason::Answered;
+                    }
+                } else if since.elapsed() >= COMMAND_WAIT {
+                    // `proc` is shut down below rather than kept: once parked,
+                    // nobody would see what Claude does when it wakes.
+                    out.send(Event::Notice {
+                        level: Level::Warning,
+                        text: format!("Stopped waiting for what was still running in the background: {running}."),
+                    });
+                    break FinishReason::Answered;
+                }
             }
         }
         if ctl.cancelled() && cancel_deadline.is_none() {
@@ -983,7 +1003,12 @@ fn run_attempt(
             break FinishReason::Cancelled;
         }
         if cancel_deadline.is_none()
-            && let Some(timeout) = check_turn_timeout(Instant::now(), idle_deadline, wall_deadline)
+            && let Some(timeout) = check_turn_timeout(
+                Instant::now(),
+                // A command can be quiet for as long as it likes: see COMMAND_WAIT.
+                idle_deadline.filter(|_| woken || between_replies.is_none() || subagents.commands().len() == 0),
+                wall_deadline,
+            )
         {
             send_interrupt(&mut proc);
             match timeout {
@@ -1057,6 +1082,9 @@ fn run_attempt(
         match kind {
             "system" => {
                 let sub = msg.get("subtype").and_then(Value::as_str).unwrap_or("");
+                if subagents.running(&msg) && between_replies.is_some() {
+                    between_replies = Some(Instant::now());
+                }
                 if let Some(agent) = subagents.system(&msg) {
                     if between_replies.is_some() {
                         between_replies = Some(Instant::now());
@@ -1070,6 +1098,8 @@ fn run_attempt(
                     _ => {}
                 }
                 if sub == "init" {
+                    woken = between_replies.is_some();
+                    subagents.heard();
                     if let Some(sid) = msg.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty())
                         && known_sid.as_deref() != Some(sid)
                     {
@@ -1120,9 +1150,14 @@ fn run_attempt(
             }
             "stream_event" => {
                 emitted_any = true;
-                if between_replies.take().is_some() && !assistant_text.is_empty() {
-                    assistant_text.push_str("\n\n");
-                    out.send(Event::TextDelta { text: "\n\n".into() });
+                if between_replies.take().is_some() {
+                    if !woken {
+                        subagents.heard();
+                    }
+                    if !assistant_text.is_empty() {
+                        assistant_text.push_str("\n\n");
+                        out.send(Event::TextDelta { text: "\n\n".into() });
+                    }
                 }
                 let msg_id = msg
                     .get("api_message_id")
@@ -1258,7 +1293,10 @@ fn run_attempt(
                     }
                 }
             }
-            "user" => send_tool_results(&msg, None, &mut handled_output_tools, &mut subagents, out),
+            "user" => {
+                subagents.heard();
+                send_tool_results(&msg, None, &mut handled_output_tools, &mut subagents, out);
+            }
             "control_request" => {
                 emitted_any = true;
                 let req_id = msg.get("request_id").and_then(Value::as_str).map(str::to_owned);
@@ -1335,10 +1373,11 @@ fn run_attempt(
                     out.send(Event::TextDelta { text: res_text.to_owned() });
                 }
                 if cancel_deadline.is_none()
-                    && (subagents.any_in_background() || !unread.is_empty() || !ctl.close_steering())
+                    && (subagents.will_wake() || !unread.is_empty() || !ctl.close_steering())
                 {
                     earlier_replies = add_usage(earlier_replies, usage);
                     between_replies = Some(Instant::now());
+                    woken = false;
                     continue;
                 }
                 usage = add_usage(earlier_replies, usage);
@@ -1352,6 +1391,11 @@ fn run_attempt(
             _ => {}
         }
     };
+
+    if between_replies.is_some() {
+        // It ended waiting, after a reply already counted here.
+        usage = earlier_replies;
+    }
 
     if reason == FinishReason::Answered
         && let Some(ref sid) = known_sid
@@ -1368,6 +1412,7 @@ fn run_attempt(
     if reason == FinishReason::Answered
         && !acp_pool_disabled()
         && unread.is_empty()
+        && !subagents.will_wake()
         && let Some(sid) = known_sid
         && proc.is_alive()
     {
@@ -2196,6 +2241,56 @@ while IFS= read -r line; do
           IFS= read -r steer
           printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"cc-sess-42","result":"boom"}}'
           ;;
+        *'SHELL_LATER'*)
+          printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"b1","task_type":"local_bash","description":"Build it"}}]}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m1","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Building."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":10,"output_tokens":1}}}}'
+          sleep 1
+          printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[]}}'
+          printf '%s\n' '{{"type":"system","subtype":"init","session_id":"cc-sess-42","model":"claude-opus-5-5"}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m2","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"It built."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":20,"output_tokens":1}}}}'
+          ;;
+        *'SHELL_AS_IT_ENDS'*)
+          printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"b1","task_type":"local_bash","description":"Build it"}}]}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m1","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Building."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[]}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":10,"output_tokens":1}}}}'
+          sleep 1
+          printf '%s\n' '{{"type":"system","subtype":"init","session_id":"cc-sess-42","model":"claude-opus-5-5"}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m2","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"It built."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":20,"output_tokens":1}}}}'
+          ;;
+        *'SHELL_BEFORE_REPLY'*)
+          printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"b1","task_type":"local_bash","description":"Build it"}}]}}'
+          printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[]}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m1","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Building."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":10,"output_tokens":1}}}}'
+          sleep 1
+          printf '%s\n' '{{"type":"system","subtype":"init","session_id":"cc-sess-42","model":"claude-opus-5-5"}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m2","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"It built."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":20,"output_tokens":1}}}}'
+          ;;
+        *'SHELL_HEARD'*)
+          printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"b1","task_type":"local_bash","description":"Build it"}}]}}'
+          printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[]}}'
+          printf '%s\n' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu_b","content":"ok"}}]}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m1","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"It built."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":10,"output_tokens":1}}}}'
+          ;;
+        *'SHELL_FOREVER'*)
+          printf '%s\n' '{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"b1","task_type":"local_bash","description":"Build it"}}]}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m1","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Serving."}}}},"parent_tool_use_id":null}}'
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"cc-sess-42","usage":{{"input_tokens":10,"output_tokens":1}}}}'
+          ;;
         *'IN_BACKGROUND'*)
           printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"m1","model":"claude-opus-5-5"}}}},"parent_tool_use_id":null}}'
           printf '%s\n' '{{"type":"assistant","message":{{"id":"m1","model":"claude-opus-5-5","content":[{{"type":"tool_use","id":"toolu_a","name":"Agent","input":{{"description":"Review the parser","prompt":"p","run_in_background":true}}}}]}},"parent_tool_use_id":null}}'
@@ -2290,6 +2385,7 @@ done
         opts.act = act;
         opts.set_permission_mode(if act { PermissionMode::Bypass } else { PermissionMode::Manual });
         let session = Session::create(&opts.data_dir).unwrap();
+        let started = Instant::now();
         let handle = Agent::start(&session, prompt, opts);
         let mut events = Vec::new();
         for ev in handle.events() {
@@ -2305,6 +2401,7 @@ done
             }
             events.push(ev);
         }
+        assert!(started.elapsed() < WAKE_GRACE, "waited for Claude to wake when it wasn't going to: {events:?}");
         assert!(!handle.steer(crate::Steer { id: "late".into(), text: "late".into(), attachments: Vec::new() }));
         handle.join();
         shutdown_warm_claude();
@@ -2396,6 +2493,38 @@ done
         assert!(seen.contains("wants the plan changed: smaller"), "{seen}");
         let refused = |e: &Event| matches!(e, Event::ToolCall { needs: Approval::Refused { .. }, .. });
         assert!(events.iter().any(refused), "Act stays off: {events:?}");
+    }
+
+    #[test]
+    fn a_turn_lasts_until_claude_has_heard_from_its_background_commands() {
+        for (name, prompt) in [
+            ("shell-later", "SHELL_LATER"),
+            ("shell-as-it-ends", "SHELL_AS_IT_ENDS"),
+            ("shell-before-reply", "SHELL_BEFORE_REPLY"),
+        ] {
+            let (events, _) = mock_turn(name, prompt, true, |c| panic!("{c:?}"));
+            assert_eq!(said(&events), "Building.\n\nIt built.", "{prompt}");
+            let Some(Event::TurnFinished { reason, usage, .. }) = events.last() else { panic!() };
+            assert_eq!((*reason, usage.prompt_tokens.0), (FinishReason::Answered, 30), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_command_claude_already_heard_from_doesnt_hold_the_turn() {
+        let (events, _) = mock_turn("shell-heard", "SHELL_HEARD", true, |c| panic!("{c:?}"));
+        assert_eq!(said(&events), "It built.");
+    }
+
+    #[test]
+    fn a_command_that_never_ends_is_given_up_on_and_said_so() {
+        let (events, _) = mock_turn("shell-forever", "SHELL_FOREVER", true, |c| panic!("{c:?}"));
+        assert_eq!(said(&events), "Serving.");
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Notice { text, .. } if text.contains("Build it"))),
+            "{events:?}"
+        );
+        let Some(Event::TurnFinished { reason, usage, .. }) = events.last() else { panic!() };
+        assert_eq!((*reason, usage.prompt_tokens.0), (FinishReason::Answered, 10));
     }
 
     #[test]
