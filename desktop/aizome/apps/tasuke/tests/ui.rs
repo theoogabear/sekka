@@ -4583,6 +4583,35 @@ fn sidebar_issue_inference_external_url_and_git_rail_pr_click() {
     );
 }
 
+/// A match in the part of a long message that's cut shows without opening it
+/// for good.
+#[test]
+fn find_shows_a_match_in_the_cut_part_of_a_long_message() {
+    let app = Tasuke::fixture("home").expect("a fixture");
+    let mut h = harness_from(app);
+    let w = h.window();
+    let Page::Conversation(id) = h.program().page else { panic!("a conversation") };
+    let now = h.program().now();
+    let asked = (1..=30).map(|n| format!("copied snapshot {n}.")).collect::<Vec<_>>().join("\n");
+    h.program_mut().conversation_mut(id).unwrap().transcript.user(&asked, now - 1_000);
+    let shows = |h: &Harness<Tasuke>, words: &str| h.texts(w).iter().any(|t| t.contains(words));
+    h.settle(Duration::from_millis(500), |_| false);
+    assert!(!shows(&h, "snapshot 29."));
+
+    h.send(Msg::FindOpen);
+    h.send(Msg::FindQuery("snapshot 3.".into()));
+    h.settle(Duration::from_millis(500), |_| false);
+    assert!(!shows(&h, "snapshot 29."), "a match in what already shows leaves it cut");
+
+    h.send(Msg::FindQuery("snapshot 29.".into()));
+    h.settle(Duration::from_millis(500), |_| false);
+    assert!(shows(&h, "snapshot 29."));
+
+    h.send(Msg::FindClose);
+    h.settle(Duration::from_millis(500), |_| false);
+    assert!(!shows(&h, "snapshot 29."), "cut again");
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }
