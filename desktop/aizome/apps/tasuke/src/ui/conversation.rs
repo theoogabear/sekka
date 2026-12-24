@@ -23,7 +23,6 @@ use crate::thumb::Thumb;
 use crate::transcript::Body;
 use crate::widgets::composer::{composer, paste_catch};
 use crate::widgets::follow::{JumpAnchor, follow_scroll, jump_column};
-use crate::widgets::prose::prose;
 use crate::widgets::seat::{self, Seat};
 use crate::widgets::tap::tap;
 
@@ -615,8 +614,9 @@ fn gap(prev: Option<&Body>, this: &Body) -> f64 {
     };
     match (prev, this) {
         (None, _) => 0.0,
-        (_, Body::User { .. }) => 28.0,
-        (Some(Body::User { .. }), _) => 18.0,
+        (_, Body::User { .. }) => 36.0,
+        // Under what was asked is its own line, for the pointer.
+        (Some(Body::User { .. }), _) => 2.0,
         (Some(p), t) if step(p) && step(t) => 4.0,
         _ => 14.0,
     }
@@ -736,30 +736,10 @@ fn item_view(
     let items = &c.transcript.items;
     let item = &items[index];
     match &item.body {
-        Body::User { text, attachments, .. } => {
-            let mut parts: Vec<Element<Msg>> = Vec::new();
-            if !text.is_empty() {
-                let ranges = hl.map_or_else(Vec::new, |h| h.for_block(item.id, 0));
-                let report = if ranges.iter().any(|(_, active)| *active) { active_y } else { None };
-                let mut p = prose([(Span::new(text.clone()).weight(600.0), None)])
-                    .font(FontSpec::ui(ANSWER))
-                    .line_height(1.4);
-                if !ranges.is_empty() {
-                    p = p.highlights(ranges);
-                }
-                if let Some(slot) = report {
-                    p = p.report_active_y(slot);
-                }
-                parts.push(p.into());
-            }
-            if !attachments.is_empty() {
-                parts.push(sent_attachments_view(app, attachments));
-            }
-            container(column_of(parts).spacing(8.0).width(Fill))
-                .edges(Edge::Line2, Sides::LEFT)
-                .padding([2.0, 0.0, 2.0, 12.0])
-                .width(Fill)
-                .into()
+        Body::User { text, attachments, at, .. } => {
+            let files = (!attachments.is_empty()).then(|| sent_attachments_view(app, attachments));
+            let found = hl.map_or_else(Vec::new, |h| h.for_block(item.id, 0));
+            super::asked::asked(app, c, item.id, text, files, *at, found, active_y)
         }
         // Copy is offered on a turn's last answer, once the turn is over:
         // what the model says between steps is narration.
@@ -1009,7 +989,7 @@ fn sent_attachments_view(app: &Tasuke, items: &[Attachment]) -> Element<Msg> {
         }
         rows.push(row_of(cells).spacing(8.0).align(Align::End).into());
     }
-    column_of(rows).spacing(8.0).width(Fill).into()
+    column_of(rows).spacing(8.0).into()
 }
 
 /// Staged photos and files shown above the composer text field before sending.

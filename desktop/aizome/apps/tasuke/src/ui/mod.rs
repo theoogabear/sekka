@@ -2,6 +2,7 @@
 //! current page; first run has the whole window to itself.
 
 pub(crate) mod agents;
+mod asked;
 mod asking;
 mod backup;
 mod bar;

@@ -472,6 +472,12 @@ impl Theme {
     pub fn focus(&self) -> Color {
         color(self.palette.focus)
     }
+    /// The surface with a little of the chosen focus colour in it: a quiet
+    /// fill that plain text still reads on. Day's pale colours need more.
+    pub fn focus_wash(&self) -> Color {
+        let p = &self.palette;
+        color(p.surface.mix(p.focus, if p.is_dark() { 0.14 } else { 0.28 }))
+    }
     pub fn on_focus(&self) -> Color {
         color(self.palette.on_focus)
     }
@@ -566,6 +572,21 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text reads on the focus wash in every theme and focus colour.
+    #[test]
+    fn text_reads_on_the_focus_wash() {
+        for theme in [ThemeChoice::Night, ThemeChoice::Day, ThemeChoice::HighContrast] {
+            for focus in [FocusColor::Amber, FocusColor::Cyan, FocusColor::Rose, FocusColor::Lime] {
+                let t = Theme::new(Appearance { theme, focus, ..Appearance::default() });
+                let c = t.focus_wash();
+                let byte = |v: f32| (v * 255.0).round() as u8;
+                let wash = Rgba { r: byte(c.r), g: byte(c.g), b: byte(c.b), a: 255 };
+                let ratio = wash.contrast(t.palette.text);
+                assert!(ratio >= 7.0, "{theme:?} {focus:?}: {ratio:.1}");
+            }
+        }
+    }
 
     #[test]
     fn appearance_parses_what_it_knows() {

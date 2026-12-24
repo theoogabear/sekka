@@ -591,6 +591,34 @@ impl Tree {
         self.by_id.get(&id).copied().filter(|&i| !self.nodes[i].dead)
     }
 
+    /// Whether `idx` draws its [`Widget::child_on_hover`] now.
+    fn shows_on_hover(&self, idx: usize, env: &PaintEnv) -> bool {
+        let focused = env.focused.filter(|_| env.focus_visible);
+        [env.hot, env.hot_under, focused]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.get(id))
+            .any(|i| self.and_above(i).any(|a| a == idx))
+    }
+
+    /// `idx`, then what it's in, outward.
+    fn and_above(&self, idx: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(Some(idx), |&i| self.nodes[i].parent)
+    }
+
+    /// Where the children that `id` having the pointer or the focus shows
+    /// ([`Widget::child_on_hover`]) draw: redrawn as it gets or loses it.
+    pub fn on_hover_bounds(&self, id: Option<NodeId>) -> Vec<Rect> {
+        let Some(idx) = id.and_then(|id| self.get(id)) else { return Vec::new() };
+        self.and_above(idx)
+            .filter_map(|a| {
+                let n = &self.nodes[a];
+                n.widget.child_on_hover().and_then(|i| n.children.get(i))
+            })
+            .map(|&k| self.nodes[k].bounds)
+            .collect()
+    }
+
     /// Draw what the canvas's damage needs.
     pub fn paint(&self, canvas: &mut Canvas, env: &mut PaintEnv) {
         if let Some(root) = self.root {
@@ -637,8 +665,11 @@ impl Tree {
             if n.widget.clips() {
                 canvas.clip_rect(n.rect);
             }
-            for &k in &n.children {
-                self.paint_node(k, canvas, env);
+            let on_hover = n.widget.child_on_hover().filter(|_| !self.shows_on_hover(idx, env));
+            for (i, &k) in n.children.iter().enumerate() {
+                if on_hover != Some(i) {
+                    self.paint_node(k, canvas, env);
+                }
             }
             canvas.restore();
         }

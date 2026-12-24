@@ -316,6 +316,8 @@ pub enum Tone {
     Bar,
     Selection,
     Focus,
+    /// The surface tinted with the focus colour, for text to read on.
+    FocusWash,
     MenuTitle,
     Color(Color),
 }
@@ -337,6 +339,7 @@ impl Tone {
             | Tone::Bar
             | Tone::Selection
             | Tone::Focus
+            | Tone::FocusWash
             | Tone::MenuTitle => {}
         }
     }
@@ -350,6 +353,7 @@ impl Tone {
             Tone::Bar => t.bar(),
             Tone::Selection => t.selection(),
             Tone::Focus => t.focus(),
+            Tone::FocusWash => t.focus_wash(),
             Tone::MenuTitle => t.menu_title(),
             Tone::Color(c) => c,
         }
@@ -833,6 +837,7 @@ mod tests {
             Tone::Bar,
             Tone::Selection,
             Tone::Focus,
+            Tone::FocusWash,
             Tone::MenuTitle,
             Tone::Color(navy),
             Tone::Color(teal),
@@ -847,7 +852,7 @@ mod tests {
         }
         assert_eq!(
             hashed(|h| Tone::Color(Color::hex(0x18243a)).hash(h)),
-            tone_hashes[8],
+            tone_hashes[9],
             "the same colour, the same hash"
         );
 

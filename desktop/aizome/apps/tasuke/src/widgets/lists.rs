@@ -101,6 +101,15 @@ fn inside_code_fence(text: &str, spans: &[LineSpan], line_idx: usize) -> bool {
     open.is_some()
 }
 
+/// How many bytes of `line` come before a list item's words: its indent
+/// and marker. None if it isn't an item, or has no words.
+pub(crate) fn item_marker(line: &str) -> usize {
+    match parse_list_line(line) {
+        Some(l) if !l.empty_content && !matches!(l.kind, ListKind::Quote) => l.indent.len() + l.marker_chars,
+        _ => 0,
+    }
+}
+
 fn parse_list_line(line: &str) -> Option<ListLine> {
     let indent_bytes = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
     let indent = &line[..indent_bytes];

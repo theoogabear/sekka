@@ -1231,3 +1231,131 @@ fn project_first_page_in_night_and_day() {
         assert_golden(&mut h, w, format!("tests/snapshots/project-home-{name}.png"), 1.0);
     }
 }
+
+/// What was asked, long and short, in each focus colour Settings offers.
+#[test]
+fn what_was_asked_in_each_focus_colour() {
+    use aizome_kit::theme::FocusColor;
+    use tasuke_window::agent::{Event, FinishReason, Usage};
+    use tasuke_window::app::Page;
+    let done = || Event::TurnFinished {
+        reason: FinishReason::Done,
+        usage: Usage::default(),
+        decode_tps: None,
+        resolved_model: None,
+    };
+    let colours = [
+        (FocusColor::Amber, "amber"),
+        (FocusColor::Cyan, "cyan"),
+        (FocusColor::Rose, "rose"),
+        (FocusColor::Lime, "lime"),
+    ];
+    for (focus, focus_name) in colours {
+        for (theme, theme_name) in THEMES {
+            let app = Tasuke::fixture("home").expect("a fixture");
+            let mut h = Harness::with(app, Appearance { theme, focus, ..Appearance::default() }, false);
+            let w = h.window();
+            let Page::Conversation(id) = h.program().page else { panic!("a conversation") };
+            let now = h.program().now();
+            let t = &mut h.program_mut().conversation_mut(id).unwrap().transcript;
+            let turns = [
+                ("How are backups set up here?", "A snapshot is taken every hour, and a copy goes to the NAS each night."),
+                (
+                    "1. what happens to the nightly copy when the NAS is asleep? does it wait, or is that night skipped until the next one?\n\n2. i like the hourly snapshots. keep those.",
+                    "It wakes the NAS first, and tries again an hour later if that fails. The hourly snapshots stay as they are.",
+                ),
+                ("yes, do it", "Done."),
+            ];
+            for (n, (asked, answer)) in turns.into_iter().enumerate() {
+                let at = 100 + n as i64 * 10;
+                t.user(asked, now - 600_000 + at);
+                t.apply(Event::TurnStarted { turn: n as u32 + 1, model: None }, at + 1);
+                t.apply(Event::TextDelta { text: answer.into() }, at + 2);
+                t.apply(done(), at + 3);
+            }
+            h.settle(Duration::from_millis(500), |_| false);
+            assert_golden(&mut h, w, format!("tests/snapshots/asked-{focus_name}-{theme_name}.png"), 1.0);
+        }
+    }
+}
+
+/// A long message folded and opened, and its time and Copy under the pointer.
+#[test]
+fn a_long_message_folds_and_shows_its_time_and_copy() {
+    use tasuke_window::app::{Msg, Page};
+    let asked = format!(
+        "here's what i want to do with the backups, in order:\n\n1. {}\n2. keep the hourly ones\n   - for a week at least\n10. then tell me how much room it all takes\n\n{}",
+        "check whether the nightly copy to the NAS finished every night this month and say which nights it didn't. "
+            .repeat(2)
+            .trim(),
+        (1..=20).map(|n| format!("nas-backup[{n}]: copied snapshot {n}")).collect::<Vec<_>>().join("\n"),
+    );
+    for (theme, name) in THEMES {
+        let app = Tasuke::fixture("home").expect("a fixture");
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        let Page::Conversation(id) = h.program().page else { panic!("a conversation") };
+        let now = h.program().now();
+        let c = h.program_mut().conversation_mut(id).unwrap();
+        c.transcript.user(&asked, now - 600_000);
+        let key = c.transcript.items[0].id;
+        h.settle(Duration::from_millis(500), |_| false);
+        assert!(!h.texts(w).iter().any(|t| t.contains("nas-backup[20]")), "it's cut");
+        let block = h.find(w, "Show more").expect("a way to see the rest");
+        h.move_to(w, block.center());
+        assert_golden(&mut h, w, format!("tests/snapshots/asked-long-{name}.png"), 1.0);
+        assert!(h.click_text(w, "Show more"));
+        assert!(h.program().conversation(id).unwrap().open.contains(&key));
+        assert!(h.texts(w).iter().any(|t| t.contains("nas-backup[20]")), "all of it");
+        assert!(h.find(w, "Show less").is_some());
+        h.send(Msg::Toggle(id, key));
+        assert!(h.find(w, "Show more").is_some());
+    }
+}
+
+/// Dragging across list items selects what was typed, markers and all.
+#[test]
+fn a_list_that_was_asked_selects_as_typed() {
+    use aizome_kit::layout::Point;
+    use tasuke_window::app::Page;
+    let mut h = Harness::with(Tasuke::fixture("home").expect("a fixture"), Appearance::default(), false);
+    let w = h.window();
+    let Page::Conversation(id) = h.program().page else { panic!("a conversation") };
+    let asked = "1. what happens to the nightly copy when the NAS is asleep? does it wait, or is that night skipped until the next one?\n\n2. keep the hourly ones";
+    h.program_mut().conversation_mut(id).unwrap().transcript.user(asked, 100);
+    h.settle(Duration::from_millis(500), |_| false);
+    let r = h.find(w, asked).expect("the message");
+    h.drag(w, Point::new(r.x0, r.y0 + 4.0), Point::new(r.x1 - 1.0, r.y1 - 4.0), 6);
+    assert_eq!(h.selection(w).as_deref(), Some(asked));
+    // Left of a wrapped line, under the marker, is that line's start.
+    h.drag(w, Point::new(r.x0 + 2.0, r.y0 + 30.0), Point::new(r.x1 - 1.0, r.y0 + 30.0), 6);
+    let line = h.selection(w).expect("the second line");
+    assert!(!line.starts_with("1.") && line.ends_with("next one?"), "{line:?}");
+}
+
+/// Photos and files sent with a message sit in its block.
+#[test]
+fn what_was_asked_with_attachments() {
+    use tasuke_window::app::Page;
+    use tasuke_window::attachments::Attachment;
+    let file = |path: &str, name: &str, mime: &str| Attachment {
+        path: std::path::PathBuf::from(path),
+        name: name.into(),
+        mime: mime.into(),
+        bytes: 75_202,
+        staged: false,
+    };
+    for (theme, name) in THEMES {
+        let app = Tasuke::fixture("home").expect("a fixture");
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        let Page::Conversation(id) = h.program().page else { panic!("a conversation") };
+        let t = &mut h.program_mut().conversation_mut(id).unwrap().transcript;
+        let log = file("/tmp/none/backup.log", "backup.log", "text/plain");
+        let photo = file("/tmp/none/rack.png", "rack.png", "image/png");
+        t.user_with_attachments("what's wrong here?", vec![photo.clone(), log.clone()], 100);
+        t.user_with_attachments("", vec![log], 200);
+        h.settle(Duration::from_millis(500), |_| false);
+        assert_golden(&mut h, w, format!("tests/snapshots/asked-files-{name}.png"), 1.0);
+    }
+}

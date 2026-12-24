@@ -1964,11 +1964,19 @@ impl Core {
         let Some(w) = self.wins.get_mut(&win) else { return };
         let id = id.filter(|id| w.input_node(*id).is_some());
         if w.focused == id {
-            w.focus_visible = visible || w.focus_visible;
+            if visible && !w.focus_visible {
+                w.focus_visible = true;
+                for r in w.tree.on_hover_bounds(id) {
+                    platform.invalidate(win, r);
+                }
+            }
             return;
         }
         let old = std::mem::replace(&mut w.focused, id);
         w.focus_visible = visible;
+        for r in [old, id].into_iter().flat_map(|id| w.tree.on_hover_bounds(id)) {
+            platform.invalidate(win, r);
+        }
         // A list's selected rows change colours with its focus.
         w.relayout.extend(old.into_iter().chain(id));
         let old_idx = old.and_then(|o| w.tree.get(o));
@@ -2075,6 +2083,13 @@ impl Core {
         if !hot_changed && !under_changed && !tip_changed {
             return;
         }
+        for (was, now) in [(w.hot, hot), (w.hot_under, hot_under)] {
+            if was != now {
+                for r in [was, now].into_iter().flat_map(|id| w.tree.on_hover_bounds(id)) {
+                    platform.invalidate(win, r);
+                }
+            }
+        }
         if under_changed {
             let was = std::mem::replace(&mut w.hot_under, hot_under);
             for id in [was, hot_under].into_iter().flatten() {
@@ -2171,6 +2186,9 @@ impl Core {
         let Some(w) = self.wins.get_mut(&win) else { return };
         w.pointer = None;
         w.tooltip_target = None;
+        for r in [w.hot, w.hot_under].into_iter().flat_map(|id| w.tree.on_hover_bounds(id)) {
+            platform.invalidate(win, r);
+        }
         let old = w.hot.take();
         if let Some(i) = w.hot_under.take().and_then(|u| w.tree.get(u))
             && w.tree.nodes[i].widget.hover_paints()

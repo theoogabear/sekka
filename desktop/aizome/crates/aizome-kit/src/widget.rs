@@ -274,6 +274,14 @@ pub trait Widget: std::any::Any {
         Focusable::No
     }
 
+    /// The child drawn only while the pointer is anywhere in this widget,
+    /// or the keyboard's visible focus is (what can be done with a row).
+    /// Its room is kept, and it's always there for Tab and assistive
+    /// technology.
+    fn child_on_hover(&self) -> Option<usize> {
+        None
+    }
+
     /// Whether its children are clipped to it.
     fn clips(&self) -> bool {
         false
