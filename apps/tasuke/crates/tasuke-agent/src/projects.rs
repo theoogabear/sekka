@@ -11,6 +11,8 @@ use crate::options::home_dir;
 
 /// Maximum characters emitted by [`project_context_block`].
 const MAX_PROJECT_BLOCK_CHARS: usize = 1600;
+/// Maximum characters of a project's description in it.
+const MAX_ABOUT_CHARS: usize = 600;
 
 /// A named project stored in `memory.db` (`projects` table).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +27,10 @@ pub struct Project {
     /// Optional concise summary of what this project is about.
     #[serde(default)]
     pub description: String,
+    /// The person's standing instructions for every conversation in it, at
+    /// most [`tasuke_models::prompt::MAX_PROJECT_INSTRUCTIONS_CHARS`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
     pub created: Timestamp,
     pub updated: Timestamp,
 }
@@ -232,7 +238,13 @@ pub fn project_context_line(
     }
     lines.push(head);
     if !project.description.trim().is_empty() {
-        lines.push(format!("About: {}", project.description.trim()));
+        // Clipped here: a line too long for the block would be left out whole.
+        let about = project.description.trim();
+        let mut clipped: String = about.chars().take(MAX_ABOUT_CHARS).collect();
+        if clipped.len() < about.len() {
+            clipped.push('…');
+        }
+        lines.push(format!("About: {clipped}"));
     }
     let tracked = project.tracked_folders();
     if !tracked.is_empty() {
@@ -321,6 +333,7 @@ mod tests {
             name: "My Repo".into(),
             paths: vec![repo.clone(), tracked.clone()],
             description: "Sample project".into(),
+            instructions: String::new(),
             created: Timestamp(1),
             updated: Timestamp(1),
         };
@@ -336,6 +349,10 @@ mod tests {
         assert!(block.contains("list_projects"), "{block}");
 
         // Worktree override shows active worktree cwd + branch cleanly.
+        let wordy = Project { description: "é".repeat(5000), ..proj.clone() };
+        let wordy = project_context_block(&wordy);
+        assert!(wordy.contains("éé…") && wordy.contains("Tracked folders: "), "{wordy}");
+
         let wt_block = project_context_line(&proj, Some(&wt), Some("worktree-branch"));
         assert!(wt_block.contains(&wt.display().to_string()), "{wt_block}");
         assert!(wt_block.contains("[worktree: worktree-branch]"), "{wt_block}");
@@ -346,6 +363,7 @@ mod tests {
             name: "Missing Root".into(),
             paths: vec![dir.join("does-not-exist"), tracked.clone()],
             description: String::new(),
+            instructions: String::new(),
             created: Timestamp(1),
             updated: Timestamp(1),
         };

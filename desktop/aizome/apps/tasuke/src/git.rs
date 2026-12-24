@@ -875,6 +875,7 @@ mod tests {
                 git_pr: None,
             }],
             description: String::new(),
+            instructions: String::new(),
             last_used: now,
         };
         app.projects = vec![proj.clone()];
@@ -1023,6 +1024,7 @@ mod tests {
                 git_pr: None,
             }],
             description: String::new(),
+            instructions: String::new(),
             last_used: 0,
         };
         let mut snap = sample_repo(root, false);

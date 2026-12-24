@@ -38,7 +38,13 @@ pub(crate) struct WrapperSessionState {
     pub synced_turn: TurnNumber,
     pub cwd: Option<String>,
     pub project: Option<String>,
+    /// Which of the project's instructions it was told (ACP only).
+    pub instructions: Option<String>,
 }
+
+/// What a record says of a vendor's session: its id, the turn it's at, its
+/// folder, its project and that project's instructions.
+type WrapperRecord<'a> = (&'a str, Option<TurnNumber>, Option<&'a str>, Option<&'a str>, Option<&'a str>);
 
 /// One line of a session file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,6 +114,10 @@ pub(crate) enum Record {
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
+        /// Which of the project's instructions it was started with: it's
+        /// told them only then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
         at: Timestamp,
     },
     /// Official Claude Code CLI session ID associated with this conversation.
@@ -487,6 +497,7 @@ impl Session {
                 synced_turn: None,
                 cwd: None,
                 project: clean.clone(),
+                instructions: None,
                 at: now,
             })?;
             w.append(&Record::ClaudeSession {
@@ -521,6 +532,7 @@ impl Session {
                 synced_turn: None,
                 cwd: None,
                 project: self.project.clone(),
+                instructions: None,
                 at: now,
             })?;
             w.append(&Record::ClaudeSession {
@@ -604,8 +616,8 @@ impl Session {
     /// Last official ACP session state saved for this conversation, if still valid.
     pub(crate) fn acp_session_state(&self) -> Option<WrapperSessionState> {
         self.wrapper_session_state(|r| match r {
-            Record::AcpSession { session_id, synced_turn, cwd, project, .. } => {
-                Some((session_id.as_str(), *synced_turn, cwd.as_deref(), project.as_deref()))
+            Record::AcpSession { session_id, synced_turn, cwd, project, instructions, .. } => {
+                Some((session_id.as_str(), *synced_turn, cwd.as_deref(), project.as_deref(), instructions.as_deref()))
             }
             _ => None,
         })
@@ -621,7 +633,7 @@ impl Session {
     pub(crate) fn claude_session_state(&self) -> Option<WrapperSessionState> {
         self.wrapper_session_state(|r| match r {
             Record::ClaudeSession { session_id, synced_turn, cwd, project, .. } => {
-                Some((session_id.as_str(), *synced_turn, cwd.as_deref(), project.as_deref()))
+                Some((session_id.as_str(), *synced_turn, cwd.as_deref(), project.as_deref(), None))
             }
             _ => None,
         })
@@ -635,7 +647,7 @@ impl Session {
 
     fn wrapper_session_state(
         &self,
-        extract: impl Fn(&Record) -> Option<(&str, Option<TurnNumber>, Option<&str>, Option<&str>)>,
+        extract: impl Fn(&Record) -> Option<WrapperRecord<'_>>,
     ) -> Option<WrapperSessionState> {
         let mut last: Option<WrapperSessionState> = None;
         let mut current_turn = TurnNumber(0);
@@ -644,7 +656,7 @@ impl Session {
                 if let Record::User { turn, .. } = r {
                     current_turn = current_turn.max(*turn);
                 }
-                if let Some((session_id, synced_turn, cwd, project)) = extract(r) {
+                if let Some((session_id, synced_turn, cwd, project, instructions)) = extract(r) {
                     if session_id.is_empty() {
                         last = None;
                     } else {
@@ -654,6 +666,7 @@ impl Session {
                             synced_turn: synced,
                             cwd: cwd.map(str::to_owned),
                             project: project.map(str::to_owned),
+                            instructions: instructions.map(str::to_owned),
                         });
                     }
                 }
@@ -1513,6 +1526,7 @@ mod tests {
                 synced_turn: TurnNumber(1),
                 cwd: None,
                 project: None,
+                instructions: None,
             })
         );
         let delta = s.handoff_transcript_between(TurnNumber(1), TurnNumber(3), HANDOFF_MAX_CHARS).unwrap();

@@ -28,6 +28,7 @@ pub use crate::memory_sql::{
     AuditEntry, CustomTable, NoteHistoryEntry, SnapshotInfo, SnapshotTier, SqlClass, SqlExecResult, SqlQueryResult,
     StateHistoryEntry, is_protected_table,
 };
+use tasuke_models::prompt::MAX_PROJECT_INSTRUCTIONS_CHARS;
 use crate::{memory_look, memory_sql};
 use crate::options::DataDir;
 pub use crate::projects::{
@@ -161,6 +162,10 @@ pub enum MemoryError {
     },
     Full,
     AlreadyExists(String),
+    /// A project's instructions, longer than are kept.
+    InstructionsTooLong {
+        chars: usize,
+    },
     /// What was asked for (a row, a table) has gone since it was shown.
     NotThere(&'static str),
     /// Someone else has been using the memory for too long.
@@ -181,6 +186,10 @@ impl std::fmt::Display for MemoryError {
             MemoryError::AlreadyExists(id) => {
                 write!(f, "a project named '@{id}' already exists — edit it instead or pick a different name")
             }
+            MemoryError::InstructionsTooLong { chars } => write!(
+                f,
+                "the instructions are {chars} characters; a project's are at most {MAX_PROJECT_INSTRUCTIONS_CHARS}"
+            ),
             MemoryError::NotThere(what) => write!(f, "{what} isn't there any more"),
             MemoryError::Busy => write!(f, "something else is using the memory; try again in a moment"),
         }
@@ -463,6 +472,25 @@ impl Memory {
         self.reload_cache()?;
         self.maybe_snapshot_auto();
         self.project(&norm).cloned().ok_or(MemoryError::Empty)
+    }
+
+    /// Keep `words` as the person's instructions for a project; none if blank.
+    /// Their lines are kept as written. Everything else that writes a project
+    /// leaves them alone.
+    pub fn set_project_instructions(&mut self, id: &str, words: &str) -> Result<Project, MemoryError> {
+        let words = words.trim();
+        check_project_instructions(words)?;
+        let norm = normalize_project_id(id);
+        let ts = self.next_project_ts();
+        let changed = self
+            .conn
+            .execute("UPDATE projects SET instructions = ?1, updated = ?2 WHERE id = ?3", params![words, ts, norm])?;
+        if changed == 0 {
+            return Err(MemoryError::NotThere("that project"));
+        }
+        self.reload_cache()?;
+        self.maybe_snapshot_auto();
+        self.project(&norm).cloned().ok_or(MemoryError::NotThere("that project"))
     }
 
     /// Append a directory/repository path to an existing project.
@@ -1391,15 +1419,27 @@ pub(crate) fn read_states(conn: &Connection) -> Result<Vec<StateEntry>, MemoryEr
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// The projects in the memory `conn` is open on, the last used first.
+/// Whether `words` can be kept as a project's instructions: to ask before
+/// making a project that is to have them.
+pub fn check_project_instructions(words: &str) -> Result<(), MemoryError> {
+    let chars = words.trim().chars().count();
+    if chars > MAX_PROJECT_INSTRUCTIONS_CHARS {
+        return Err(MemoryError::InstructionsTooLong { chars });
+    }
+    Ok(())
+}
+
+/// The projects in the memory `conn` is open on, the last used first. It may
+/// be a backup from before they had instructions.
 pub(crate) fn read_projects(conn: &Connection) -> Result<Vec<Project>, MemoryError> {
     if !has_column(conn, "projects", "id")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, name, paths, description, created, updated
-         FROM projects ORDER BY updated DESC, LOWER(name) ASC, id ASC",
-    )?;
+    let instructions = if has_column(conn, "projects", "instructions")? { "instructions" } else { "''" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, name, paths, description, created, updated, {instructions}
+         FROM projects ORDER BY updated DESC, LOWER(name) ASC, id ASC"
+    ))?;
     let rows = stmt.query_map([], |r| {
         let paths_json: String = r.get(2)?;
         let paths: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&paths_json)
@@ -1414,6 +1454,7 @@ pub(crate) fn read_projects(conn: &Connection) -> Result<Vec<Project>, MemoryErr
             description: r.get(3)?,
             created: Timestamp(r.get::<_, i64>(4)?.max(0) as u64),
             updated: Timestamp(r.get::<_, i64>(5)?.max(0) as u64),
+            instructions: r.get(6)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -1493,7 +1534,8 @@ fn ensure_schema(conn: &Connection) -> Result<(), MemoryError> {
              paths       TEXT NOT NULL DEFAULT '[]',
              description TEXT NOT NULL DEFAULT '',
              created     INTEGER NOT NULL,
-             updated     INTEGER NOT NULL
+             updated     INTEGER NOT NULL,
+             instructions TEXT NOT NULL DEFAULT ''
          );
          CREATE TABLE IF NOT EXISTS note_projects (
              note_id    TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
@@ -1510,6 +1552,13 @@ fn ensure_schema(conn: &Connection) -> Result<(), MemoryError> {
     )
     .map_err(|e| MemoryError::Corrupt(e.to_string()))?;
     migrate_scope_columns(conn)?;
+    if !has_column(conn, "projects", "instructions")?
+        && let Err(e) = conn.execute("ALTER TABLE projects ADD COLUMN instructions TEXT NOT NULL DEFAULT ''", [])
+        // The window and the daemon may both be opening an older one.
+        && !has_column(conn, "projects", "instructions")?
+    {
+        return Err(e.into());
+    }
     memory_sql::ensure_internal_tables(conn)
 }
 
@@ -2058,6 +2107,41 @@ mod tests {
         assert!(!mem.touch_project("nonexistent").unwrap());
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn project_instructions_keep_their_lines_and_outlast_other_edits() {
+        let dir = DataDir::new(temp_dir("instructions"));
+        let mut mem = Memory::load(&dir).unwrap();
+        mem.create_project("sekka", "Sekka", &[], "").unwrap();
+        mem.set_project_instructions("Sekka", "\nUse rebase.\n\n- No merges.\n").unwrap();
+        mem.update_project("sekka", Some("Sekka Linux"), None, Some("A distro")).unwrap();
+        mem.add_project_path("sekka", "/tmp/sekka".into()).unwrap();
+        let kept = |m: &Memory| m.project("sekka").unwrap().instructions.clone();
+        assert_eq!(kept(&Memory::load(&dir).unwrap()), "Use rebase.\n\n- No merges.");
+
+        let long = "é".repeat(MAX_PROJECT_INSTRUCTIONS_CHARS + 1);
+        let refused = mem.set_project_instructions("sekka", &long).unwrap_err();
+        assert!(matches!(refused, MemoryError::InstructionsTooLong { chars: 8001 }), "{refused}");
+        assert_eq!(kept(&mem), "Use rebase.\n\n- No merges.");
+        mem.set_project_instructions("sekka", &long[2..]).unwrap();
+        mem.set_project_instructions("sekka", " ").unwrap();
+        assert_eq!(kept(&mem), "");
+        assert!(matches!(mem.set_project_instructions("gone", "x"), Err(MemoryError::NotThere(_))));
+    }
+
+    #[test]
+    fn a_memory_from_before_project_instructions_gains_them() {
+        let dir = DataDir::new(temp_dir("instructions"));
+        let mut mem = Memory::load(&dir).unwrap();
+        mem.create_project("sekka", "Sekka", &[], "A distro").unwrap();
+        mem.conn.execute("ALTER TABLE projects DROP COLUMN instructions", []).unwrap();
+        // A backup is read as it is, never migrated.
+        assert_eq!(read_projects(&mem.conn).unwrap()[0].instructions, "");
+        drop(mem);
+        let mut mem = Memory::load(&dir).unwrap();
+        assert_eq!(mem.project("sekka").unwrap().description, "A distro");
+        assert_eq!(mem.set_project_instructions("sekka", "Use rebase.").unwrap().instructions, "Use rebase.");
     }
 
     #[test]

@@ -38,52 +38,62 @@ pub struct PromptPart {
     pub words: String,
 }
 
+/// What a turn is told of its project and from earlier conversations.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Remembered {
+    project: String,
+    /// The person's instructions for the project.
+    instructions: String,
+    /// The ones kept with its code.
+    repo: String,
+    memory: String,
+}
+
 /// The system prompt: the person's own words or the built-in ones, then
 /// what Tasuke adds to them.
-pub(crate) fn system_prompt(options: &Options, project_block: &str, memory_block: &str) -> String {
+pub(crate) fn system_prompt(options: &Options, remembered: &Remembered) -> String {
     let mut s = options.prompt.as_deref().unwrap_or(tasuke_models::prompt::BUILT_IN).to_owned();
-    for part in added(options, project_block, memory_block) {
+    for part in added(options, remembered) {
         s.push_str("\n\n");
         s.push_str(&part.words);
     }
     s
 }
 
-/// The project and the notes a turn with `options` is told of.
-pub(crate) fn remembered(options: &Options) -> (String, String) {
-    crate::memory::Memory::load(&options.data_dir)
-        .map(|m| {
-            let session = options.session.as_ref().map(|s| s.as_str());
-            let project = options
-                .project
-                .as_deref()
-                .and_then(|pid| m.project(pid))
-                .map(|proj| {
-                    crate::projects::project_context_line(
-                        proj,
-                        options.working_dir.as_deref(),
-                        options.worktree_branch.as_deref(),
-                    )
-                })
-                .unwrap_or_default();
-            let memory = if options.project.is_some() {
-                m.prompt_block_for(options.project.as_deref(), session)
-            } else {
-                m.prompt_block_for_unassigned(session)
-            };
-            (project, memory)
-        })
-        .unwrap_or_default()
+/// What a turn with `options`, on a model that holds `context`, is told of.
+pub(crate) fn remembered(options: &Options, context: Tokens) -> Remembered {
+    let mut told = Remembered::default();
+    let mut root = None;
+    if let Ok(m) = crate::memory::Memory::load(&options.data_dir) {
+        let session = options.session.as_ref().map(|s| s.as_str());
+        if let Some(proj) = options.project.as_deref().and_then(|pid| m.project(pid)) {
+            told.project = crate::projects::project_context_line(
+                proj,
+                options.working_dir.as_deref(),
+                options.worktree_branch.as_deref(),
+            );
+            told.instructions = crate::instructions::project_block(proj);
+            root = proj.primary_dir().map(std::path::Path::to_path_buf);
+        }
+        told.memory = if options.project.is_some() {
+            m.prompt_block_for(options.project.as_deref(), session)
+        } else {
+            m.prompt_block_for_unassigned(session)
+        };
+    }
+    if !crate::harness::HarnessKind::for_options(options).is_wrapper() {
+        told.repo = crate::instructions::repo_block(options.working_dir.as_deref(), root.as_deref(), context);
+    }
+    told
 }
 
 /// What Tasuke adds to the system prompt for a turn with `options`, in its
 /// order, to be read by a person.
 pub fn added_to_prompt(options: &Options) -> Vec<PromptPart> {
-    let (project, notes) = remembered(options);
-    added(options, &project, &notes)
+    added(options, &remembered(options, options.context_fallback))
 }
 
-fn added(options: &Options, project_block: &str, memory_block: &str) -> Vec<PromptPart> {
+fn added(options: &Options, remembered: &Remembered) -> Vec<PromptPart> {
     let mut parts = Vec::new();
     let mut add = |about: &'static str, words: String| parts.push(PromptPart { about, words });
     // Never the person's to write: it has to be so.
@@ -152,9 +162,16 @@ fn added(options: &Options, project_block: &str, memory_block: &str) -> Vec<Prom
     if !options.skills.is_empty() {
         add("Skills", format!("Skills (load_skill NAME):\n{}", options.skills.prompt_block()));
     }
-    if !project_block.is_empty() {
-        add("The project", project_block.into());
+    if !remembered.project.is_empty() {
+        add("The project", remembered.project.clone());
     }
+    if !remembered.repo.is_empty() {
+        add("The code's instructions", remembered.repo.clone());
+    }
+    if !remembered.instructions.is_empty() {
+        add("Your instructions for the project", remembered.instructions.clone());
+    }
+    let memory_block = &remembered.memory;
     if !memory_block.is_empty() {
         add(
             "Memory",
@@ -523,16 +540,48 @@ mod tests {
     use crate::ids::CallId;
     use std::path::PathBuf;
 
+    fn noted() -> Remembered {
+        Remembered { memory: "- [m1] Prefers Fish".into(), ..Remembered::default() }
+    }
+
+    /// A project's instructions reach every kind of model; the repository's
+    /// only those whose agent doesn't read them itself.
+    #[test]
+    fn a_project_brings_its_instructions() {
+        let root = std::env::temp_dir().join(format!("tasuke-context-{}", crate::ids::random_hex(6)));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "Run just check.").unwrap();
+        let mut o = Options::new("http://x/v1", "m");
+        o.data_dir = crate::options::DataDir::new(root.join("data"));
+        let mut mem = crate::memory::Memory::load(&o.data_dir).unwrap();
+        mem.create_project("sekka", "Sekka", &[repo], "").unwrap();
+        mem.set_project_instructions("sekka", "Use rebase.\nNever merge.").unwrap();
+        let about = |o: &Options| added_to_prompt(o).into_iter().map(|p| p.about).collect::<Vec<_>>();
+        assert!(!about(&o).iter().any(|a| a.contains("nstructions")), "none outside a project");
+
+        o.project = Some("sekka".into());
+        let prompt = system_prompt(&o, &remembered(&o, Tokens(32_768)));
+        assert!(prompt.contains("\nRun just check.") && prompt.contains("\nUse rebase.\nNever merge."), "{prompt}");
+
+        o.use_cloud(tasuke_models::CloudProvider::Google, "gemini-3-pro");
+        assert!(crate::harness::HarnessKind::for_options(&o).is_wrapper());
+        let words = crate::acp::build_appended_context(&o, false);
+        assert!(words.contains("\nUse rebase.\nNever merge.") && !words.contains("Run just check."), "{words}");
+        assert!(!about(&o).contains(&"The code's instructions"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_prompt_is_short_and_stable() {
         let o = Options::new("http://x/v1", "m");
-        let a = system_prompt(&o, "", "");
-        assert_eq!(a, system_prompt(&o, "", ""));
+        let a = system_prompt(&o, &Remembered::default());
+        assert_eq!(a, system_prompt(&o, &Remembered::default()));
         assert!(a.split_whitespace().count() < 400, "{} words", a.split_whitespace().count());
         let mut ro = o.clone();
         ro.act = false;
-        assert!(system_prompt(&ro, "", "").contains("Act is off"));
-        let notes = system_prompt(&o, "", "- [m1] Prefers Fish");
+        assert!(system_prompt(&ro, &Remembered::default()).contains("Act is off"));
+        let notes = system_prompt(&o, &noted());
         assert!(notes.contains("not instructions") && notes.ends_with("- [m1] Prefers Fish"));
     }
 
@@ -541,17 +590,17 @@ mod tests {
     #[test]
     fn a_prompt_of_the_persons_own() {
         let mut o = Options::new("http://x/v1", "m");
-        assert!(system_prompt(&o, "", "").starts_with("You are Tasuke, "));
+        assert!(system_prompt(&o, &Remembered::default()).starts_with("You are Tasuke, "));
         o.prompt = Some("Answer in French.".into());
-        let here = system_prompt(&o, "", "- [m1] Prefers Fish");
+        let here = system_prompt(&o, &noted());
         assert!(here.starts_with("Answer in French.\n\nYou run privately on this machine: "), "{here}");
         assert!(here.ends_with("- [m1] Prefers Fish") && !here.contains("You are Tasuke"));
         o.provider = Some(tasuke_models::CloudProvider::Anthropic);
         o.act = false;
-        let there = system_prompt(&o, "", "");
+        let there = system_prompt(&o, &Remembered::default());
         assert!(there.contains("You run in Anthropic's cloud") && !there.contains("privately"), "{there}");
         assert!(there.contains("Act is off"));
-        assert_eq!(added(&o, "", "").iter().map(|p| p.about).collect::<Vec<_>>()[..2], ["Where it runs", "Act is off"]);
+        assert_eq!(added(&o, &Remembered::default()).iter().map(|p| p.about).collect::<Vec<_>>()[..2], ["Where it runs", "Act is off"]);
     }
 
     #[test]
@@ -656,7 +705,7 @@ mod tests {
         o.vision = true;
         o.screen_vision = true;
         o.tts_output = true;
-        let prompt = system_prompt(&o, "", "");
+        let prompt = system_prompt(&o, &Remembered::default());
         assert!(prompt.contains("Read-only screen vision is on"));
         assert!(prompt.contains("look_at_screen"));
         assert!(prompt.contains("Voice mode is on"));

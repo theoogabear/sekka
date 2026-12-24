@@ -729,8 +729,14 @@ fn run_attempt(
     let mcp_key = serde_json::to_string(&mcp_servers).unwrap_or_default();
 
     let model = options.model.trim();
+    // It's told the project's instructions only as its session starts.
+    let instructions = options
+        .project
+        .as_deref()
+        .and_then(|pid| crate::instructions::fingerprint(Memory::load(&options.data_dir).ok()?.project(pid)));
     let existing_state = session.acp_session_state().filter(|s| {
         s.project == options.project
+            && s.instructions == instructions
             && match s.cwd.as_deref() {
                 Some(saved_cwd) => saved_cwd == cwd_str,
                 None => session.worktree().is_none(),
@@ -818,6 +824,7 @@ fn run_attempt(
                     synced_turn: None,
                     cwd: Some(cwd_str.clone()),
                     project: options.project.clone(),
+                    instructions: instructions.clone(),
                     at: Timestamp::now(),
                 });
                 out.resolved_model = acp_model::parse_session_models(&res).1;
@@ -1151,6 +1158,7 @@ fn run_attempt(
             synced_turn: Some(out.turn),
             cwd: Some(cwd_str.clone()),
             project: options.project.clone(),
+            instructions: instructions.clone(),
             at: Timestamp::now(),
         });
     }
@@ -1482,6 +1490,10 @@ pub(crate) fn build_appended_context(options: &Options, mcp_attached: bool) -> S
             );
             if !block.trim().is_empty() {
                 sections.push(block);
+            }
+            let instructions = crate::instructions::project_block(proj);
+            if !instructions.is_empty() {
+                sections.push(instructions);
             }
         }
         let sess = options.session.as_ref().map(|s| s.as_str());
@@ -2606,6 +2618,24 @@ done
         assert_eq!(seen_after_three.matches(r#""method":"initialize""#).count(), 1, "{seen_after_three}");
         assert_eq!(seen_after_three.matches(r#""method":"session/load""#).count(), 1, "{seen_after_three}");
         assert!(seen_after_three.contains(r#""modeId":"plan""#), "{seen_after_three}");
+
+        // Instructions are told only as a session starts, so new ones start
+        // another, once, that is handed the conversation so far.
+        let mut mem = Memory::load(&data_dir).unwrap();
+        mem.create_project("sekka", "Sekka", &[], "").unwrap();
+        Session::load(&data_dir, session.id()).unwrap().set_project(Some("sekka")).unwrap();
+        let started = || {
+            let seen = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+            seen.lines().filter(|l| l.contains(r#""method":"session/new""#)).map(str::to_owned).collect::<Vec<_>>()
+        };
+        run_turn(true);
+        let before = started().len();
+        mem.set_project_instructions("sekka", "Use rebase.").unwrap();
+        run_turn(true);
+        run_turn(true);
+        let after = started();
+        assert_eq!(after.len(), before + 1, "{after:?}");
+        assert!(after.last().unwrap().contains("Use rebase."), "{after:?}");
 
         shutdown_warm_acp();
         // SAFETY: guarded by ENV_LOCK.

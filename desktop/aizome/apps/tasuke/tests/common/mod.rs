@@ -18,6 +18,7 @@ pub fn project_threads() -> Tasuke {
             name: "Desktop guides".into(),
             paths: vec![root("docs", "main", None)],
             description: String::new(),
+            instructions: String::new(),
             last_used: now,
         },
         ProjectItem {
@@ -25,6 +26,7 @@ pub fn project_threads() -> Tasuke {
             name: "Sekka".into(),
             paths: vec![root("sekka", "feat/desktop", Some("bitemyapp/sekka")), root("themes", "main", None)],
             description: String::new(),
+            instructions: String::new(),
             last_used: now - 60_000,
         },
     ];

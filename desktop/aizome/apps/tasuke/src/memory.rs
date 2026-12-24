@@ -168,6 +168,7 @@ fn same_note(a: &Note, b: &Note) -> bool {
 fn same_project(a: &ProjectItem, b: &ProjectItem) -> bool {
     a.name == b.name
         && a.description == b.description
+        && a.instructions == b.instructions
         && a.paths.iter().map(|p| &p.path).eq(b.paths.iter().map(|p| &p.path))
 }
 
@@ -999,7 +1000,14 @@ impl Tasuke {
                             #[cfg(feature = "live")]
                             move |env| {
                                 let paths: Vec<String> = item.paths.iter().map(|p| p.path.clone()).collect();
-                                crate::live::put_project_back(env, &item.id, &item.name, &paths, &item.description)
+                                crate::live::put_project_back(
+                                    env,
+                                    &item.id,
+                                    &item.name,
+                                    &paths,
+                                    &item.description,
+                                    &item.instructions,
+                                )
                             },
                         )
                         .is_some()

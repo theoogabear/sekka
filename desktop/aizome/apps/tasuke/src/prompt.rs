@@ -4,6 +4,8 @@
 use aizome_kit::prelude::*;
 use tasuke_models::prompt::BUILT_IN;
 
+#[cfg(feature = "live")]
+use crate::app::Page;
 use crate::app::{Backend, Msg, Tasuke};
 
 /// The prompt as it's being written, and as it's kept.
@@ -71,9 +73,17 @@ impl Tasuke {
         #[cfg(feature = "live")]
         if let Backend::Live(env) = &self.backend {
             let (paths, tools) = (env.paths.clone(), self.tools_panel.config.clone());
-            cx.spawn(move || Msg::Prompt(Act::Read(Box::new(crate::live::read_prompt(&paths, tools)))));
+            let project = self.project_left();
+            cx.spawn(move || Msg::Prompt(Act::Read(Box::new(crate::live::read_prompt(&paths, tools, project)))));
         }
         let _ = cx;
+    }
+
+    /// The project of the conversation the settings were opened from.
+    #[cfg(feature = "live")]
+    fn project_left(&self) -> Option<String> {
+        let Some(Page::Conversation(id)) = self.return_page else { return None };
+        self.conversation(id)?.project.clone()
     }
 
     /// Keep `own` as the prompt, or the built-in one.

@@ -1138,6 +1138,8 @@ pub struct ProjectItem {
     pub name: String,
     pub paths: Vec<ProjectPathItem>,
     pub description: String,
+    /// What the person wants followed in every conversation in it.
+    pub instructions: String,
     /// When this project was last created, edited, attached, or chatted in.
     pub last_used: Millis,
 }
@@ -2008,6 +2010,7 @@ pub enum Msg {
     ProjectCancelEdit,
     ProjectDraftName(String),
     ProjectDraftDesc(String),
+    ProjectDraftInstructions(EditorAction),
     ProjectPickFolders(PickFolderTarget),
     ProjectFoldersPicked(PickFolderTarget, Result<Vec<ProjectPathItem>, String>),
     ProjectDraftRemoveFolder(usize),
@@ -2327,6 +2330,7 @@ pub struct Tasuke {
     pub project_draft_name: String,
     pub project_draft_folders: Vec<ProjectPathItem>,
     pub project_draft_desc: String,
+    pub project_draft_instructions: EditorContent,
     pub project_picking: bool,
     pub project_pending_delete: Option<String>,
     pub project_notice: Option<String>,
@@ -2501,6 +2505,7 @@ impl Tasuke {
             project_draft_name: String::new(),
             project_draft_folders: Vec::new(),
             project_draft_desc: String::new(),
+            project_draft_instructions: EditorContent::default(),
             project_picking: false,
             project_pending_delete: None,
             project_notice: None,
@@ -7392,6 +7397,7 @@ impl Tasuke {
                 self.project_draft_name.clear();
                 self.project_draft_folders.clear();
                 self.project_draft_desc.clear();
+                self.project_draft_instructions = EditorContent::default();
                 self.project_notice = None;
                 cx.focus("project-name");
             }
@@ -7402,6 +7408,7 @@ impl Tasuke {
                     self.project_draft_name = p.name;
                     self.project_draft_folders = p.paths;
                     self.project_draft_desc = p.description;
+                    self.project_draft_instructions = EditorContent::new(&p.instructions);
                     self.project_notice = None;
                     cx.focus("project-name");
                 }
@@ -7412,9 +7419,13 @@ impl Tasuke {
                 self.project_draft_name.clear();
                 self.project_draft_folders.clear();
                 self.project_draft_desc.clear();
+                self.project_draft_instructions = EditorContent::default();
             }
             Msg::ProjectDraftName(v) => self.project_draft_name = v,
             Msg::ProjectDraftDesc(v) => self.project_draft_desc = v,
+            Msg::ProjectDraftInstructions(a) => {
+                self.project_draft_instructions.perform(a);
+            }
             Msg::ProjectDraftRemoveFolder(idx) => {
                 if idx < self.project_draft_folders.len() {
                     self.project_draft_folders.remove(idx);
@@ -7567,10 +7578,15 @@ impl Tasuke {
             Msg::ProjectCreate => {
                 let name = self.project_draft_name.trim().to_owned();
                 let desc = self.project_draft_desc.trim().to_owned();
+                let instructions = self.project_draft_instructions.text().trim().to_owned();
                 let edit_id = self.project_editing_id.clone().unwrap_or_default();
                 let folders = self.project_draft_folders.clone();
                 if name.is_empty() {
                     self.project_notice = Some("Give the project a name first.".into());
+                    return;
+                }
+                // The editor says so; Enter in another field lands here too.
+                if instructions.chars().count() > tasuke_models::prompt::MAX_PROJECT_INSTRUCTIONS_CHARS {
                     return;
                 }
                 let raw_paths: Vec<String> = folders.iter().map(|p| p.path.clone()).collect();
@@ -7606,13 +7622,16 @@ impl Tasuke {
                                 name: name.clone(),
                                 paths: folders,
                                 description: desc,
+                                instructions,
                                 last_used: bumped,
                             });
                             id
                         })
                     }
                     #[cfg(feature = "live")]
-                    Backend::Live(env) => crate::live::save_project(env, &edit_id, &name, &raw_paths, &desc),
+                    Backend::Live(env) => {
+                        crate::live::save_project(env, &edit_id, &name, &raw_paths, &desc, &instructions)
+                    }
                 };
                 match saved_id {
                     Ok(id) => {
@@ -7621,6 +7640,7 @@ impl Tasuke {
                         self.project_draft_name.clear();
                         self.project_draft_folders.clear();
                         self.project_draft_desc.clear();
+                        self.project_draft_instructions = EditorContent::default();
                         self.project_notice = Some(format!("Saved project @{id}."));
                         self.reload_notes(cx);
                     }
@@ -8318,6 +8338,7 @@ impl Tasuke {
                                         git_pr: None,
                                     }],
                                     description: String::new(),
+                                    instructions: String::new(),
                                     last_used: bumped,
                                 });
                                 added_projects += 1;

@@ -6,6 +6,7 @@ use aizome_kit::prelude::*;
 use aizome_kit::widgets::controls::Button;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as stack_of};
 use aizome_kit::{column, row};
+use tasuke_models::prompt::MAX_PROJECT_INSTRUCTIONS_CHARS;
 
 use super::models::tag;
 use super::{note, page, panel, para};
@@ -508,7 +509,7 @@ fn editor(app: &Tasuke) -> Element<Msg> {
 
     let save = button(if editing { "Save" } else { "Create" })
         .primary()
-        .enabled(!app.project_draft_name.trim().is_empty())
+        .enabled(!app.project_draft_name.trim().is_empty() && instructions_length(app) <= MAX_PROJECT_INSTRUCTIONS_CHARS)
         .on_press(Msg::ProjectCreate)
         .id("project-save");
     form_section(
@@ -532,6 +533,7 @@ fn editor(app: &Tasuke) -> Element<Msg> {
                     .width(Fill)
                     .id("project-desc"),
             ),
+            instructions_field(app),
             field("Workspace root", column_of(root_rows).spacing(4.0).width(Fill)),
             field("Tracked folders", column_of(tracked_rows).spacing(4.0).width(Fill)),
             container(
@@ -544,6 +546,34 @@ fn editor(app: &Tasuke) -> Element<Msg> {
             .into(),
         ],
     )
+}
+
+/// What to follow in every conversation in the project, and how much of the
+/// room for it is taken once that's worth knowing.
+fn instructions_field(app: &Tasuke) -> Element<Msg> {
+    let editor = text_editor(&app.project_draft_instructions)
+        .mono(false)
+        .size(13.0)
+        .line_height(1.45)
+        .current_line(false)
+        .padding(8.0)
+        .placeholder("Followed in every conversation here: how you like things done, what to leave alone")
+        .on_action(Msg::ProjectDraftInstructions);
+    let editor: Element<Msg> = Element::from(editor).id("project-instructions");
+    let mut rows = vec![container(editor).fill(Tone::Sunk).border(Edge::Line2).width(Fill).height(120.0).into()];
+    let used = instructions_length(app);
+    if used > MAX_PROJECT_INSTRUCTIONS_CHARS {
+        let words = format!("{used} characters. Cut them to {MAX_PROJECT_INSTRUCTIONS_CHARS} or fewer to save.");
+        rows.push(note(Icon::TriangleAlert, Role::Warning, words));
+    } else if used > MAX_PROJECT_INSTRUCTIONS_CHARS / 4 * 3 {
+        let words = format!("{used} of {MAX_PROJECT_INSTRUCTIONS_CHARS} characters");
+        rows.push(text(words).size(12.0).role(Role::Text3).into());
+    }
+    field("Instructions (optional)", column_of(rows).spacing(4.0).width(Fill))
+}
+
+fn instructions_length(app: &Tasuke) -> usize {
+    app.project_draft_instructions.text().trim().chars().count()
 }
 
 /// A folder: where it is, its branch, whether it's gone.
@@ -583,6 +613,9 @@ fn card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
     let talks = app.conversations.iter().filter(|c| c.project.as_deref() == Some(&p.id)).count();
     let notes = app.notes.iter().filter(|n| n.projects.iter().any(|np| np == &p.id)).count();
     let mut about = vec![format!("@{}", p.id)];
+    if !p.instructions.is_empty() {
+        about.push("instructions".into());
+    }
     if p.paths.len() > 1 {
         about.push(format!("+{} tracked", p.paths.len() - 1));
     }

@@ -35,6 +35,7 @@ pub mod fleet_bridge;
 pub mod git_state;
 pub mod harness;
 mod ids;
+mod instructions;
 pub mod import;
 mod llm;
 pub mod mcp_bridge;
@@ -78,6 +79,7 @@ pub use fleet_bridge::{
     FleetTelemetryEntry, FleetToolOutcome,
 };
 pub use ids::{CallId, NoteId, SessionId, StepBudget, Timestamp, Tokens, TurnNumber};
+pub use memory::check_project_instructions;
 pub use memory::{
     AuditEntry, Cell, CustomTable, MAX_NOTE_CHARS, MAX_STATE_VALUE_CHARS, Memory, MemoryContents, MemoryError,
     MemoryScope, Note, NoteEdit, NoteHistoryEntry, Project, SnapshotInfo, SnapshotTier, SqlClass, SqlExecResult,

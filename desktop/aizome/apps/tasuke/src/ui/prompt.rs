@@ -113,7 +113,11 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                     .into()
             });
             column![
-                para("These follow from your settings, your projects and your notes, and are added by themselves."),
+                para(
+                    "These follow from your settings, your notes and the project of the conversation you came from, \
+                     and are added by themselves. Claude Code and Antigravity read the code's own instructions \
+                     without Tasuke.",
+                ),
                 panel(column_of(parts.collect()).spacing(14.0).width(Fill)),
             ]
             .spacing(8.0)

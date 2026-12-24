@@ -288,11 +288,11 @@ impl<'a> Loop<'a> {
         self.ensure_server(out);
         let n_ctx = self.client.context_size().unwrap_or(o.context_fallback);
         usage.context_window = Some(n_ctx);
-        let (project_block, memory) = context::remembered(o);
+        let remembered = context::remembered(o, n_ctx);
         // Fixed for the whole turn, so llama.cpp's prompt cache keeps hitting: a
         // note remembered now reaches the prompt from the next turn (the tool's
         // result already tells the model).
-        let mut system = context::system_prompt(o, &project_block, &memory);
+        let mut system = context::system_prompt(o, &remembered);
         let mut desktop_asked = false;
         let mut malformed = 0;
         let mut pause_continuations = 0u32;
@@ -486,7 +486,7 @@ impl<'a> Loop<'a> {
                 Err(LlmError::UnsupportedTool(tool)) if o.tools.openai.get(tool.id) == Some(true) => {
                     let updated = live.to_mut();
                     updated.tools.openai.set(tool.id, false);
-                    system = context::system_prompt(updated, &project_block, &memory);
+                    system = context::system_prompt(updated, &remembered);
                     self.client = self.client.clone().with_tools_context(
                         updated.tools.clone(),
                         updated.desktop_control,

@@ -9,7 +9,7 @@ use aizome_kit::{column, row};
 use super::memory::{about, notice, pressed, table_row, words};
 use super::{fold, note, page, para};
 use crate::app::{Msg, Note, Page, ProjectItem, StateItem, TableItem, Tasuke};
-use crate::memory::{Act, Contents, Difference, Kept, MomentState, counted};
+use crate::memory::{Act, Contents, Difference, Kept, MomentState, clip, counted};
 use crate::time::{Clock, capital};
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
@@ -188,8 +188,9 @@ fn state_row(s: &StateItem, back: bool) -> Element<Msg> {
 
 fn about_project(p: &ProjectItem) -> String {
     let folders = p.paths.iter().map(|p| p.path.clone());
+    let instructions = clip(&p.instructions, 120);
     let parts: Vec<String> =
-        [p.description.clone()].into_iter().chain(folders).filter(|w| !w.is_empty()).collect();
+        [p.description.clone(), instructions].into_iter().chain(folders).filter(|w| !w.is_empty()).collect();
     if parts.is_empty() { format!("@{}", p.id) } else { parts.join(" · ") }
 }
 

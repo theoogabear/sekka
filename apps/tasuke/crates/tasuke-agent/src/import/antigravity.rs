@@ -538,6 +538,7 @@ mod tests {
                 synced_turn: Some(TurnNumber(1)),
                 cwd: None,
                 project: None,
+                instructions: None,
                 at: Timestamp(100),
             }],
         )

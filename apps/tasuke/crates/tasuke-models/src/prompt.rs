@@ -17,6 +17,10 @@ use crate::config::Paths;
 /// model has room for.
 pub const MOST: u64 = 256 * 1024;
 
+/// The most characters of the person's instructions a project keeps. More is
+/// refused when it's saved, so what is kept is always sent whole.
+pub const MAX_PROJECT_INSTRUCTIONS_CHARS: usize = 8000;
+
 /// The role and the rules. Every statement here is about how Tasuke works
 /// or what the person wants; facts about Sekka live in the skills, which
 /// were checked against the source.

@@ -1107,6 +1107,7 @@ mod tests {
             name: "Sekka".into(),
             paths: vec![sekka.clone()],
             description: String::new(),
+            instructions: String::new(),
             created: Timestamp(1),
             updated: Timestamp(1),
         }];

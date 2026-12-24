@@ -107,6 +107,7 @@ fn cloud_accounts_in_night_and_day() {
 /// saving a project card.
 #[test]
 fn projects_page_in_night_and_day() {
+    use aizome_kit::EditorAction;
     use tasuke_window::app::{Msg, Page, PickFolderTarget};
     for (theme, theme_name) in THEMES {
         let app = Tasuke::fixture("home").expect("home fixture");
@@ -118,10 +119,14 @@ fn projects_page_in_night_and_day() {
         h.send(Msg::ProjectPickFolders(PickFolderTarget::Draft));
         h.send(Msg::ProjectDraftName("WoW Quest Pilot".into()));
         h.send(Msg::ProjectDraftDesc("Classic WoW leveling addons and sync skills".into()));
+        h.send(Msg::ProjectDraftInstructions(EditorAction::Insert("Lua 5.1 only.".into())));
         h.send(Msg::ProjectCreate);
         h.send(Msg::ProjectOpenNew);
         h.send(Msg::ProjectDraftName("Sekka Docs".into()));
         h.send(Msg::ProjectDraftDesc("Desktop guides and release notes".into()));
+        h.send(Msg::ProjectDraftInstructions(EditorAction::Insert(
+            "Write for someone new to Linux.\nLeave the screenshots at their own size.".into(),
+        )));
         assert_golden(&mut h, w, format!("tests/snapshots/projects-cards-{theme_name}.png"), 1.0);
     }
 }
@@ -352,6 +357,7 @@ fn project_picker_in_night_and_day() {
                     git_pr: None,
                 }],
                 description: format!("{name} workspace"),
+                instructions: String::new(),
                 last_used: now - age_ms,
             });
         }
@@ -1221,6 +1227,7 @@ fn project_first_page_in_night_and_day() {
             name: "Sekka".into(),
             paths: Vec::new(),
             description: String::new(),
+            instructions: String::new(),
             last_used,
         }];
         let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);

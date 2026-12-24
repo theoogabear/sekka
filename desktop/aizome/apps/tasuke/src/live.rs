@@ -2578,11 +2578,16 @@ pub fn generate_title(t: &Tasuke, id: ConvId, force: bool, cx: &mut Cx<Msg>) -> 
 }
 
 /// The system prompt as it's kept, and what's added to it in a new
-/// conversation with `tools`. Off the window's thread: it reads the skills
-/// and the memory.
-pub fn read_prompt(paths: &Paths, tools: tasuke_models::ToolsConfig) -> crate::prompt::PromptRead {
+/// conversation with `tools`, in `project` if there's one. Off the window's
+/// thread: it reads the skills, the memory and the project's folder.
+pub fn read_prompt(
+    paths: &Paths,
+    tools: tasuke_models::ToolsConfig,
+    project: Option<String>,
+) -> crate::prompt::PromptRead {
     let mut options = agent::Options::from_config();
     options.tools = tools;
+    options.project = project;
     let added = agent::added_to_prompt(&options).into_iter().map(|p| (p.about.to_owned(), p.words)).collect();
     crate::prompt::PromptRead { own: tasuke_models::prompt::own(paths).map_err(|e| e.to_string()), added }
 }
@@ -2640,6 +2645,7 @@ fn project(p: &agent::Project, look: bool) -> ProjectItem {
             })
             .collect(),
         description: p.description.clone(),
+        instructions: p.instructions.clone(),
         last_used: millis(p.updated),
     }
 }
@@ -2834,7 +2840,10 @@ pub fn save_project(
     name: &str,
     paths: &[String],
     description: &str,
+    instructions: &str,
 ) -> Result<String, String> {
+    // Before there's a project without them.
+    agent::check_project_instructions(instructions).map_err(|e| e.to_string())?;
     let mut m = agent::Memory::load(&env.data).map_err(|e| e.to_string())?;
     let path_bufs: Vec<std::path::PathBuf> = paths.iter().map(|s| agent::projects::expand_project_path(s)).collect();
     let proj = if id.trim().is_empty() {
@@ -2842,6 +2851,7 @@ pub fn save_project(
     } else {
         m.upsert_project(id, name, &path_bufs, description)
     }
+    .and_then(|p| m.set_project_instructions(&p.id, instructions))
     .map_err(|e| e.to_string())?;
     Ok(proj.id)
 }
@@ -4005,9 +4015,13 @@ pub fn put_project_back(
     name: &str,
     paths: &[String],
     description: &str,
+    instructions: &str,
 ) -> Result<(), String> {
     let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
-    with_memory(&env.data, |m| m.upsert_project(id, name, &paths, description).map(|_| ()))
+    with_memory(&env.data, |m| {
+        let p = m.upsert_project(id, name, &paths, description)?;
+        m.set_project_instructions(&p.id, instructions).map(|_| ())
+    })
 }
 
 pub fn save_snapshot(env: &Env) -> Result<String, String> {
@@ -4904,6 +4918,7 @@ mod tests {
                 name: "Sekka OS".into(),
                 paths: Vec::new(),
                 description: String::new(),
+                instructions: String::new(),
                 last_used: 100,
             },
             ProjectItem {
@@ -4911,6 +4926,7 @@ mod tests {
                 name: "Other".into(),
                 paths: Vec::new(),
                 description: String::new(),
+                instructions: String::new(),
                 last_used: 200,
             },
         ];

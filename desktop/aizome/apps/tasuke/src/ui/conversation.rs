@@ -1454,6 +1454,7 @@ mod tests {
             name: "Sekka OS".into(),
             paths: Vec::new(),
             description: String::new(),
+            instructions: String::new(),
             last_used: now,
         });
         let Page::Conversation(id) = app.page else { panic!("expected conversation") };

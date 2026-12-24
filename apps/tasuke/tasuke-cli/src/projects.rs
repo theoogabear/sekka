@@ -5,17 +5,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use tasuke_agent::projects::{expand_project_path, inspect_git_branch};
-use tasuke_agent::{DataDir, Memory, Session, SessionId};
+use tasuke_agent::{DataDir, Memory, Session, SessionId, check_project_instructions};
 use tasuke_daemon::DaemonClient;
 
 const USAGE: &str = "\
 usage: tasuke project SUBCOMMAND [options]
 
   [list] [--json]                         list all projects and attached repository paths
-  add NAME [PATH...] [--id SLUG] [--path PATH]... [--description TEXT] [--update]
+  add NAME [PATH...] [--id SLUG] [--path PATH]... [--description TEXT] [--instructions TEXT] [--update]
                                           create a new project (fails if slug exists unless --update)
-  set ID [--name NAME] [--description TEXT] [--path PATH]...
+  set ID [--name NAME] [--description TEXT] [--instructions TEXT] [--path PATH]...
                                           update an existing project (omitted fields stay unchanged)
+                                          instructions are followed in every conversation of the project;
+                                          --instructions-file FILE reads them, an empty --instructions clears them
   add-path ID PATH                        add a repository/directory path to a project
   remove-path ID PATH                     remove a path from a project
   remove ID                               delete a project (orphaned notes promote to global)
@@ -107,6 +109,9 @@ fn cmd_list(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
     for p in projects {
         let desc = if p.description.is_empty() { String::new() } else { format!(" — {}", p.description) };
         println!("  @{} ({}){desc}", p.id, p.name);
+        if !p.instructions.is_empty() {
+            println!("    instructions: {} characters", p.instructions.chars().count());
+        }
         if p.paths.is_empty() {
             println!("    (no workspace paths)");
         } else {
@@ -124,6 +129,7 @@ fn cmd_add(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
     let mut id = String::new();
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
+    let mut instructions: Option<String> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut paths_explicit = false;
     let mut allow_update = false;
@@ -139,6 +145,13 @@ fn cmd_add(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
             }
             "--description" | "-d" => {
                 description = Some(it.next().ok_or_else(|| usage_err("--description needs text"))?.clone());
+            }
+            "--instructions" => {
+                instructions = Some(it.next().ok_or_else(|| usage_err("--instructions needs text"))?.clone());
+            }
+            "--instructions-file" => {
+                let file = it.next().ok_or_else(|| usage_err("--instructions-file needs a file"))?;
+                instructions = Some(std::fs::read_to_string(file).map_err(|e| fail_err(format!("{file}: {e}")))?);
             }
             "--update" => allow_update = true,
             other if other.starts_with('-') => return Err(usage_err(format!("unknown option {other:?}"))),
@@ -158,6 +171,7 @@ fn cmd_add(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
     if id.is_empty() && name_str.is_empty() {
         return Err(usage_err("add needs a project name or --id"));
     }
+    check_project_instructions(instructions.as_deref().unwrap_or("")).map_err(fail_err)?;
     let mut mem = Memory::load(dir).map_err(fail_err)?;
     let slug = tasuke_agent::projects::normalize_project_id(if id.trim().is_empty() { name_str } else { &id });
     let proj = if allow_update && mem.project(&slug).is_some() {
@@ -172,16 +186,20 @@ fn cmd_add(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
         mem.create_project(&id, name_str, &paths, description.as_deref().unwrap_or(""))
             .map_err(fail_err)?
     };
+    if let Some(words) = &instructions {
+        mem.set_project_instructions(&proj.id, words).map_err(fail_err)?;
+    }
     println!("Saved project @{} ({}) with {} path(s).", proj.id, proj.name, proj.paths.len());
     Ok(())
 }
 
 fn cmd_set(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
     let Some((id, rest)) = args.split_first() else {
-        return Err(usage_err("set needs: ID [--name NAME] [--description TEXT] [--path PATH]..."));
+        return Err(usage_err("set needs: ID [--name NAME] [--description TEXT] [--instructions TEXT] [--path PATH]..."));
     };
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
+    let mut instructions: Option<String> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut paths_explicit = false;
     let mut it = rest.iter();
@@ -195,16 +213,27 @@ fn cmd_set(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
                 paths_explicit = true;
                 paths.push(expand_project_path(it.next().ok_or_else(|| usage_err("--path needs a directory"))?));
             }
+            "--instructions" => {
+                instructions = Some(it.next().ok_or_else(|| usage_err("--instructions needs text"))?.clone());
+            }
+            "--instructions-file" => {
+                let file = it.next().ok_or_else(|| usage_err("--instructions-file needs a file"))?;
+                instructions = Some(std::fs::read_to_string(file).map_err(|e| fail_err(format!("{file}: {e}")))?);
+            }
             other => return Err(usage_err(format!("unknown option {other:?}"))),
         }
     }
-    if name.is_none() && description.is_none() && !paths_explicit {
-        return Err(usage_err("set needs at least one of --name, --description, or --path"));
+    if name.is_none() && description.is_none() && instructions.is_none() && !paths_explicit {
+        return Err(usage_err("set needs at least one of --name, --description, --instructions, or --path"));
     }
+    check_project_instructions(instructions.as_deref().unwrap_or("")).map_err(fail_err)?;
     let mut mem = Memory::load(dir).map_err(fail_err)?;
     let proj = mem
         .update_project(id, name.as_deref(), paths_explicit.then_some(paths.as_slice()), description.as_deref())
         .map_err(fail_err)?;
+    if let Some(words) = &instructions {
+        mem.set_project_instructions(&proj.id, words).map_err(fail_err)?;
+    }
     println!("Updated project @{} ({}) with {} path(s).", proj.id, proj.name, proj.paths.len());
     Ok(())
 }

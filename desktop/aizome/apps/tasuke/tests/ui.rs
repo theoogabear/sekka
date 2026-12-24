@@ -436,6 +436,21 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     h.send(Msg::ProjectEdit("wow-quest-pilot".into()));
     assert!(h.program().project_editor_open);
     assert_eq!(h.program().project_editing_id.as_deref(), Some("wow-quest-pilot"));
+    // Its instructions keep their lines, and are there to edit again.
+    let write = |words: &str| Msg::ProjectDraftInstructions(aizome_kit::EditorAction::Insert(words.into()));
+    h.send(write("Lua 5.1 only.\nNo libraries.\n"));
+    h.send(Msg::ProjectCreate);
+    assert_eq!(h.program().projects[0].instructions, "Lua 5.1 only.\nNo libraries.");
+    h.send(Msg::ProjectOpenNew);
+    assert_eq!(h.program().project_draft_instructions.text(), "");
+    h.send(Msg::ProjectEdit("wow-quest-pilot".into()));
+    assert_eq!(h.program().project_draft_instructions.text(), "Lua 5.1 only.\nNo libraries.");
+    // Too long to be sent whole: said so, and nothing is saved or lost.
+    h.send(write(&"x".repeat(8000)));
+    assert!(h.texts(w).iter().any(|t| t.ends_with("Cut them to 8000 or fewer to save.")), "{:?}", h.texts(w));
+    h.send(Msg::ProjectCreate);
+    assert!(h.program().project_editor_open);
+    assert_eq!(h.program().projects[0].instructions, "Lua 5.1 only.\nNo libraries.");
     h.send(Msg::ProjectCancelEdit);
     assert!(!h.program().project_editor_open);
 
@@ -539,6 +554,7 @@ fn project_selector_scales_with_mru_order_and_live_filtering() {
                 git_pr: None,
             }],
             description: format!("{name} workspace"),
+            instructions: String::new(),
             last_used: now - hours_ago * 3_600_000,
         });
     }
@@ -874,6 +890,7 @@ fn round1_review_safety_and_ux_invariants() {
         name: "Older".into(),
         paths: Vec::new(),
         description: String::new(),
+        instructions: String::new(),
         last_used: 100,
     });
     vh.program_mut().projects.push(tasuke_window::app::ProjectItem {
@@ -881,6 +898,7 @@ fn round1_review_safety_and_ux_invariants() {
         name: "Newer".into(),
         paths: Vec::new(),
         description: String::new(),
+        instructions: String::new(),
         last_used: 200,
     });
     vh.send(Msg::ProjectPickerOpen(ProjectPickerTarget::MemoryFilter));
@@ -918,6 +936,7 @@ fn round2_review_daemon_disconnect_picker_memory_and_voice_invariants() {
         name: "Alpha API".into(),
         paths: Vec::new(),
         description: String::new(),
+        instructions: String::new(),
         last_used: 300,
     });
     h.send(Msg::Show(Page::Memory));
@@ -1124,6 +1143,7 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
             git_pr: None,
         }],
         description: "Alpha service".into(),
+        instructions: String::new(),
         last_used: now - 7_200_000,
     });
     app.projects.push(ProjectItem {
@@ -1137,6 +1157,7 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
             git_pr: None,
         }],
         description: "Beta service".into(),
+        instructions: String::new(),
         last_used: now - 3_600_000,
     });
     // Attach an existing sidebar conversation to beta-svc so we can test opening/interacting with it.
@@ -1229,6 +1250,7 @@ fn worktree_toggle_first_send_and_handoff_popover_record_restart_notices() {
             },
         ],
         description: "Sekka OS".into(),
+        instructions: String::new(),
         last_used: now,
     });
     let mut h = Harness::with(app, Appearance::default(), false);
@@ -1375,6 +1397,7 @@ fn switching_projects_is_one_key_and_return() {
             name: id.into(),
             paths: Vec::new(),
             description: String::new(),
+            instructions: String::new(),
             last_used: at,
         });
     }
@@ -1501,6 +1524,7 @@ fn what_a_backup_has_opens_where_it_is_now() {
         name: name.into(),
         paths: Vec::new(),
         description: "Classic WoW leveling addons".into(),
+        instructions: String::new(),
         last_used: 0,
     }];
     (app.notes, app.states, app.tables) = Default::default();
@@ -2852,6 +2876,7 @@ fn sidebar_thread_cards_show_their_project_name() {
             git_pr: None,
         }],
         description: String::new(),
+        instructions: String::new(),
         last_used: now - 120_000,
     });
     let idle_os = app
@@ -4121,6 +4146,7 @@ fn empty_session_home_reflects_active_project() {
                 git_pr: None,
             }],
             description: String::new(),
+            instructions: String::new(),
             last_used: now,
         },
         ProjectItem {
@@ -4134,6 +4160,7 @@ fn empty_session_home_reflects_active_project() {
                 git_pr: None,
             }],
             description: String::new(),
+            instructions: String::new(),
             last_used: now - 60_000,
         },
     ];
@@ -4333,6 +4360,7 @@ fn sidebar_project_filter_chips_surface_imported_projects_and_filter_threads() {
                 git_pr: None,
             }],
             description: String::new(),
+            instructions: String::new(),
             last_used: now - hours_ago * 3_600_000,
         });
     }
