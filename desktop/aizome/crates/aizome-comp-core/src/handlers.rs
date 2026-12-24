@@ -8,6 +8,11 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::desktop::PopupKind;
 use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::{
+    zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
+    zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+};
 use smithay::reexports::wayland_protocols_misc::zwp_input_method_v2::server::{
     zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
     zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
@@ -16,6 +21,8 @@ use smithay::reexports::wayland_protocols_misc::zwp_input_method_v2::server::{
 };
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::protocol::wl_data_device::{self, WlDataDevice};
+use smithay::reexports::wayland_server::protocol::wl_data_device_manager::WlDataDeviceManager;
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle};
@@ -36,10 +43,11 @@ use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::{PointerConstraintsHandler, with_pointer_constraint};
 use smithay::wayland::security_context::{SecurityContext, SecurityContextHandler, SecurityContextListenerSource};
 use smithay::wayland::selection::data_device::{
-    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, set_data_device_focus,
+    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, DataDeviceUserData, DataSourceUserData,
+    ServerDndGrabHandler, set_data_device_focus,
 };
 use smithay::wayland::selection::primary_selection::{
-    PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
+    PrimaryDeviceUserData, PrimarySelectionHandler, PrimarySelectionState, PrimarySourceUserData, set_primary_focus,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 use smithay::wayland::shell::xdg::ToplevelSurface;
@@ -141,6 +149,88 @@ impl ServerDndGrabHandler for State {}
 impl PrimarySelectionHandler for State {
     fn primary_selection_state(&self) -> &PrimarySelectionState {
         &self.az.primary_selection
+    }
+}
+
+impl State {
+    /// Whether a client may set the selections through this device of its:
+    /// smithay's own rule, that it has the keyboard.
+    fn may_copy(&self, device: &impl Resource) -> bool {
+        self.az.seat.get_keyboard().is_some_and(|k| k.client_of_object_has_focus(&device.id()))
+    }
+}
+
+/// A clipboard device's requests go to smithay, but for a copy by an app
+/// without the keyboard, which smithay refuses and says nothing about: its
+/// source is cancelled too. An app's copy can come that late when it was
+/// slow (an image to fetch and encode) and the screenshot picker or another
+/// window took the keys meanwhile. Chromium and Electron believe they own
+/// the clipboard until told otherwise, and so pasted that copy over every
+/// screenshot taken since.
+impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
+    fn request(
+        state: &mut State,
+        client: &Client,
+        resource: &WlDataDevice,
+        request: wl_data_device::Request,
+        data: &DataDeviceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        if let wl_data_device::Request::SetSelection { source, .. } = &request
+            && !state.may_copy(resource)
+        {
+            tracing::debug!(client = ?client.id(), "refused a copy: the app hasn't the keyboard");
+            if let Some(source) = source {
+                source.cancelled();
+            }
+            return;
+        }
+        <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, State>>::request(
+            state, client, resource, request, data, dh, data_init,
+        )
+    }
+
+    fn destroyed(state: &mut State, client: ClientId, resource: &WlDataDevice, data: &DataDeviceUserData) {
+        <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, State>>::destroyed(state, client, resource, data)
+    }
+}
+
+/// As the clipboard's, for the primary selection (what a middle click
+/// pastes).
+impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for State {
+    fn request(
+        state: &mut State,
+        client: &Client,
+        resource: &ZwpPrimarySelectionDeviceV1,
+        request: zwp_primary_selection_device_v1::Request,
+        data: &PrimaryDeviceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        if let zwp_primary_selection_device_v1::Request::SetSelection { source, .. } = &request
+            && !state.may_copy(resource)
+        {
+            tracing::debug!(client = ?client.id(), "refused a selection: the app hasn't the keyboard");
+            if let Some(source) = source {
+                source.cancelled();
+            }
+            return;
+        }
+        <PrimarySelectionState as Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData, State>>::request(
+            state, client, resource, request, data, dh, data_init,
+        )
+    }
+
+    fn destroyed(
+        state: &mut State,
+        client: ClientId,
+        resource: &ZwpPrimarySelectionDeviceV1,
+        data: &PrimaryDeviceUserData,
+    ) {
+        <PrimarySelectionState as Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData, State>>::destroyed(
+            state, client, resource, data,
+        )
     }
 }
 
@@ -416,8 +506,21 @@ impl crate::state::Aizome {
 
 smithay::delegate_seat!(State);
 smithay::delegate_tablet_manager!(State);
-smithay::delegate_data_device!(State);
-smithay::delegate_primary_selection!(State);
+// smithay::delegate_data_device! and delegate_primary_selection! but for
+// wl_data_device and zwp_primary_selection_device_v1, which State
+// dispatches itself (above).
+smithay::reexports::wayland_server::delegate_global_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
+smithay::reexports::wayland_server::delegate_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
+smithay::reexports::wayland_server::delegate_dispatch!(State: [WlDataSource: DataSourceUserData] => DataDeviceState);
+smithay::reexports::wayland_server::delegate_global_dispatch!(State: [
+    ZwpPrimarySelectionDeviceManagerV1: smithay::wayland::selection::primary_selection::PrimaryDeviceManagerGlobalData
+] => PrimarySelectionState);
+smithay::reexports::wayland_server::delegate_dispatch!(State: [
+    ZwpPrimarySelectionDeviceManagerV1: ()
+] => PrimarySelectionState);
+smithay::reexports::wayland_server::delegate_dispatch!(State: [
+    ZwpPrimarySelectionSourceV1: PrimarySourceUserData
+] => PrimarySelectionState);
 smithay::delegate_data_control!(State);
 smithay::delegate_ext_data_control!(State);
 smithay::delegate_shm!(State);
