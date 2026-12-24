@@ -11,7 +11,7 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +25,22 @@ const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const WAKE_COOLDOWN: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 
+/// Counts one piece of work for as long as it lives, however it ends.
+pub(crate) struct BusyGuard(Arc<AtomicUsize>);
+
+impl BusyGuard {
+    pub(crate) fn new(count: &Arc<AtomicUsize>) -> BusyGuard {
+        count.fetch_add(1, Ordering::SeqCst);
+        BusyGuard(count.clone())
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Runtime settings for the reverse proxy listener.
 #[derive(Clone, Debug)]
 pub struct ProxyConfig {
@@ -32,6 +48,8 @@ pub struct ProxyConfig {
     pub upstream: SocketAddr,
     pub auto_wake_unit: bool,
     pub last_wake: Arc<Mutex<Option<Instant>>>,
+    /// Requests being answered, so a restart can wait for them.
+    pub(crate) busy: Arc<AtomicUsize>,
 }
 
 impl ProxyConfig {
@@ -41,6 +59,7 @@ impl ProxyConfig {
             upstream,
             auto_wake_unit,
             last_wake: Arc::new(Mutex::new(None)),
+            busy: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -62,6 +81,7 @@ pub fn accept_loop(
                     accepted = true;
                     let (gate, cfg) = (gate.clone(), cfg.clone());
                     let _ = thread::Builder::new().name("tasuke-model-proxy-conn".into()).spawn(move || {
+                        let _busy = BusyGuard::new(&cfg.busy);
                         handle_client(stream, addr, gate, cfg);
                     });
                 }

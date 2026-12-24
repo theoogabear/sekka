@@ -278,6 +278,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
     },
+    /// Restart onto the installed version once nothing is running, so an update
+    /// never cuts off a conversation. Only a daemon systemd started can.
+    RestartWhenIdle,
     Shutdown,
 }
 
@@ -435,6 +438,9 @@ pub struct DaemonStatus {
     /// Reachable URLs for the embedded mobile/web gateway.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub web_urls: Vec<String>,
+    /// An update is waiting for running work to end before this daemon restarts.
+    #[serde(default)]
+    pub restart_pending: bool,
 }
 
 /// One selectable model (local or cloud) advertised by a daemon.
@@ -725,6 +731,7 @@ mod tests {
             thin_client_turns: true,
             web_port: Some(8740),
             web_urls: vec!["http://100.64.0.1:8740".into()],
+            restart_pending: false,
         };
         let raw_st = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<DaemonStatus>(&raw_st).unwrap(), status);

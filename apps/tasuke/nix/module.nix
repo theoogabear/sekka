@@ -126,8 +126,17 @@ in
         "tasuke-llm.service"
       ];
       path = [ "/run/current-system/sw" ];
+      # Conversations run inside this service, and one may be running the very
+      # switch that changes it: a restart would cut it off.
+      reloadIfChanged = true;
       serviceConfig = {
         ExecStart = "${lib.getExe' cfg.package "tasuke-daemon"}";
+        # The daemon asks to be restarted once nothing is running. A daemon too
+        # old to know how keeps running, and the switch still succeeds.
+        ExecReload = "-${lib.getExe cfg.package} daemon restart --when-idle";
+        # RESTART_EXIT_CODE in crates/tasuke-daemon/src/server.rs.
+        RestartForceExitStatus = 75;
+        SuccessExitStatus = 75;
         Restart = "on-failure";
         RestartSec = 2;
         Nice = 5;

@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -29,6 +29,7 @@ use crate::protocol::{
     RemoteModelOption, RemoteProviderModels, RemoteToolResult, Request, Response, ResponseData, SessionSummary,
     TranscriptEntry, TurnOverrides, TurnSource, WireRequest,
 };
+use crate::model_proxy::BusyGuard;
 use crate::remote::{self, Gate, Origin, RemoteListen, RemoteSettings};
 use crate::stream::Stream;
 use crate::tts::{SentenceChunker, SpeechPlayer};
@@ -87,6 +88,13 @@ struct ActiveTurn {
     bypass: bool,
 }
 
+/// How the daemon exits to be started again on the installed version
+/// (`RestartForceExitStatus` in `nix/module.nix`).
+pub const RESTART_EXIT_CODE: i32 = 75;
+/// How long nothing must have run before a waiting restart happens: long
+/// enough for a window to send the next message it has queued.
+const RESTART_IDLE_GRACE: Duration = Duration::from_secs(3);
+
 const PENDING_TOOL_TTL: Duration = Duration::from_secs(300);
 const MAX_PENDING_TOOLS: usize = 64;
 
@@ -143,6 +151,11 @@ struct Inner {
     vision: Arc<VisionBuffer>,
     speech: OnceLock<Arc<SpeechPlayer>>,
     shutdown: Arc<AtomicBool>,
+    /// Whether something starts this daemon again after [`RESTART_EXIT_CODE`].
+    restartable: AtomicBool,
+    restart_pending: AtomicBool,
+    /// Tool calls, uploads and shared-model answers under way: work that isn't a turn.
+    busy: Arc<AtomicUsize>,
     next_turn_id: AtomicU64,
     next_voice_token: AtomicU64,
     voice_turn_seq: AtomicU64,
@@ -420,6 +433,16 @@ impl Inner {
         });
     }
 
+    /// Whether a restart now would cut nothing off.
+    fn is_idle(&self, st: &mut DaemonState) -> bool {
+        prune_pending_tools(&mut st.pending_tools, Instant::now());
+        st.active_turns.is_empty()
+            && st.active_voice_capture.is_none()
+            && st.pending_tools.is_empty()
+            && self.busy.load(Ordering::SeqCst) == 0
+            && !self.speech().is_some_and(|p| p.is_speaking())
+    }
+
     fn cancel_all(&self) {
         let controls: Vec<TurnControl> = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -631,6 +654,9 @@ impl DaemonHandle {
             vision: Arc::new(VisionBuffer::new()),
             speech: OnceLock::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
+            restartable: AtomicBool::new(false),
+            restart_pending: AtomicBool::new(false),
+            busy: Arc::new(AtomicUsize::new(0)),
             next_turn_id: AtomicU64::new(0),
             next_voice_token: AtomicU64::new(0),
             voice_turn_seq: AtomicU64::new(0),
@@ -753,6 +779,44 @@ impl DaemonHandle {
             title: title.into(),
             body: body.into(),
         });
+    }
+
+    /// Let clients ask for [`Request::RestartWhenIdle`]: only when something
+    /// starts this daemon again after [`RESTART_EXIT_CODE`].
+    pub fn allow_restart(&self) {
+        self.inner.restartable.store(true, Ordering::SeqCst);
+    }
+
+    /// Serve until `stop` says so, a client shuts the daemon down, or a restart
+    /// asked for finds it idle. `true` means restart.
+    pub fn serve(self, stop: impl Fn() -> bool) -> bool {
+        self.serve_with_grace(stop, RESTART_IDLE_GRACE)
+    }
+
+    fn serve_with_grace(self, stop: impl Fn() -> bool, grace: Duration) -> bool {
+        let mut idle_since = None;
+        let mut restart = false;
+        while self.is_running() && !stop() {
+            if self.inner.restart_pending.load(Ordering::SeqCst) {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if self.inner.is_idle(&mut st) {
+                    if idle_since.get_or_insert_with(Instant::now).elapsed() >= grace {
+                        // Under the lock turns start under, so none can slip in.
+                        self.inner.shutdown.store(true, Ordering::SeqCst);
+                        restart = true;
+                        log::info!("tasuke-daemon is idle; restarting onto the installed version");
+                    }
+                } else {
+                    idle_since = None;
+                }
+            }
+            if !restart {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        self.stop();
+        self.join();
+        restart
     }
 
     pub fn is_running(&self) -> bool {
@@ -1078,7 +1142,8 @@ fn start_model_proxy(
         log::info!("tasuke-daemon sharing local models on the tailnet at {a} (upstream {upstream})");
     }
     *inner.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()) = bound_addrs;
-    let proxy_cfg = crate::model_proxy::ProxyConfig::new(inner.config.paths.clone(), upstream, auto_wake);
+    let mut proxy_cfg = crate::model_proxy::ProxyConfig::new(inner.config.paths.clone(), upstream, auto_wake);
+    proxy_cfg.busy = inner.busy.clone();
     let gate = gate.clone();
     let shutdown = inner.shutdown.clone();
     thread::Builder::new()
@@ -1225,6 +1290,14 @@ fn hostname() -> Option<String> {
 }
 
 fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
+    let _busy = matches!(
+        req,
+        Request::StartTurn { .. }
+            | Request::RunTool { .. }
+            | Request::ApproveTool { .. }
+            | Request::UploadAttachment { .. }
+    )
+    .then(|| BusyGuard::new(&inner.busy));
     match req {
         Request::Ping => Response::ok(ResponseData::Pong { pid: std::process::id(), version: PROTOCOL_VERSION }),
         Request::Status => {
@@ -1291,6 +1364,7 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                 thin_client_turns: true,
                 web_port,
                 web_urls,
+                restart_pending: inner.restart_pending.load(Ordering::SeqCst),
             }))
         }
         Request::ListSessions => match Session::list(&inner.config.data_dir) {
@@ -1783,6 +1857,15 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                 Response::err(format!("no paired device {device_id:?}"))
             }
         }
+        Request::RestartWhenIdle => {
+            if !inner.restartable.load(Ordering::SeqCst) {
+                return Response::err("systemd didn't start this daemon, so nothing would start it again");
+            }
+            if !inner.restart_pending.swap(true, Ordering::SeqCst) {
+                log::info!("tasuke-daemon will restart once nothing is running");
+            }
+            Response::ok(ResponseData::Accepted)
+        }
         Request::Shutdown => {
             inner.shutdown.store(true, Ordering::SeqCst);
             if let Some(m) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
@@ -2215,6 +2298,9 @@ fn start_turn_inner(
     let turn_id = inner.next_turn_id.fetch_add(1, Ordering::SeqCst) + 1;
     {
         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.shutdown.load(Ordering::SeqCst) {
+            return Err("Tasuke is restarting. Try again in a moment.".into());
+        }
         if st.active_turns.contains_key(&sid) {
             return Err(format!("a turn is already running on session {sid}"));
         }
@@ -3006,6 +3092,116 @@ mod tests {
 
         daemon.stop();
         daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn restart_test_daemon(tag: &str, opts: Option<Options>) -> (PathBuf, DaemonHandle) {
+        let root = temp_root(tag);
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: opts,
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: None,
+        })
+        .unwrap();
+        (root, daemon)
+    }
+
+    #[test]
+    fn a_waiting_restart_lets_the_running_turn_finish() {
+        // A model that answers only once told to.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let released = released.clone();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let (mut first, mut len) = (String::new(), 0usize);
+                    let _ = reader.read_line(&mut first);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let _ = reader.read_exact(&mut vec![0u8; len]);
+                    let body = if first.starts_with("POST") {
+                        let _ = released.lock().unwrap().recv();
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"All of it.\"},\"finish_reason\":null}]}\n\n\
+                         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                         data: [DONE]\n\n"
+                    } else {
+                        "{}"
+                    };
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                            .as_bytes(),
+                    );
+                });
+            }
+        });
+        let (root, daemon) = restart_test_daemon("restart-turn", Some(Options::new(format!("http://{addr}/v1"), "test-model")));
+        let data = DataDir::new(root.join("data"));
+        let client = daemon.client();
+        daemon.allow_restart();
+        let serving = thread::spawn(move || daemon.serve_with_grace(|| false, Duration::from_millis(300)));
+
+        let (sid, _) = client.start_turn(None, "Say it all.", TurnSource::Chat, TurnOverrides::default(), None).unwrap();
+        client.restart_when_idle().unwrap();
+        thread::sleep(Duration::from_millis(1200));
+        assert!(!serving.is_finished(), "the restart cut off a running turn");
+        let status = client.status().unwrap();
+        assert!(status.restart_pending);
+        assert_eq!(status.active_turns, 1);
+
+        release.send(()).unwrap();
+        let _ = release.send(());
+        assert!(serving.join().unwrap(), "an idle daemon restarts");
+        let said = format!("{:?}", Session::load(&data, &sid).unwrap().transcript().unwrap());
+        assert!(said.contains("All of it."), "{said}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_waiting_restart_lets_other_work_finish() {
+        let (root, daemon) = restart_test_daemon("restart-busy", None);
+        let client = daemon.client();
+        // Nothing would start this one again, so it must refuse.
+        assert!(client.restart_when_idle().is_err());
+        assert!(!client.status().unwrap().restart_pending);
+
+        daemon.allow_restart();
+        // As a tool call from another machine, or a shared model's answer, holds it.
+        let work = BusyGuard::new(&daemon.inner.busy);
+        client.restart_when_idle().unwrap();
+        let serving = thread::spawn(move || daemon.serve_with_grace(|| false, Duration::from_millis(100)));
+        thread::sleep(Duration::from_millis(600));
+        assert!(!serving.is_finished(), "the restart cut off work under way");
+        drop(work);
+        assert!(serving.join().unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_daemon_told_to_stop_does_not_ask_to_be_restarted() {
+        let (root, daemon) = restart_test_daemon("restart-stop", None);
+        daemon.allow_restart();
+        daemon.client().restart_when_idle().unwrap();
+        assert!(!daemon.serve(|| true));
         let _ = fs::remove_dir_all(root);
     }
 

@@ -63,7 +63,8 @@ usage: tasuke daemon SUBCOMMAND [options]
 
   start                                   start Tasuke's background service (prefers systemd unit)
   stop [--socket PATH]                    stop the background service
-  restart                                 restart Tasuke's background service
+  restart [--when-idle] [--socket PATH]   restart it now, cutting off running conversations,
+                                          or once nothing is running
   run [--socket PATH] [--data-dir PATH]   run the daemon in the foreground
   status [--socket PATH] [--json]         show daemon status, sessions and latest vision frame
   watch [--socket PATH] [--session ID]    stream live daemon events as JSON lines";
@@ -603,11 +604,27 @@ fn cmd_daemon_start(args: &[String]) -> Result<(), CliErr> {
 }
 
 fn cmd_daemon_restart(args: &[String]) -> Result<(), CliErr> {
-    if let Some(other) = args.first() {
-        return Err(usage(format!("unknown option {other:?}")));
+    let mut when_idle = false;
+    let mut socket = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--when-idle" => when_idle = true,
+            "--socket" => socket = Some(PathBuf::from(it.next().ok_or_else(|| usage("--socket needs a path"))?)),
+            other => return Err(usage(format!("unknown option {other:?}"))),
+        }
     }
-    let msg = restart_daemon_service().map_err(failed)?;
-    println!("{msg}");
+    if !when_idle {
+        if socket.is_some() {
+            return Err(usage("--socket needs --when-idle"));
+        }
+        let msg = restart_daemon_service().map_err(failed)?;
+        println!("{msg}");
+        return Ok(());
+    }
+    let socket = socket.unwrap_or_else(default_socket_path);
+    DaemonClient::new(&socket).restart_when_idle().map_err(|e| daemon_err(&socket, e))?;
+    println!("Tasuke's background service will restart once nothing is running.");
     Ok(())
 }
 
@@ -656,6 +673,9 @@ fn cmd_daemon_status(args: &[String]) -> Result<(), CliErr> {
     println!("Running (pid {}, protocol v{})", st.pid, st.version);
     println!("Socket:       {}", st.socket);
     println!("Active turns: {} · subscribers: {}", st.active_turns, st.subscribers);
+    if st.restart_pending {
+        println!("Update:       restarts once nothing is running");
+    }
     let tts = st.tts_backend.as_deref().map(TtsBackend::label_for_str).unwrap_or_else(|| "unknown".into());
     let wake = if st.wake_active { " · wake listener active" } else { "" };
     println!("Voice:        {} (trigger: {}{wake} · TTS: {tts})", st.voice_state.label(), st.voice_trigger.label());

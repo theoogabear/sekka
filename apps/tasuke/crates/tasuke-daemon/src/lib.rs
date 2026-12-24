@@ -37,7 +37,7 @@ pub use protocol::{
     RemoteModelOption, RemoteProviderModels, RemoteToolResult, Request, Response, ResponseData, SessionSummary,
     TranscriptEntry, TtsEngineStatus, TurnOverrides, TurnSource, WebDeviceSummary,
 };
-pub use server::{DaemonConfig, DaemonHandle, default_socket_path};
+pub use server::{DaemonConfig, DaemonHandle, RESTART_EXIT_CODE, default_socket_path};
 pub use tts::{
     CHATTERBOX_VOICES, DEFAULT_OPENAI_SPEECH_BASE_URL, OPENAI_VOICES, PHONON_VOICES, QWEN3_VOICES, SentenceChunker,
     SpeechPlayer, TtsBackend, TtsConfig, check_backend_ready, effective_backend, engine_statuses,

@@ -3594,6 +3594,19 @@ templates that require alternating roles. The model server explicitly fixes
 its prefill batches, disables the separate host prompt cache and bounds partial
 context checkpoints; the fit accounts for those checkpoints on shared memory.
 
+### Updating Tasuke while it works
+
+Conversations run inside `tasuke-agent.service`, so restarting it cuts them
+off, including one that is itself running `nixos-rebuild switch`. The unit
+therefore sets `reloadIfChanged`: a switch runs `tasuke daemon restart
+--when-idle` instead. The daemon keeps working, new turns included, until no
+turn, tool call from another machine, shared-model answer, voice capture or
+speech has been under way for three seconds, then exits with status 75 and
+systemd starts the installed version. `tasuke daemon status` says when a
+restart is waiting. `systemctl --user restart tasuke-agent` and plain `tasuke
+daemon restart` still restart at once. A daemon from before this existed can't
+wait: it keeps running after the switch until it is restarted by hand.
+
 ### Reaching Tasuke on your other machines
 
 `tasuke-daemon` serves its newline-delimited JSON protocol on the user's

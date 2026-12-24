@@ -13,6 +13,8 @@
 #   and one Tasuke refuses, then an answer. As alice, run_as_root goes
 #   through pkexec (a polkit rule stands in for her password); as root it
 #   runs the helper directly, as in the evaluation VM.
+# - Reloading tasuke-agent.service, as a system switch does when it changed,
+#   has the idle daemon restart itself.
 # - The opt-in weekly checkup is a user timer at the lowest priority.
 {
   pkgs,
@@ -119,6 +121,27 @@ pkgs.testers.runNixOSTest {
         machine.succeed("su - alice -c 'test -s ~/.local/share/tasuke/models.ini'")
         status = as_alice("tasuke server status")
         assert "answering" in status, status
+
+    with subtest("a switch reloads the agent, which restarts itself once idle"):
+        def agent(prop):
+            return machine.succeed(
+                f"systemctl --machine=alice@.host --user show -p {prop} --value tasuke-agent.service"
+            ).strip()
+
+        unit = machine.succeed("cat /etc/systemd/user/tasuke-agent.service")
+        # What switch-to-configuration reads to reload instead of restarting.
+        assert "X-ReloadIfChanged=true" in unit, unit
+        machine.succeed("systemctl --machine=alice@.host --user start tasuke-agent.service")
+        machine.wait_until_succeeds("test -S /run/user/1000/tasuke/agent.sock", timeout=30)
+        before = agent("MainPID")
+        machine.succeed("systemctl --machine=alice@.host --user reload tasuke-agent.service")
+        machine.wait_until_succeeds(
+            "pid=$(systemctl --machine=alice@.host --user show -p MainPID --value tasuke-agent.service);"
+            f" test $pid != 0 && test $pid != {before} && test -S /run/user/1000/tasuke/agent.sock",
+            timeout=30,
+        )
+        assert agent("ActiveState") == "active", agent("ActiveState")
+        assert agent("NRestarts") == "1", agent("NRestarts")
 
     with subtest("the opt-in weekly checkup is a low-priority user timer"):
         machine.wait_until_succeeds(

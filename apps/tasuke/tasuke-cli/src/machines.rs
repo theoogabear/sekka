@@ -734,6 +734,7 @@ mod tests {
                 thin_client_turns: true,
                 web_port: None,
                 web_urls: Vec::new(),
+                restart_pending: false,
             }),
             error: None,
         };

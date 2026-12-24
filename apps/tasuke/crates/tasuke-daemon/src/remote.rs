@@ -591,7 +591,7 @@ pub fn permitted(req: &Request) -> Result<(), String> {
         }
         Request::ReloadConfig => refuse("Reloading settings"),
         Request::Notify { .. } => refuse("Showing alerts"),
-        Request::Shutdown => refuse("Stopping the daemon"),
+        Request::Shutdown | Request::RestartWhenIdle => refuse("Stopping the daemon"),
     }
 }
 
@@ -764,7 +764,7 @@ pub(crate) mod tests {
             preflight_frame_id: Some(1),
         };
         assert!(permitted(&with_frame).is_err());
-        for req in [Request::Shutdown, Request::VoiceStart, Request::ReloadConfig] {
+        for req in [Request::Shutdown, Request::RestartWhenIdle, Request::VoiceStart, Request::ReloadConfig] {
             assert!(permitted(&req).is_err(), "{req:?}");
         }
     }

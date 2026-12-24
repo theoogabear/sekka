@@ -377,6 +377,14 @@ impl DaemonClient {
         }
     }
 
+    /// Ask the daemon to restart itself once nothing is running.
+    pub fn restart_when_idle(&self) -> io::Result<()> {
+        match self.exchange(Request::RestartWhenIdle)? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
     pub fn shutdown(&self) -> io::Result<()> {
         match self.exchange(Request::Shutdown)? {
             ResponseData::Accepted => Ok(()),

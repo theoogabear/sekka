@@ -2,10 +2,9 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use tasuke_agent::DataDir;
-use tasuke_daemon::{DaemonConfig, DaemonHandle};
+use tasuke_daemon::{DaemonConfig, DaemonHandle, RESTART_EXIT_CODE};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static LOGGER: StderrLogger = StderrLogger;
@@ -47,6 +46,12 @@ fn init_logging() {
 
 extern "C" fn handle_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+}
+
+/// Whether this very process is a systemd service's main one, and not a
+/// daemon run by hand from a terminal that inherited such an environment.
+fn started_by_systemd() -> bool {
+    std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string())
 }
 
 fn main() {
@@ -97,9 +102,10 @@ fn main() {
         }
     };
     eprintln!("tasuke-daemon listening on {}", handle.socket().display());
-    while handle.is_running() && !STOP.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(100));
+    if started_by_systemd() {
+        handle.allow_restart();
     }
-    handle.stop();
-    handle.join();
+    if handle.serve(|| STOP.load(Ordering::SeqCst)) {
+        std::process::exit(RESTART_EXIT_CODE);
+    }
 }
