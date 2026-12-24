@@ -346,7 +346,12 @@ fn draft_dir() -> PathBuf {
     }
 }
 
-fn unique_stamp() -> String {
+/// Whether `path` is a copy made for a draft (a pasted picture), not the person's own file.
+pub(crate) fn is_staged(path: &Path) -> bool {
+    path.starts_with(draft_dir())
+}
+
+pub(crate) fn unique_stamp() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());

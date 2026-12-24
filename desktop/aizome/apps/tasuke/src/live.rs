@@ -472,6 +472,8 @@ pub struct Loaded {
     /// currently has an active turn running on it (oldest first).
     pub conversations: Vec<(agent::Session, Transcript, bool)>,
     pub memory: MemorySnapshot,
+    /// What was written and not sent.
+    pub drafts: std::collections::HashMap<String, crate::drafts::Kept>,
 }
 
 /// A saved conversation replayed. The agent saves each streamed piece as
@@ -546,7 +548,7 @@ fn read(data: &agent::DataDir) -> Loaded {
         })
         .collect();
     let memory = memory_in(data);
-    Loaded { conversations, memory }
+    Loaded { conversations, memory, drafts: crate::drafts::read(data) }
 }
 
 /// The conversations and notes read: into the sidebar and Memory.
@@ -555,7 +557,10 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
     let agent = env.config().agent;
     let chat_defaults = t.chat_defaults();
     let mut active_daemon_conv: Option<ConvId> = None;
+    let mut drafts = l.drafts;
     for (s, transcript, running) in l.conversations {
+        let key = crate::drafts::session_key(s.id());
+        let draft = drafts.remove(&key);
         // A conversation started before the read finished is already here.
         if t.conversations.iter().any(|c| c.session.as_ref().is_some_and(|held| held.id() == s.id())) {
             continue;
@@ -592,17 +597,21 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
             c.daemon_running = running;
             c.queue = load_queue(&s, running);
             c.session = Some(s);
+            if let Some(kept) = draft {
+                c.take_kept(key, kept);
+            }
             if running {
                 active_daemon_conv = Some(id);
             }
         }
     }
+    t.restore_drafts(drafts);
     // If Tasuke was opened directly while a daemon/voice turn is running (e.g.
     // to answer an approval prompt from the HUD), jump straight to it.
     let mut jumped_to_active = None;
     if let Some(id) = active_daemon_conv {
         let on_blank = matches!(t.page, crate::app::Page::Conversation(cur)
-            if t.conversation(cur).is_some_and(|c| c.is_empty() && c.draft.text().trim().is_empty()));
+            if t.conversation(cur).is_some_and(|c| c.is_empty() && !c.has_draft()));
         if on_blank {
             t.page = crate::app::Page::Conversation(id);
             jumped_to_active = Some(id);
@@ -623,6 +632,18 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
     if t.page == crate::app::Page::Memory {
         t.look_at_backups(cx);
     }
+}
+
+/// The window as it opens, with its data and settings under `root`.
+#[cfg(test)]
+pub(crate) fn app_for_test(root: &std::path::Path) -> Tasuke {
+    let paths = Paths::under(root);
+    let env = Env {
+        data: agent::DataDir::new(root),
+        server: tasuke_models::Server::new(&paths, &Config::default()),
+        paths,
+    };
+    Tasuke::empty(Backend::Live(env), crate::time::Clock::system(), false)
 }
 
 pub fn reload_data(data: &agent::DataDir) -> Loaded {
@@ -889,7 +910,7 @@ pub fn sync_session_links(t: &mut Tasuke, id: ConvId) {
 
 fn focus_if_blank(t: &mut Tasuke, id: ConvId) {
     let on_blank = matches!(t.page, crate::app::Page::Conversation(cur)
-        if t.conversation(cur).is_some_and(|c| c.is_empty() && c.draft.text().trim().is_empty()));
+        if t.conversation(cur).is_some_and(|c| c.is_empty() && !c.has_draft()));
     if on_blank {
         t.page = crate::app::Page::Conversation(id);
     }

@@ -22,6 +22,7 @@ use crate::app::{
 };
 use crate::search::{SidebarMatch, sidebar_match};
 use crate::issues::IssueState;
+use crate::widgets::on_hover::over_on_hover;
 
 /// Maximum project chips shown directly below Search before overflowing into `+N more`.
 const MAX_VISIBLE_PROJECT_CHIPS: usize = 6;
@@ -188,6 +189,12 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
     let mut waiting = Vec::new();
     let mut working = Vec::new();
     let mut pinned = Vec::new();
+    let drafts: Vec<&Conversation> = app
+        .drafts()
+        .into_iter()
+        .filter(|c| matches_project_filter(c, &app.sidebar_project_filter))
+        .filter(|c| app.conversation_search.trim().is_empty() || c.draft_has(&app.conversation_search))
+        .collect();
     let mut groups: Vec<(String, Vec<&Conversation>)> = Vec::new();
     let mut indices: HashMap<String, usize> = HashMap::new();
     let mut unassigned = Vec::new();
@@ -197,10 +204,13 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
     let filtering = app.sidebar_project_filter != SidebarProjectFilter::All;
     for c in app.recent().into_iter().filter(|c| matches_project_filter(c, &app.sidebar_project_filter)) {
         if searching {
-            let Some(m) = sidebar_match(app, c, &app.conversation_search) else {
-                continue;
-            };
-            search_hits.insert(c.id, m);
+            match sidebar_match(app, c, &app.conversation_search) {
+                Some(m) => {
+                    search_hits.insert(c.id, m);
+                }
+                None if c.draft_has(&app.conversation_search) => {}
+                None => continue,
+            }
         }
         if c.needs_you() {
             waiting.push(c);
@@ -261,7 +271,7 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
             list.push(thread(app, c, project, current == Some(c.id), hit).key(c.id.0));
         }
     };
-    for (label, threads) in [("Waiting for you", waiting), ("Working", working), ("Pinned", pinned)] {
+    for (label, threads) in [("Waiting for you", waiting), ("Working", working), ("Drafts", drafts), ("Pinned", pinned)] {
         if !threads.is_empty() {
             list.push(aizome_kit::caption(label).key(label));
             add_rows(&mut list, threads);
@@ -470,6 +480,9 @@ fn group_header(
     if !open && threads.iter().any(|c| c.unseen_reply) {
         content.push(icon(Icon::Dot).role(Role::Accent).size(16.0).into());
     }
+    if !open && threads.iter().any(|c| c.has_draft()) {
+        content.push(icon(Icon::Pencil).role(Role::Accent).size(11.0).into());
+    }
     content.push(text(threads.len().to_string()).size(11.0).role(Role::Text3).into());
     let toggle = action(
         row_of(content).align(Align::Center).padding([5.0, 6.0]).spacing(5.0).width(Fill).into(),
@@ -502,12 +515,15 @@ fn completed_header(open: bool, threads: &[&Conversation]) -> Element<Msg> {
     } else {
         format!("Completed · {count} conversations")
     };
-    let content = vec![
+    let mut content = vec![
         icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }).size(13.0).role(Role::Text3).into(),
         icon(Icon::CircleCheck).size(12.5).role(Role::Text3).into(),
         text("Completed").size(12.5).weight(650.0).role(Role::Text2).width(Fill).into(),
-        text(count.to_string()).size(11.0).role(Role::Text3).into(),
     ];
+    if !open && threads.iter().any(|c| c.has_draft()) {
+        content.push(icon(Icon::Pencil).role(Role::Accent).size(11.0).into());
+    }
+    content.push(text(count.to_string()).size(11.0).role(Role::Text3).into());
     let toggle = action(
         row_of(content).align(Align::Center).padding([5.0, 6.0]).spacing(5.0).width(Fill).into(),
         Msg::ToggleCompletedSection,
@@ -599,7 +615,15 @@ fn thread(
     };
     let quiet = if selected { Role::OnSelection } else { Role::Text3 };
     let accent = if selected { Role::OnSelection } else { Role::Accent };
-    let mut tip = c.title.clone();
+    // Nothing sent yet: it goes by its first words.
+    let unsent = c.is_draft();
+    let title = if unsent && c.title.is_empty() { c.draft_line() } else { c.title.clone() };
+    let mut tip = title.clone();
+    if unsent {
+        tip.push_str(" · Not sent yet");
+    } else if c.has_draft() {
+        tip.push_str(&format!(" · Draft: {}", c.draft_line()));
+    }
     if c.pinned {
         tip.push_str(" · Pinned");
     }
@@ -650,6 +674,14 @@ fn thread(
         let count_text = if hit.total_hits == 1 { "1 hit".to_owned() } else { format!("{} hits", hit.total_hits) };
         row1.push(text(count_text).mono().size(10.0).weight(600.0).role(badge_role).into());
     }
+    if c.has_draft() && !unsent {
+        row1.push(
+            row![icon(Icon::Pencil).size(10.5).role(accent), text("Draft").size(11.0).weight(600.0).role(accent)]
+                .align(Align::Center)
+                .spacing(3.0)
+                .into(),
+        );
+    }
     row1.push(text(time).mono().size(10.5).role(quiet).into());
 
     // Row 2: Waiting/Working square mark + uncluttered session title + unread dot.
@@ -672,7 +704,7 @@ fn thread(
         );
     }
     row2.push(
-        text(c.title.clone())
+        text(title)
             .size(13.0)
             .weight(if selected || c.unseen_reply { 600.0 } else { 450.0 })
             .role(normal)
@@ -832,8 +864,20 @@ fn thread(
     } else {
         Msg::Show(Page::Conversation(c.id))
     };
-    let item = action(body.into(), click_msg, tip, selected, None).id(format!("thread-{}", c.id.0));
-    if c.remote.as_ref().is_some_and(|r| r.session_id.is_none()) {
+    let can_complete = !c.completed
+        && !c.is_busy()
+        && !waits
+        && match &c.remote {
+            Some(r) => r.session_id.is_some(),
+            None => !c.is_empty(),
+        };
+    let body: Element<Msg> =
+        if can_complete { over_on_hover(body, complete_tick(c.id, selected)).width(Fill) } else { body.into() };
+    let item = action(body, click_msg, tip, selected, None).id(format!("thread-{}", c.id.0));
+    if unsent {
+        let menu = Menu::new("Draft").item(MenuItem::new("Discard Draft", Msg::DiscardDraft(c.id)));
+        context_menu(item, menu).width(Fill).into()
+    } else if c.remote.as_ref().is_some_and(|r| r.session_id.is_none()) {
         item.into()
     } else {
         let mut menu = Menu::new("Conversation");
@@ -863,6 +907,25 @@ fn thread(
         }
         context_menu(item, menu).width(Fill).into()
     }
+}
+
+/// Moves a conversation to Completed from its row, over the end of its title
+/// while the pointer is there.
+fn complete_tick(id: ConvId, selected: bool) -> Element<Msg> {
+    let back = canvas(selected, |canvas, rect, &selected, theme| {
+        canvas.fill_rect(rect, if selected { theme.selection() } else { theme.hover(theme.sunk()) });
+    })
+    .width(30.0)
+    .height(22.0);
+    let glyph = icon(Icon::CircleCheck).size(15.0).role(if selected { Role::OnSelection } else { Role::Text2 });
+    let tick = link_badge(
+        glyph.into(),
+        Msg::SetCompleted(id, true),
+        "Mark completed".to_owned(),
+        selected,
+        format!("thread-complete-{}", id.0),
+    );
+    stack_of(vec![back.into(), container(tick).center().width(30.0).height(22.0).into()]).width(30.0).height(22.0).into()
 }
 
 struct LinkBadge {

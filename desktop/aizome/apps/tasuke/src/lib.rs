@@ -11,6 +11,7 @@ pub mod attachments;
 mod build_info;
 pub mod compare;
 pub mod diff;
+pub mod drafts;
 pub mod fixture;
 pub mod fold;
 pub mod git;

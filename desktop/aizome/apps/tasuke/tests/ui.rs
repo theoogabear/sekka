@@ -1197,8 +1197,8 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
     assert_eq!(h.program().conversation(blank2).unwrap().project, None);
     assert!(h.texts(w).iter().any(|t| t == "No project"), "{:?}", h.texts(w));
 
-    // 4. An in-progress draft keeps its explicitly chosen project even if the user peeks elsewhere
-    //    before returning via New Conversation.
+    // 4. An in-progress draft keeps its explicitly chosen project while the user looks elsewhere, and
+    //    New Conversation leaves it alone: it's in the sidebar, under Drafts.
     h.send(Msg::SetConversationProject(blank2, Some("alpha-api".into())));
     assert_eq!(h.program().last_project.as_deref(), Some("alpha-api"));
     h.type_text(w, "Draft question for alpha");
@@ -1206,6 +1206,9 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
     h.send(Msg::Show(Page::Conversation(beta_existing)));
     assert_eq!(h.program().last_project.as_deref(), Some("beta-svc"));
     h.send(Msg::NewConversation);
+    assert_ne!(current(&h), blank2);
+    let row = h.find_id(w, &format!("thread-{}", blank2.0)).expect("the draft's row");
+    h.click(w, row.center());
     assert_eq!(current(&h), blank2);
     assert_eq!(
         h.program().conversation(blank2).unwrap().project.as_deref(),
@@ -2345,6 +2348,60 @@ fn completing_a_session_moves_it_to_the_completed_section_and_reopening_restores
     assert!(h.program().conversation(target).unwrap().completed);
     h.send(Msg::Suggest(target, "Follow up on this".into()));
     assert!(!h.program().conversation(target).unwrap().completed, "sending a message reopens a completed session");
+}
+
+#[test]
+fn what_is_written_and_not_sent_shows_in_the_sidebar() {
+    let mut h = harness("home");
+    let w = h.window();
+    let going = h.program().recent().into_iter().find(|c| !c.is_busy() && !c.needs_you()).unwrap().id;
+    let words = |h: &Harness<Tasuke>, t: &str| h.texts(w).iter().filter(|s| *s == t).count();
+
+    // A conversation that has been going keeps its place, marked.
+    h.send(Msg::Show(Page::Conversation(going)));
+    assert_eq!(words(&h, "Draft"), 0);
+    h.type_text(w, "and one more thing");
+    assert_eq!((words(&h, "Draft"), words(&h, "DRAFTS")), (1, 0));
+
+    // One never sent is listed by its first line, and New starts another.
+    h.send(Msg::NewConversation);
+    let unsent = current(&h);
+    assert_eq!(words(&h, "DRAFTS"), 0, "an empty one isn't a draft");
+    h.type_text(w, "Plan the release");
+    assert_eq!(words(&h, "DRAFTS"), 1);
+    h.send(Msg::NewConversation);
+    assert_ne!(current(&h), unsent);
+    assert!(h.program().conversation(current(&h)).unwrap().draft.text().is_empty());
+    let row = format!("thread-{}", unsent.0);
+    assert!(h.find_id(w, &row).is_some());
+
+    // Search finds both by what's written in them.
+    h.send(Msg::ConversationSearch("release PLAN".into()));
+    assert!(h.find_id(w, &row).is_some() && h.find_id(w, &format!("thread-{}", going.0)).is_none());
+    h.send(Msg::ConversationSearch("one more thing".into()));
+    assert!(h.find_id(w, &row).is_none() && h.find_id(w, &format!("thread-{}", going.0)).is_some());
+    h.send(Msg::ConversationSearch(String::new()));
+
+    let at = h.find_id(w, &row).unwrap().center();
+    h.click(w, at);
+    assert_eq!(current(&h), unsent);
+    assert_eq!(h.program().conversation(unsent).unwrap().draft.text(), "Plan the release");
+    h.send(Msg::DiscardDraft(unsent));
+    assert_eq!(words(&h, "DRAFTS"), 0);
+    assert!(h.find_id(w, &row).is_none());
+}
+
+#[test]
+fn a_row_is_completed_from_the_sidebar() {
+    let mut h = harness("home");
+    let w = h.window();
+    let id = h.program().recent().into_iter().find(|c| !c.is_busy() && !c.needs_you()).unwrap().id;
+    let page = h.program().page;
+    let tick = h.find_id(w, &format!("thread-complete-{}", id.0)).expect("a tick on the row");
+    h.click(w, tick.center());
+    assert!(h.program().conversation(id).unwrap().completed);
+    assert_eq!(h.program().page, page, "the tick doesn't open the row");
+    assert!(h.find_id(w, "group-completed").is_some());
 }
 
 #[test]

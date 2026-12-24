@@ -465,6 +465,11 @@ pub struct Conversation {
     pub agents_open: bool,
     /// Inline feedback when a paste/drop/attach skipped a folder or failed.
     pub draft_notice: Option<String>,
+    /// The name a draft never sent is saved by.
+    pub(crate) draft_key: Option<String>,
+    /// The draft as it's on disk, with the name it's saved by.
+    #[cfg(feature = "live")]
+    pub(crate) draft_kept: Option<(String, crate::drafts::Kept)>,
     /// Where it was read to, for when it shows again.
     pub reading: Reading,
     /// Bumped by sending: the transcript goes to its end.
@@ -586,6 +591,9 @@ impl Conversation {
             asking: HashMap::new(),
             agents_open: false,
             draft_notice: None,
+            draft_key: None,
+            #[cfg(feature = "live")]
+            draft_kept: None,
             reading: Reading::default(),
             sent: 0,
             open: HashSet::new(),
@@ -1867,6 +1875,10 @@ pub enum Msg {
     TitleFailed(ConvId),
     /// Mark a conversation completed (moves it to the Completed sidebar section) or reopen it.
     SetCompleted(ConvId, bool),
+    /// Empty a composer nothing was sent from yet: its row leaves Drafts.
+    DiscardDraft(ConvId),
+    /// Save the drafts that changed.
+    KeepDrafts,
     /// Pin a conversation to the top of the sidebar, or unpin it back into its group.
     SetPinned(ConvId, bool),
     /// Expand or collapse the sidebar's Completed section.
@@ -2410,6 +2422,13 @@ pub struct Tasuke {
     pub collapsed_projects: BTreeSet<String>,
     /// Whether the sidebar's Completed section is expanded (collapsed by default).
     pub completed_open: bool,
+    /// The page's composer when the drafts were last to be saved.
+    pub(crate) drafts_seen: Option<crate::drafts::Seen>,
+    /// A save of the drafts is on its way.
+    pub(crate) drafts_waiting: bool,
+    /// Drafts for conversations on machines that haven't listed theirs yet.
+    #[cfg(feature = "live")]
+    pub(crate) remote_drafts: HashMap<String, crate::drafts::Kept>,
     /// Return queues a message while a turn runs, instead of steering it.
     pub queue_follow_ups: bool,
     pub sidebar_error: Option<String>,
@@ -2589,6 +2608,10 @@ impl Tasuke {
             projects: Vec::new(),
             collapsed_projects: BTreeSet::new(),
             completed_open: false,
+            drafts_seen: None,
+            drafts_waiting: false,
+            #[cfg(feature = "live")]
+            remote_drafts: HashMap::new(),
             queue_follow_ups: false,
             sidebar_error: None,
             last_project: None,
@@ -3189,7 +3212,8 @@ impl Tasuke {
         self.add_conversation(self.now(), p.act, p.mode, p.screen, p.clipboard, p.desktop)
     }
 
-    /// The empty conversation New shows: the one there is, or a new one.
+    /// The empty conversation New shows: the one there is, or a new one. One
+    /// with something written is a draft, listed in the sidebar: it's left alone.
     pub(crate) fn new_conversation_id(&mut self) -> ConvId {
         let default_project = self.default_new_conversation_project();
         let defaults = self.chat_defaults();
@@ -3197,15 +3221,12 @@ impl Tasuke {
             .conversations
             .iter()
             .rev()
-            .find(|c| c.is_empty() && c.turn.is_none() && !c.daemon_running && c.remote.is_none())
+            .find(|c| c.is_empty() && !c.has_draft() && !c.is_busy() && c.remote.is_none())
             .map(|c| c.id)
         {
             let last_rev = self.last_project_rev;
             let filter_active = self.sidebar_project_filter != SidebarProjectFilter::All;
-            if let Some(c) = self.conversation_mut(existing_id)
-                && c.draft.text().trim().is_empty()
-                && c.draft_attachments.is_empty()
-            {
+            if let Some(c) = self.conversation_mut(existing_id) {
                 c.set_permissions(defaults);
                 c.project = default_project;
                 c.project_set_rev = None;
@@ -5213,11 +5234,19 @@ impl Program for Tasuke {
         MenuBar::standard(&self.info()).with_file_menu(file).with_menu(view_menu).with_menu(go)
     }
 
+    /// Closing (or quitting) doesn't wait for the save on its way.
+    fn close_requested(&mut self, _window: WindowKey, _cx: &mut Cx<Msg>) -> bool {
+        #[cfg(feature = "live")]
+        self.keep_drafts();
+        true
+    }
+
     fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         let page = self.page;
         self.handle(msg, cx);
         self.drain_queues(cx);
         self.tick_agents(cx);
+        self.watch_drafts(cx);
         if page != self.page || self.search_palette.is_some() || self.project_picker.is_some() || self.connect.is_some() {
             self.composer_panel = None;
             self.worktree_popover = None;
@@ -5722,6 +5751,12 @@ impl Tasuke {
                     c.title_in_flight = false;
                 }
             }
+            Msg::DiscardDraft(id) => self.discard_draft(id),
+            Msg::KeepDrafts => {
+                self.drafts_waiting = false;
+                #[cfg(feature = "live")]
+                self.keep_drafts();
+            }
             Msg::SetCompleted(id, completed) => {
                 self.set_conversation_completed(id, completed);
             }
@@ -5746,10 +5781,10 @@ impl Tasuke {
                 cx.focus("composer");
             }
             Msg::Edit(id, action) => {
-                if let Some(c) = self.conversation_mut(id) {
+                self.writing(id, |c| {
                     c.draft.perform(action);
                     c.draft_notice = None;
-                }
+                });
             }
             Msg::Paste(id, plain_only) => {
                 let read = cx.clipboard_read();
@@ -5757,7 +5792,7 @@ impl Tasuke {
             }
             Msg::PasteReady(id, outcome) => {
                 let mut need_thumbs = false;
-                if let Some(c) = self.conversation_mut(id) {
+                self.writing(id, |c| {
                     match outcome {
                         PasteOutcome::Text(text) => {
                             let current_text = c.draft.text();
@@ -5791,7 +5826,7 @@ impl Tasuke {
                         }
                         PasteOutcome::Empty => {}
                     }
-                }
+                });
                 if need_thumbs {
                     self.want_thumbs(cx);
                 }
@@ -5810,11 +5845,11 @@ impl Tasuke {
                         }
                     });
                 } else if let Some(text) = dropped.text.filter(|t| !t.is_empty()) {
-                    if let Some(c) = self.conversation_mut(id) {
+                    self.writing(id, |c| {
                         c.draft.perform(EditorAction::Paste(text));
                         c.draft_notice = None;
-                        cx.focus("composer");
-                    }
+                    });
+                    cx.focus("composer");
                 }
             }
             Msg::AttachPick(id) => {
@@ -9689,6 +9724,8 @@ impl Tasuke {
                         self.machines.error = None;
                         self.sync_peer_models();
                         #[cfg(feature = "live")]
+                        self.restore_remote_drafts();
+                        #[cfg(feature = "live")]
                         if matches!(self.backend, Backend::Live(_)) {
                             crate::live::sync_peer_subscriptions(self);
                         }
@@ -9866,6 +9903,7 @@ impl Tasuke {
                     .rev()
                     .find(|c| {
                         c.is_empty()
+                            && !c.has_draft()
                             && !c.is_busy()
                             && c.remote.as_ref().is_some_and(|r| r.machine.eq_ignore_ascii_case(&entry.name))
                     })

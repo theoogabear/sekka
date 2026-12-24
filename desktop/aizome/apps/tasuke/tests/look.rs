@@ -411,6 +411,27 @@ fn compact_composer_in_night_and_day() {
 
 mod common;
 
+/// A chat with a follow-up written, one never sent, and the tick under the pointer.
+#[test]
+fn drafts_in_night_and_day() {
+    use tasuke_window::app::{Msg, Page};
+    for (theme, name) in THEMES {
+        let app = common::project_threads();
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.settle(Duration::from_secs(10), |t| t.thumbs.values().all(|t| !matches!(t, Thumb::Loading)));
+        let Page::Conversation(id) = h.program().page else { unreachable!() };
+        h.send(Msg::Edit(id, aizome_kit::EditorAction::Insert("And the other disk?".into())));
+        h.send(Msg::NewProjectConversation("os".into()));
+        let Page::Conversation(unsent) = h.program().page else { unreachable!() };
+        h.send(Msg::Edit(unsent, aizome_kit::EditorAction::Insert("Plan the release\nwith notes".into())));
+        h.send(Msg::NewConversation);
+        let row = h.find_id(w, &format!("thread-{}", id.0)).expect("the marked row");
+        h.move_to(w, row.center());
+        assert_golden(&mut h, w, format!("tests/snapshots/drafts-{name}.png"), 1.0);
+    }
+}
+
 #[test]
 fn project_threads_in_night_and_day() {
     use tasuke_window::app::Msg;
