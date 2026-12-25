@@ -117,6 +117,7 @@ fn shot_of_area(c: &Compositor, x: i32, y: i32, w: i32, h: i32) -> Image {
         window: None,
         area: Some(aizome_ipc::Rect::new(x, y, w, h)),
         clipboard: false,
+        quiet: false,
     });
     Image::load(&path)
 }
@@ -196,6 +197,7 @@ fn screenshots_across_displays_of_different_scales() {
         window: None,
         area: Some(aizome_ipc::Rect::new(100, 450, 50, 50)),
         clipboard: false,
+        quiet: false,
     });
     assert!(matches!(off, Response::Error { .. }), "{off:?}");
     assert!(!c.dir.join("off.png").exists());
@@ -231,6 +233,7 @@ fn fractional_screenshot_crops_match_the_native_capture() {
             window: None,
             area: None,
             clipboard: false,
+            quiet: false,
         });
         let native = Image::load(&path);
         assert_eq!((native.width, native.height), pixels);
