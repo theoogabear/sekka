@@ -1135,7 +1135,7 @@ mod tests {
     /// A server that answers each chat request with the next scripted SSE
     /// body (404 to anything else) and returns the request bodies it saw.
     fn serve(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        serve_noting(replies, |_| {})
+        serve_with(replies, 1, |_| {})
     }
 
     /// As [`serve`], calling `asked` with each request's number while the
@@ -1144,11 +1144,27 @@ mod tests {
         replies: Vec<String>,
         asked: impl Fn(usize) + Send + 'static,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        serve_with(replies, 1, asked)
+    }
+
+    /// As [`serve`], holding the replies until `batch` requests have arrived,
+    /// so a test can prove that requests overlap.
+    fn serve_in_batches(replies: Vec<String>, batch: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        serve_with(replies, batch, |_| {})
+    }
+
+    fn serve_with(
+        replies: Vec<String>,
+        batch: usize,
+        asked: impl Fn(usize) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
             let mut seen = Vec::new();
             let total = replies.len();
+            assert_eq!(total % batch, 0);
+            let mut pending = Vec::new();
             let mut replies = replies.into_iter();
             for stream in l.incoming() {
                 let mut s = stream.unwrap();
@@ -1184,8 +1200,13 @@ mod tests {
                     "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     reply.len()
                 );
-                let _ = s.write_all(head.as_bytes());
-                let _ = s.write_all(reply.as_bytes());
+                pending.push((s, head, reply));
+                if pending.len() == batch {
+                    for (mut stream, head, reply) in pending.drain(..) {
+                        stream.write_all(head.as_bytes()).ok();
+                        stream.write_all(reply.as_bytes()).ok();
+                    }
+                }
                 if seen.len() == total {
                     break;
                 }
@@ -1585,6 +1606,33 @@ mod tests {
             body["include"],
             serde_json::json!(["reasoning.encrypted_content", "web_search_call.action.sources"])
         );
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn separate_conversations_can_share_a_subscription_while_both_requests_are_in_flight() {
+        let (url, server) = serve_in_batches(vec![sse_gpt(None, "Done."), sse_gpt(None, "Done.")], 2);
+        let (mut o, dir) = options(&url);
+        o.provider = Some(tasuke_models::CloudProvider::OpenAi);
+        o.model = "gpt-6.3-astra".into();
+        o.api_key = Some("test-subscription-token".into());
+        o.subscription_auth = true;
+        let a = Session::create(&dir).unwrap();
+        let b = Session::create(&dir).unwrap();
+        let first = crate::Agent::start(&a, "First job", o.clone());
+        let second = crate::Agent::start(&b, "Second job", o);
+        for turn in [&first, &second] {
+            let events = drain(turn, |_| None);
+            assert!(
+                events.iter().any(|e| matches!(e, Event::TurnFinished { reason: FinishReason::Answered, .. })),
+                "{events:?}"
+            );
+        }
+        for body in server.join().unwrap() {
+            let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(request["model"], "gpt-6.3-astra");
+            assert!(request.get("max_output_tokens").is_none());
+        }
         std::fs::remove_dir_all(dir.path()).ok();
     }
 
