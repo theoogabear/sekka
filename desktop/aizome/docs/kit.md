@@ -140,7 +140,7 @@ when the weight is written in the code, so that zero fails to build), and points
 | `container(el)` | `.padding`, `.fill(Tone::Chrome)`, `.border(Edge::Line)`, `.edges(Edge::BevelLo, Sides::BOTTOM)`, `.bevel()` (the top highlight), `.floating()` (raised, `bevel_lo` edge and the hard shadow), `.center()`, `.align_x/.align_y`, `.clip()`. |
 | `scroll(el)` | `.horizontal()`, `.both()`. Momentum from touchpads, thin overlay bars that show while it moves and drag, Page Up/Down, Home/End, the arrows (when it has the focus, or nothing does). A control focused out of sight is scrolled into view. |
 | `split(a, b)` | A divider to drag; `.vertical()`, `.ratio(r)`, `.first_size(p)`, `.min_sizes(a, b)`, `.on_resize(f)`. |
-| `sidebar_layout(sidebar, content)` | Settings' and Files' layout: a 200pt `sunk` sidebar (draggable) beside the content. Fill it with `caption("System")` and `sidebar_item(Icon::Wifi, "Network", selected).on_press(msg).detail("3")`. |
+| `sidebar_layout(sidebar, content)` | Settings' and Files' layout: a 200pt `sunk` sidebar (draggable) beside the content. Fill it with `caption("System")` and `sidebar_item(Icon::Wifi, "Network", selected).on_press(msg).detail("3")`. `.mark(role)` puts a small square of that colour before the label, for a row that has something for the person. |
 | `spacer()`, `space(p)`, `divider()` | A stretch along a row or column; a fixed gap; a 1pt rule (`.vertical()`, `.engraved()`). |
 
 ### Text and pictures
@@ -294,7 +294,7 @@ a `bevel_lo` bottom): compact pop-ups, `button(..).toolbar()`,
 
 | | |
 |---|---|
-| `popover(anchor, content, open).on_dismiss(msg)` | Content in a floating popup under the anchor (raised, the hard shadow) while `open`; a click elsewhere (in any of the app's windows, or another app's) or Escape sends `on_dismiss`, and so does a menu opening; a click on the anchor is the program's (a toggle). It takes the keyboard (Tab moves within it), resizes with its content, and follows its anchor when that moves. |
+| `popover(anchor, content, open).on_dismiss(msg)` | Content in a floating popup under the anchor (raised, the hard shadow) while `open`, or over it with `.above()` (for what sits at a window's foot); a click elsewhere (in any of the app's windows, or another app's) or Escape sends `on_dismiss`, and so does a menu opening; a click on the anchor is the program's (a toggle). It takes the keyboard (Tab moves within it), resizes with its content, and follows its anchor when that moves. |
 | `context_menu(el, Menu)` | The menu on a right click (or ⌃-click). |
 | `tooltip(el, "text")` (or `.tooltip(..)`) | After the pointer rests 650 ms. |
 | `mouse_area(el)` | `.on_press`, `.on_release`, `.on_double_click`, `.on_right_click(\|at\| ..)`, `.on_hover(\|in\| ..)`, `.on_move`, `.on_drag(\|DragEvent\| ..)`, `.on_drop(\|Dropped { urls, text, .. }\| ..)` (files and text from other programs, and this program's own drags out), `.drag_out(\|\| DragSource)` (pressed and moved four points, it goes out as the desktop's drag; `on_drag` hears no more of that press), `.cursor(c)`. |
@@ -462,6 +462,9 @@ elsewhere), the press is over and the next one starts afresh.
   key. With nothing focused, keys go to what's under the pointer (a scroll
   view pages). An item marked `.yields_to_text()` leaves its shortcut to a
   text field or editor that has the keyboard (see Menus).
+- `cx.focus("name")` focuses what has `.id("name")`, now or once it shows.
+  When the same update's view has that name somewhere else (another page
+  with a field of the same name), the focus goes there.
 
 ## Menus
 

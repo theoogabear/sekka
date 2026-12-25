@@ -62,6 +62,16 @@ window, not by pointer input. They are not cropped or scaled. The Night and Day 
 in `desktop/aizome/apps/nisshi/tests/snapshots/` are headless renders from
 the kit's offscreen renderer, not window captures.
 
+The captures in `desktop/aizome/docs/screenshots/tasuke/` are original
+1440 × 900 `grim` captures, at scale 1, of Tasuke's window's dev
+build from 5 November 2026, each running alone on one of its launch
+fixtures under a private headless sway, with nothing clicked or typed.
+The machines, conversations, command outputs and notes are made up; the
+model catalog and the fit and recommendation code are the real ones. The
+fixtures play scripted conversations and run neither the agent nor a
+model. That
+directory's README.md says what each shows and how it was made.
+
 Desktops are captured whole. An application is captured on its own: the
 virtual display is captured with nothing else on it, then cropped to the
 application's window, in the display's own pixels. A crop is a rectangle of
@@ -177,3 +187,14 @@ Captures are crops of the 2880 × 1800 display (scale 2, pixman) to the window
 with its tab and frame, unscaled. They were taken on 2026-10-30 on
 wx-workstation and are not screenshots of an installed release. The captures
 include the left-only recommendation, preserving right Alt (AltGr).
+
+The two captures in `agent-evals/screenshots/` are original 1440 × 900 QEMU
+screendumps from the agent evaluations of 2026-11-04 on runnymede, copied byte
+for byte: the screens the models were shown, rendered by Aizome with pixman in
+a disposable VM (`tests/agent-evals/machine.nix`). `logs-backpus.png` is
+Qwen3.8-27B's last view in the Logs task, Nisshi showing the injected error
+`backup destination /srv/data/backpus does not exist`, which the model then
+reported as `/srv/data/backups`. `sound-panel.png` is Qwen3.6-35B-A3B's view
+after it opened the Sound panel from the menu bar, before it chose Desk
+Headphones. The outputs are the VM's null sinks; the wallpaper is Aizome's
+default. Every input was the model's, sent through `aizomectl input`.

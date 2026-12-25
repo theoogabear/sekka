@@ -1,0 +1,4431 @@
+//! Tasuke's window, the program: conversations (each with its transcript,
+//! its draft, where it was read to and what's open in it, kept while
+//! another shows), the Models page, Memory, and first run.
+//!
+//! Nothing here waits. A turn runs on the agent's thread and wakes the
+//! window through its handle's waker ([`crate::live`]); a fixture's turn
+//! plays from timers ([`crate::script`]). Hardware is probed, models
+//! downloaded and pictures shrunk on other threads, and their results
+//! come back as messages.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use aizome_kit::MsgSender;
+use aizome_kit::WindowState;
+use aizome_kit::prelude::*;
+use tasuke_models::{
+    ApiKey, Bytes, Catalog, CloudModelInfo, CloudModelRef, CloudProvider, Hardware, McpServerConfig, Measured, ModelId,
+    Preferences, Speeds, ToolsConfig, parse_csv_list,
+};
+
+use crate::agent::{Decision, Event, Level};
+use crate::fixture;
+use crate::models::{self, Install, Installs, Progress};
+use crate::script::Player;
+use crate::thumb::{self, Thumb};
+use crate::time::Clock;
+use crate::transcript::{Millis, Transcript};
+use crate::widgets::follow::Reading;
+
+pub const APP_ID: &str = "org.aizome.Tasuke";
+
+/// How often the model server is looked at while the window shows, and
+/// while the desktop isn't showing it.
+#[cfg_attr(not(feature = "live"), allow(dead_code))]
+const POLL_SHOWN: Duration = Duration::from_secs(5);
+#[cfg_attr(not(feature = "live"), allow(dead_code))]
+const POLL_HIDDEN: Duration = Duration::from_secs(30);
+
+/// A conversation's title: its first message's first line, shortened.
+pub fn title_of(text: &str) -> String {
+    const MOST: usize = 60;
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() <= MOST {
+        return line.to_owned();
+    }
+    let cut: String = line.chars().take(MOST - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Turn a picked folder basename (like `wow-quest-pilot` or `QuestPilot`) into
+/// a clean editable project display name.
+fn prettify_folder_name(stem: &str) -> String {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Preserve deliberate mixed-case names like `QuestPilotLibrary`.
+    if trimmed.chars().any(|c| c.is_uppercase()) && !trimmed.contains(['-', '_']) {
+        return trimmed.to_owned();
+    }
+    trimmed
+        .split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut cs = w.chars();
+            match cs.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + cs.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A conversation's identity in this window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConvId(pub u64);
+
+/// What the window shows beside the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Conversation(ConvId),
+    Projects,
+    Models,
+    /// Every measured model side by side, with the cloud ones for reference.
+    Compare,
+    Memory,
+    /// The system prompt: what Tasuke is told before every conversation.
+    Prompt,
+    /// What's in one backup of the memory, and what has changed since.
+    Backup,
+    /// The rows of one of Tasuke's own tables.
+    Table,
+    /// Hands-free voice assistant, Kokoro TTS, screen sight, and the overlay.
+    Voice,
+    /// Generic & cloud provider-specific tool exposure + command auto-approval defaults.
+    Tools,
+}
+
+/// A turn under way.
+pub enum Turn {
+    /// A fixture's script.
+    Script(Player),
+    #[cfg(feature = "live")]
+    Live(crate::live::Live),
+}
+
+pub struct Conversation {
+    pub id: ConvId,
+    pub title: String,
+    /// When it last changed: the sidebar's order.
+    pub updated: Millis,
+    pub transcript: Transcript,
+    pub draft: EditorContent,
+    /// Where it was read to, for when it shows again.
+    pub reading: Reading,
+    /// Bumped by sending: the transcript goes to its end.
+    pub sent: u64,
+    /// The items and runs opened (by key).
+    pub open: HashSet<u64>,
+    pub act: bool,
+    /// Automatically approve non-refused commands without prompting (requires `act`).
+    pub auto_approve: bool,
+    pub screen_vision: bool,
+    pub clipboard: bool,
+    pub desktop: bool,
+    /// Project slug attached to this conversation, if any.
+    pub project: Option<String>,
+    /// Revision of `Tasuke::last_project_rev` when the user explicitly set or
+    /// detached this conversation's project (keeps an explicit "No project"
+    /// choice on an empty conversation from snapping back until another
+    /// project is interacted with).
+    project_set_rev: Option<u64>,
+    pub turn: Option<Turn>,
+    /// True while `tasuke-daemon` (voice / CLI) is actively running a turn on
+    /// this conversation's session.
+    pub daemon_running: bool,
+    #[cfg(feature = "live")]
+    pub session: Option<tasuke_agent::Session>,
+}
+
+impl Conversation {
+    fn new(
+        id: ConvId,
+        at: Millis,
+        act: bool,
+        auto_approve: bool,
+        screen_vision: bool,
+        clipboard: bool,
+        desktop: bool,
+    ) -> Conversation {
+        Conversation {
+            id,
+            title: String::new(),
+            updated: at,
+            transcript: Transcript::new(),
+            draft: EditorContent::new(""),
+            reading: Reading::default(),
+            sent: 0,
+            open: HashSet::new(),
+            act,
+            auto_approve: act && auto_approve,
+            screen_vision,
+            clipboard,
+            desktop,
+            project: None,
+            project_set_rev: None,
+            turn: None,
+            daemon_running: false,
+            #[cfg(feature = "live")]
+            session: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.transcript.items.is_empty()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.turn.is_some() || self.daemon_running
+    }
+
+    /// A call is waiting for the person.
+    pub fn needs_you(&self) -> bool {
+        self.transcript.pending_approval().is_some()
+    }
+}
+
+/// The model the assistant uses, as the composer's chip shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chip {
+    pub name: String,
+    pub state: ModelState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelState {
+    /// Loaded and answering.
+    Ready,
+    /// Unloaded after a while unused: it loads when something is sent.
+    Asleep,
+    Loading,
+    /// Nothing downloaded to use.
+    Missing,
+    /// The model server isn't running (a turn starts it).
+    Off,
+    /// The router tried to load it and couldn't.
+    Failed,
+    /// A cloud model, its account connected.
+    Cloud(CloudProvider),
+    /// A cloud model whose account isn't connected (or was disconnected).
+    NoAccount(CloudProvider),
+}
+
+impl ModelState {
+    pub fn words(self) -> &'static str {
+        match self {
+            ModelState::Ready => "ready",
+            ModelState::Asleep => "asleep, loads when you send",
+            ModelState::Loading => "loading…",
+            ModelState::Missing => "not downloaded",
+            ModelState::Off => "server stopped",
+            ModelState::Failed => "couldn't load",
+            ModelState::Cloud(CloudProvider::Anthropic) => "in Anthropic's cloud",
+            ModelState::Cloud(CloudProvider::OpenAi) => "in OpenAI's cloud",
+            ModelState::NoAccount(_) => "account not connected",
+        }
+    }
+
+    pub fn is_cloud(self) -> bool {
+        matches!(self, ModelState::Cloud(_) | ModelState::NoAccount(_))
+    }
+}
+
+/// A cloud account, as the window knows it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Account {
+    /// Not looked up yet: the keyring is read after the window opens.
+    Unknown,
+    Absent,
+    /// Its key's ends ("sk-ant-…7a3f"), and whether it comes from the
+    /// environment (`ANTHROPIC_API_KEY`) rather than the keyring.
+    Connected {
+        hint: String,
+        from_env: bool,
+    },
+    /// OpenAI ChatGPT subscription connected via "Sign in with ChatGPT".
+    Subscription {
+        label: String,
+        plan_usage: bool,
+        api_key_hint: Option<String>,
+    },
+}
+
+impl Account {
+    pub fn connected(&self) -> bool {
+        matches!(self, Account::Connected { .. } | Account::Subscription { plan_usage: true, .. })
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        matches!(self, Account::Connected { .. } | Account::Subscription { api_key_hint: Some(_), .. })
+    }
+}
+
+/// Connecting an account, on its sheet.
+pub struct Connect {
+    pub sheet: WindowKey,
+    pub provider: CloudProvider,
+    /// The key as pasted (shown as dots).
+    pub key: String,
+    pub step: ConnectStep,
+    /// The model to use once connected: Use pressed on a cloud model, or
+    /// first run's way to a cloud account.
+    pub then_use: Option<CloudModelRef>,
+    /// Cancels an in-flight browser OAuth loopback listener when the sheet closes.
+    pub oauth_cancel: Option<Arc<AtomicBool>>,
+    /// Authorization URL opened for "Sign in with ChatGPT" so the user can
+    /// re-open or copy it if their browser didn't launch automatically.
+    pub auth_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConnectStep {
+    Editing {
+        error: Option<String>,
+    },
+    Checking,
+    /// Waiting for the person to finish "Sign in with ChatGPT" in their browser.
+    WaitingBrowser,
+    /// The models the account can use, by name.
+    Connected {
+        models: Vec<String>,
+    },
+}
+
+/// A model being timed, and what's happening.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Timing {
+    /// The row's key: a catalog id, or "anthropic/claude-…".
+    pub key: String,
+    pub step: String,
+}
+
+/// A download under way.
+pub struct Downloading {
+    pub id: ModelId,
+    pub progress: Progress,
+    /// For a fixture: when it started (the simulation's clock).
+    simulated: bool,
+    #[cfg(feature = "live")]
+    handle: Option<tasuke_models::DownloadHandle>,
+}
+
+/// What the Models page knows.
+pub struct Models {
+    /// `None` while the hardware is being probed.
+    pub hardware: Option<Hardware>,
+    /// Whether it runs on a battery at times: a laptop.
+    pub battery: bool,
+    pub catalog: Catalog,
+    pub prefs: Preferences,
+    pub installs: Installs,
+    /// The local model in use (none while a cloud model is).
+    pub in_use: Option<ModelId>,
+    /// The cloud model in use, when it's one.
+    pub cloud: Option<CloudModelRef>,
+    pub accounts: Vec<(CloudProvider, Account)>,
+    /// Live OpenAI models returned for the connected account (ChatGPT subscription or API key).
+    pub openai_models: Vec<CloudModelInfo>,
+    /// Speeds timed on this computer (`speeds.toml`).
+    pub speeds: Speeds,
+    pub timing: Option<Timing>,
+    /// The last timing that failed: its key and why.
+    pub timing_failed: Option<(String, String)>,
+    pub download: Option<Downloading>,
+    /// The model server, in words.
+    pub server: String,
+    /// How long a model stays loaded unused before it sleeps, in minutes.
+    pub idle_minutes: u32,
+    /// Something went wrong with the last action (a download, a removal).
+    pub problem: Option<String>,
+    /// How the Compare page is sorted and filtered, and its selection.
+    pub compare: crate::compare::View,
+}
+
+impl Models {
+    pub fn install(&self, id: &ModelId) -> Install {
+        match &self.download {
+            Some(d) if &d.id == id => Install::Downloading(d.progress.clone()),
+            _ => self.installs.get(id).cloned().unwrap_or(Install::Absent),
+        }
+    }
+
+    /// Installs with the download under way folded in.
+    pub fn installs_now(&self) -> Installs {
+        let mut i = self.installs.clone();
+        if let Some(d) = &self.download {
+            i.insert(d.id.clone(), Install::Downloading(d.progress.clone()));
+        }
+        i
+    }
+
+    pub fn account(&self, p: CloudProvider) -> &Account {
+        self.accounts.iter().find(|(q, _)| *q == p).map_or(&Account::Unknown, |(_, a)| a)
+    }
+
+    pub fn set_account(&mut self, p: CloudProvider, a: Account) {
+        self.accounts.retain(|(q, _)| *q != p);
+        self.accounts.push((p, a));
+        self.accounts.sort_by_key(|(q, _)| *q);
+    }
+
+    /// What the Compare page needs of this person's things.
+    pub fn mine(&self) -> crate::compare::Mine {
+        crate::compare::Mine {
+            installs: self.installs_now(),
+            in_use: self.in_use.clone(),
+            cloud: self.cloud.clone(),
+            connected: self.accounts.iter().filter(|(_, a)| a.connected()).map(|(p, _)| *p).collect(),
+            speeds: self.speeds.clone(),
+        }
+    }
+
+    /// A cloud model's name, as the catalog (or live OpenAI account list) has it.
+    pub fn cloud_name(&self, r: &CloudModelRef) -> String {
+        if let Some(c) = self.catalog.cloud.iter().find(|c| c.provider == r.provider && c.id == r.id) {
+            return c.name.clone();
+        }
+        if r.provider == CloudProvider::OpenAi
+            && let Some(m) = self.openai_models.iter().find(|m| m.id == r.id)
+        {
+            return m.name.clone();
+        }
+        r.id.clone()
+    }
+
+    /// The provider's model that did best in Sekka's evaluations; of equals,
+    /// the catalog's first.
+    pub fn best_cloud(&self, p: CloudProvider) -> Option<CloudModelRef> {
+        self.catalog
+            .cloud
+            .iter()
+            .rev()
+            .filter(|c| c.provider == p)
+            .max_by(|a, b| {
+                (a.faults.share(), a.desktop.share())
+                    .partial_cmp(&(b.faults.share(), b.desktop.share()))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|c| CloudModelRef { provider: p, id: c.id.clone() })
+    }
+}
+
+/// First run: the hardware, a recommendation, its download, hello.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirstRun {
+    Looking,
+    Recommend,
+    Downloading,
+    Ready,
+}
+
+/// A note in Memory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub id: String,
+    pub text: String,
+    pub created: Millis,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub global: bool,
+    pub projects: Vec<String>,
+    pub sessions: Vec<String>,
+}
+
+/// One workspace/repository path belonging to a Project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectPathItem {
+    pub path: String,
+    pub exists: bool,
+    pub git_branch: Option<String>,
+}
+
+/// A named project grouping code/repository roots and project-scoped memories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectItem {
+    pub id: String,
+    pub name: String,
+    pub paths: Vec<ProjectPathItem>,
+    pub description: String,
+    /// When this project was last created, edited, attached, or chatted in.
+    pub last_used: Millis,
+}
+
+/// What's open over the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerMenu {
+    /// How far it may go on its own.
+    Mode,
+    /// What it may use besides commands.
+    Reach,
+}
+
+/// Which slot the floating searchable MRU project picker is updating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectPickerTarget {
+    /// Attach or detach the active project on a conversation.
+    Conversation(ConvId),
+    /// Choose whether a manual note on Memory is Global or tagged to a project.
+    MemoryDraft,
+    /// Filter the Memory page to All, Global, or a specific project.
+    MemoryFilter,
+    /// Where the note being changed belongs.
+    MemoryEdit,
+}
+
+/// Open state of the searchable project picker overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectPickerState {
+    pub target: ProjectPickerTarget,
+    pub query: String,
+    pub hovered: Option<String>,
+    pub highlighted: usize,
+}
+
+/// How to undo the last thing done to the memory.
+#[derive(Clone, Debug)]
+pub enum MemoryUndo {
+    /// The note as it was before it was changed or forgotten.
+    Note(Note),
+    State(StateItem),
+    /// The table deleted, and the backup made just before.
+    Table { table: TableItem, snapshot: String },
+    /// The backup made of what was here, and what was.
+    WentBack { snapshot: String, was: Box<crate::memory::Contents> },
+    Row { table: String, row: crate::memory::Row, deleted: bool },
+}
+
+/// Where folder(s) chosen from Hako's folder picker should go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickFolderTarget {
+    /// Add into the active create/edit project form (opening it if closed).
+    Draft,
+    /// Append directly to an existing saved project by id.
+    Project(String),
+}
+
+/// A scoped working-state entry in SQLite memory (e.g. `wow:character`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateItem {
+    pub scope: String,
+    pub key: String,
+    pub value: String,
+}
+
+/// An agent-created SQLite table, view, or FTS5 table in `memory.db`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableItem {
+    pub name: String,
+    pub kind: String,
+    pub columns: Vec<String>,
+    pub row_count: u64,
+}
+
+/// A stored backup snapshot of `memory.db` in `memory-backups/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotItem {
+    pub filename: String,
+    pub tier: String,
+    pub created: Millis,
+    pub label: Option<String>,
+    pub bytes: u64,
+}
+
+/// Conflict shown when a recorded shortcut is already bound to another action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutConflict {
+    pub action: crate::shortcuts::ShortcutAction,
+    pub chord: String,
+    pub existing_label: String,
+}
+
+/// Live snapshot of `tasuke-daemon` polled for the Voice page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VoiceStatus {
+    pub daemon_running: bool,
+    pub daemon_pid: Option<u32>,
+    pub hud_running: bool,
+    pub voice_state: String,
+    pub wake_active: bool,
+    pub active_tts: String,
+    pub tts_error: Option<String>,
+    pub last_tts_latency_ms: Option<u64>,
+    /// `Some(bool)` when the daemon or accounts probe reported OpenAI key readiness;
+    /// `None` leaves the GUI's cached value untouched (avoiding per-poll keyring reads).
+    pub openai_api_key_ready: Option<bool>,
+    pub openai_custom_url: bool,
+    pub kokoro_ready: bool,
+    pub pocket_ready: bool,
+    pub phonon_ready: bool,
+    pub qwen3_ready: bool,
+    pub chatterbox_ready: bool,
+    pub engine_reasons: HashMap<String, String>,
+    pub last_vision: Option<String>,
+    pub voice_session: Option<String>,
+    pub shortcuts: crate::shortcuts::VoiceShortcuts,
+}
+
+/// Editable Voice, TTS, Vision, and HUD state shown on `Page::Voice`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoicePanel {
+    pub daemon_running: bool,
+    pub daemon_pid: Option<u32>,
+    pub hud_running: bool,
+    pub voice_state: String,
+    pub wake_active: bool,
+    pub active_tts: String,
+    pub tts_error: Option<String>,
+    pub dismissed_tts_error: Option<String>,
+    pub last_tts_latency_ms: Option<u64>,
+    pub last_vision: Option<String>,
+    pub voice_session: Option<String>,
+    pub shortcuts: crate::shortcuts::VoiceShortcuts,
+    pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
+    pub shortcut_conflict: Option<ShortcutConflict>,
+    /// 0 = Push-to-talk, 1 = Wake word, 2 = Both.
+    pub trigger: u8,
+    pub wake_phrases: String,
+    /// Last applied wake phrases written by other Voice toggles so half-typed
+    /// edits stay isolated until the user clicks Apply or presses Enter.
+    pub wake_phrases_saved: String,
+    /// 0 = 0.8 s, 1 = 1.4 s, 2 = 2.2 s.
+    pub silence_index: u8,
+    pub barge_in: bool,
+    /// 0 = Off, 1 = Soft, 2 = Crisp.
+    pub chime_style: u8,
+    /// 0 = Quiet (0.25), 1 = Medium (0.45), 2 = Loud (0.85).
+    pub chime_volume_index: u8,
+    /// false = Active window, true = Full screen.
+    pub capture_screen: bool,
+    /// 0 = Auto, 1 = Kokoro, 2 = Pocket, 3 = Phonon, 4 = Qwen3 (GPU),
+    /// 5 = Chatterbox (GPU), 6 = OpenAI Speech, 7 = System, 8 = Muted.
+    pub tts_backend: u8,
+    pub kokoro_voice: String,
+    pub pocket_voice: String,
+    pub phonon_voice: String,
+    pub qwen3_voice: String,
+    pub chatterbox_voice: String,
+    pub openai_voice: String,
+    pub openai_api_key_ready: bool,
+    pub openai_custom_url: bool,
+    pub kokoro_ready: bool,
+    pub pocket_ready: bool,
+    pub phonon_ready: bool,
+    pub qwen3_ready: bool,
+    pub chatterbox_ready: bool,
+    pub engine_reasons: HashMap<String, String>,
+    /// 0 = 0.9x, 1 = 1.0x, 2 = 1.15x, 3 = 1.3x.
+    pub speed_index: u8,
+    pub test_text: String,
+    pub notice: Option<String>,
+    pub notice_is_error: bool,
+    /// When true, `notice` is rendered inline under Voice preview inside the
+    /// Spoken replies (TTS) card instead of the top pinned page banner.
+    pub notice_in_speech: bool,
+    /// True while a `VoiceSpeakTest` request is in flight (including GPU worker startup).
+    pub tts_testing: bool,
+}
+
+impl Default for VoicePanel {
+    fn default() -> VoicePanel {
+        VoicePanel {
+            daemon_running: false,
+            daemon_pid: None,
+            hud_running: false,
+            voice_state: "Idle".into(),
+            wake_active: false,
+            active_tts: "Kokoro (CPU)".into(),
+            tts_error: None,
+            dismissed_tts_error: None,
+            last_tts_latency_ms: None,
+            last_vision: None,
+            voice_session: None,
+            shortcuts: crate::shortcuts::VoiceShortcuts::default(),
+            recording_shortcut: None,
+            shortcut_conflict: None,
+            trigger: 0,
+            wake_phrases: "hey tasuke, jarvis".into(),
+            wake_phrases_saved: "hey tasuke, jarvis".into(),
+            silence_index: 1,
+            barge_in: true,
+            chime_style: 1,
+            chime_volume_index: 1,
+            capture_screen: false,
+            tts_backend: 0,
+            kokoro_voice: "af_heart".into(),
+            pocket_voice: "bria".into(),
+            phonon_voice: "Zoey".into(),
+            qwen3_voice: "ryan".into(),
+            chatterbox_voice: "bria".into(),
+            openai_voice: "nova".into(),
+            openai_api_key_ready: false,
+            openai_custom_url: false,
+            kokoro_ready: true,
+            pocket_ready: true,
+            phonon_ready: true,
+            qwen3_ready: true,
+            chatterbox_ready: true,
+            engine_reasons: HashMap::new(),
+            speed_index: 1,
+            test_text: "Ready when you are. Ask me anything while you play.".into(),
+            notice: None,
+            notice_is_error: false,
+            notice_in_speech: false,
+            tts_testing: false,
+        }
+    }
+}
+
+impl VoicePanel {
+    pub fn silence_seconds(&self) -> f32 {
+        match self.silence_index {
+            0 => 0.8,
+            2 => 2.2,
+            _ => 1.4,
+        }
+    }
+
+    pub fn chime_volume(&self) -> f32 {
+        match self.chime_volume_index {
+            0 => 0.25,
+            2 => 0.85,
+            _ => 0.45,
+        }
+    }
+
+    pub fn speed(&self) -> f32 {
+        match self.speed_index {
+            0 => 0.9,
+            2 => 1.15,
+            3 => 1.3,
+            _ => 1.0,
+        }
+    }
+
+    pub fn apply_status(&mut self, s: VoiceStatus) {
+        self.daemon_running = s.daemon_running;
+        self.daemon_pid = s.daemon_pid;
+        self.hud_running = s.hud_running;
+        self.voice_state = s.voice_state;
+        self.wake_active = s.wake_active;
+        if s.daemon_running {
+            if !s.active_tts.is_empty() {
+                self.active_tts = s.active_tts;
+            }
+        } else {
+            self.active_tts.clear();
+        }
+        self.last_tts_latency_ms = s.last_tts_latency_ms;
+        if let Some(key_ready) = s.openai_api_key_ready {
+            self.openai_api_key_ready = key_ready;
+        }
+        self.openai_custom_url = s.openai_custom_url;
+        self.kokoro_ready = s.kokoro_ready;
+        self.pocket_ready = s.pocket_ready;
+        self.phonon_ready = s.phonon_ready;
+        self.qwen3_ready = s.qwen3_ready;
+        self.chatterbox_ready = s.chatterbox_ready;
+        self.engine_reasons = s.engine_reasons;
+        match s.tts_error {
+            Some(err) => {
+                if self.dismissed_tts_error.as_deref() != Some(err.as_str()) {
+                    self.tts_error = Some(err);
+                }
+            }
+            None => {
+                self.tts_error = None;
+                self.dismissed_tts_error = None;
+            }
+        }
+        self.last_vision = s.last_vision;
+        self.voice_session = s.voice_session;
+        self.shortcuts = s.shortcuts;
+    }
+}
+
+/// Which text field on `Page::Tools` is being edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolsField {
+    OpenAiAllowedDomains,
+    OpenAiVectorStores,
+    AnthropicAllowedDomains,
+    AnthropicBlockedDomains,
+    AnthropicMaxUses,
+    OpenAiMcpLabel,
+    OpenAiMcpUrl,
+    OpenAiMcpToken,
+    OpenAiMcpAllowed,
+    AnthropicMcpLabel,
+    AnthropicMcpUrl,
+    AnthropicMcpToken,
+    AnthropicMcpAllowed,
+}
+
+/// Editable generic & cloud-provider tool configuration shown on `Page::Tools`.
+#[derive(Clone, Debug, Default)]
+pub struct ToolsPanel {
+    pub auto_approve_default: bool,
+    pub clipboard_default: bool,
+    pub confirm_reset: bool,
+    pub config: ToolsConfig,
+    pub openai_allowed_domains: String,
+    pub openai_vector_stores: String,
+    pub anthropic_allowed_domains: String,
+    pub anthropic_blocked_domains: String,
+    pub anthropic_max_uses: String,
+    pub openai_mcp_label: String,
+    pub openai_mcp_url: String,
+    pub openai_mcp_token: String,
+    pub openai_mcp_allowed: String,
+    pub openai_mcp_auto_approve: bool,
+    pub anthropic_mcp_label: String,
+    pub anthropic_mcp_url: String,
+    pub anthropic_mcp_token: String,
+    pub anthropic_mcp_allowed: String,
+    pub notice: Option<String>,
+}
+
+impl ToolsPanel {
+    pub fn from_config(auto_approve: bool, clipboard: bool, config: ToolsConfig) -> ToolsPanel {
+        let mut p = ToolsPanel {
+            auto_approve_default: auto_approve,
+            clipboard_default: clipboard,
+            config,
+            ..ToolsPanel::default()
+        };
+        p.sync_text_fields();
+        p
+    }
+
+    pub fn sync_text_fields(&mut self) {
+        self.openai_allowed_domains = self.config.openai.web_search_allowed_domains.join(", ");
+        self.openai_vector_stores = self.config.openai.file_search_vector_store_ids.join(", ");
+        self.anthropic_allowed_domains = self.config.anthropic.web_allowed_domains.join(", ");
+        self.anthropic_blocked_domains = self.config.anthropic.web_blocked_domains.join(", ");
+        self.anthropic_max_uses = self.config.anthropic.web_max_uses.map(|n| n.to_string()).unwrap_or_default();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Show(Page),
+    NewConversation,
+    Edit(ConvId, EditorAction),
+    Send(ConvId),
+    /// A suggestion pressed: sent as written.
+    Suggest(ConvId, String),
+    Stop(ConvId),
+    Retry(ConvId),
+    Decide(ConvId, String, Decision),
+    /// Open or close an item or run of the transcript.
+    Toggle(ConvId, u64),
+    Read(ConvId, Reading),
+    Act(ConvId, bool),
+    AutoApprove(ConvId, bool),
+    /// Unified command mode switch: 0 = Look only, 1 = Ask first, 2 = Auto-run.
+    CommandMode(ConvId, u8),
+    ScreenVision(ConvId, bool),
+    Clipboard(ConvId, bool),
+    Desktop(ConvId, bool),
+    /// Open one of the composer's menus, or close the one that's open.
+    ComposerMenu(Option<ComposerMenu>),
+    /// Narrow the sidebar's conversations to those with these words.
+    ConversationSearch(String),
+    /// A fixture's turn: its next event is due (for the player of this
+    /// generation).
+    Step(ConvId, u64),
+    /// The agent woke the window: its turn has events.
+    Woke(ConvId),
+    Thumb(PathBuf, Thumb),
+    OpenLink(String),
+    Copy(String),
+    /// Time to look at the model server again.
+    Poll,
+    /// What the look found.
+    Polled(Box<crate::server::Polled>),
+    /// The conversations and notes, read from disk after the window opened.
+    #[cfg(feature = "live")]
+    Loaded(Box<crate::live::Loaded>),
+    /// Live push event from `tasuke-daemon` (voice turns, errors, streaming output).
+    #[cfg(feature = "live")]
+    DaemonEvent(Box<tasuke_daemon::DaemonEvent>),
+    /// Subscription to `tasuke-daemon` closed (stopped, restarted, or crashed).
+    DaemonDisconnected,
+    /// The clock moved on: relative times say so.
+    Tick,
+    // Models.
+    Hardware(Box<Hardware>),
+    HideOrigin(String, bool),
+    Download(ModelId),
+    Pause,
+    Resume,
+    CancelDownload,
+    /// A fixture's download moved on.
+    DownloadTick,
+    /// A real download's event.
+    Downloaded(ModelId, DownloadNews),
+    Use(ModelId),
+    Remove(ModelId),
+    Removed(ModelId, Result<(), String>),
+    /// Expand or collapse a model card's "More about this model" notes.
+    ToggleModelNotes(String),
+    /// Opens or closes a settings page's fold, by its name.
+    Fold(&'static str),
+    /// Which company's own tools the Permissions page shows.
+    ToolsCloud(CloudProvider),
+    // Compare.
+    /// Sort by the table's column, ascending or not.
+    CompareSort(usize, bool),
+    /// The row whose details show, by key.
+    CompareSelect(Option<String>),
+    CompareFitsOnly(bool),
+    CompareCloud(bool),
+    /// Time a model here, by its row's key.
+    Measure(String),
+    /// What the timing is doing.
+    Measuring(String, String),
+    Measured(String, Result<Measured, String>),
+    // Accounts.
+    /// Open the sheet that connects an account, and what to use once it is.
+    Connect(CloudProvider, Option<CloudModelRef>),
+    ConnectProvider(CloudProvider),
+    ConnectKey(String),
+    ConnectCheck,
+    /// Start OpenAI's official "Sign in with ChatGPT" OAuth flow (`force_consent`).
+    ConnectChatGpt(bool),
+    /// Authorization URL generated for the active ChatGPT browser sign-in flow.
+    ConnectAuthUrl(String),
+    /// Result of "Sign in with ChatGPT": account label + available models, or error.
+    ConnectChatGptDone(Result<(String, Vec<CloudModelInfo>), String>),
+    /// The provider's answer: the models the key can use, or why not.
+    ConnectChecked(CloudProvider, Result<Vec<String>, String>),
+    ConnectClose,
+    Disconnect(CloudProvider),
+    RemoveApiKey(CloudProvider),
+    /// The accounts, as the keyring and ChatGPT OAuth store have them.
+    Accounts(Vec<(CloudProvider, Account)>),
+    /// Live model list fetched for a connected OpenAI account.
+    OpenAiModels(Vec<CloudModelInfo>),
+    /// Use a cloud model (connecting its account first if it isn't).
+    UseCloud(CloudModelRef),
+    // Memory.
+    Forget(String),
+    MemoryUndo,
+    MemorySearch(String),
+    MemoryScopeFilter(Option<String>),
+    MemoryDraft(String),
+    MemoryDraftProject(Option<String>),
+    MemoryAdd,
+    MemoryDropTable(String),
+    /// Reading and changing what's remembered, its tables and its backups.
+    Memory(crate::memory::Act),
+    /// Writing the system prompt, and going back to the built-in one.
+    Prompt(crate::prompt::Act),
+    // Projects.
+    ProjectOpenNew,
+    ProjectEdit(String),
+    ProjectCancelEdit,
+    ProjectDraftName(String),
+    ProjectDraftDesc(String),
+    ProjectPickFolders(PickFolderTarget),
+    ProjectFoldersPicked(PickFolderTarget, Result<Vec<ProjectPathItem>, String>),
+    ProjectDraftRemoveFolder(usize),
+    ProjectDraftMakePrimary(usize),
+    ProjectCreate,
+    ProjectRemoveFolder(String, String),
+    ProjectOpenInHako(String),
+    ProjectDelete(String),
+    ProjectDeleteConfirm(String),
+    ProjectDeleteCancel,
+    NewProjectConversation(String),
+    SetConversationProject(ConvId, Option<String>),
+    ProjectPickerOpen(ProjectPickerTarget),
+    ProjectPickerQuery(String),
+    ProjectPickerHover(Option<String>),
+    ProjectPickerMove(i32),
+    ProjectPickerSelect(Option<String>),
+    ProjectPickerSubmit,
+    ProjectPickerClose,
+    ProjectListFilter(String),
+    // Voice.
+    VoiceTrigger(u8),
+    VoiceWakePhrases(String),
+    VoiceSilence(u8),
+    VoiceBargeIn(bool),
+    VoiceChimeStyle(u8),
+    VoiceChimeVolume(u8),
+    VoiceTestChime(bool),
+    VoiceCaptureScreen(bool),
+    VoiceTtsBackend(u8),
+    VoiceKokoroSpeaker(String),
+    VoicePocketSpeaker(String),
+    VoicePhononSpeaker(String),
+    VoiceQwen3Speaker(String),
+    VoiceChatterboxSpeaker(String),
+    VoiceOpenAiSpeaker(String),
+    VoiceConnectOpenAiKey,
+    VoiceSpeed(u8),
+    VoiceTestText(String),
+    VoiceSaveConfig,
+    VoiceSpeakTest,
+    VoiceStartDaemon,
+    VoiceStopDaemon,
+    VoiceLaunchHud,
+    VoiceCloseHud,
+    VoicePollNow,
+    VoicePushToTalk,
+    /// Speak in this conversation: voice turns continue it (or start a new
+    /// one, when there's nothing in it yet) and listening starts or stops.
+    VoiceTalk(ConvId),
+    VoiceInterrupt,
+    VoiceTestVision,
+    /// Pin voice turns to continue an existing conversation.
+    VoicePinConversation(ConvId),
+    /// Clear the pinned voice target so the next voice turn starts a new conversation.
+    VoiceNewSession,
+    VoiceStatusPolled(Box<VoiceStatus>),
+    VoiceActionDone(Result<String, String>),
+    VoiceSpeakDone(Result<String, String>),
+    VoiceDismissNotice,
+    VoiceDismissTtsError,
+    VoiceRecordShortcut(crate::shortcuts::ShortcutAction),
+    VoiceShortcutRecorded(crate::shortcuts::Chord),
+    VoiceShortcutRecordCancel,
+    VoiceShortcutClear(crate::shortcuts::ShortcutAction),
+    VoiceShortcutConfirmReplace,
+    VoiceShortcutUseDefault(crate::shortcuts::ShortcutAction),
+    VoiceOpenKeyboardSettings,
+    // Tools & Settings page.
+    ToolsSetDefaultAutoApprove(bool),
+    ToolsSetDefaultClipboard(bool),
+    ToolsToggleGeneric(&'static str, bool),
+    ToolsToggleOpenAi(&'static str, bool),
+    ToolsToggleAnthropic(&'static str, bool),
+    ToolsOpenAiSearchSize(&'static str),
+    ToolsOpenAiMemory(&'static str),
+    ToolsOpenAiImageQuality(&'static str),
+    ToolsOpenAiImageSize(&'static str),
+    ToolsAnthropicToolSearchMode(&'static str),
+    ToolsField(ToolsField, String),
+    ToolsOpenAiMcpAutoApprove(bool),
+    ToolsApplyOptions,
+    ToolsAddMcp(CloudProvider),
+    ToolsMcpSaved {
+        provider: CloudProvider,
+        label: String,
+        url: String,
+        approval: String,
+        allowed: Vec<String>,
+        result: Result<bool, String>,
+    },
+    ToolsRemoveMcp(CloudProvider, String),
+    ToolsRequestReset,
+    ToolsCancelReset,
+    ToolsConfirmReset,
+    // First run.
+    FirstRunDownload,
+    /// Sign in with ChatGPT, and use its best model.
+    FirstRunChatGpt,
+    /// Use an account that's connected already.
+    FirstRunUse(CloudProvider),
+    FirstRunDone,
+    FirstRunSkip,
+}
+
+/// What a download said, as the window needs it.
+#[derive(Clone, Debug)]
+pub enum DownloadNews {
+    Progress { done: Bytes, total: Bytes, rate: f64 },
+    Checking,
+    Paused,
+    Resumed,
+    Finished,
+    Failed(String),
+    Cancelled,
+}
+
+/// Where the window's data comes from.
+pub enum Backend {
+    /// Made-up data (`--fixture`): nothing is read or changed.
+    Fixture,
+    #[cfg(feature = "live")]
+    Live(crate::live::Env),
+}
+
+impl Backend {
+    pub fn is_fixture(&self) -> bool {
+        matches!(self, Backend::Fixture)
+    }
+}
+
+pub struct Tasuke {
+    pub backend: Backend,
+    clock: Clock,
+    /// Fixtures keep their clock, moved on by the time since launch.
+    fixed_clock: bool,
+    launched: Instant,
+    pub page: Page,
+    pub conversations: Vec<Conversation>,
+    next_id: u64,
+    pub models: Models,
+    /// Model card ids whose "More about this model" notes are expanded.
+    pub expanded_model_notes: HashSet<String>,
+    /// The settings pages' open folds.
+    pub folds: HashSet<&'static str>,
+    pub tools_cloud: CloudProvider,
+    pub notes: Vec<Note>,
+    pub states: Vec<StateItem>,
+    pub tables: Vec<TableItem>,
+    pub snapshots: Vec<SnapshotItem>,
+    pub projects: Vec<ProjectItem>,
+    /// Slug of the last project started or interacted with, used as the
+    /// default when starting a new conversation and persisted in `config.toml`.
+    pub last_project: Option<String>,
+    /// Monotonically incremented each time `last_project` is recorded or cleared.
+    last_project_rev: u64,
+    pub project_picker: Option<ProjectPickerState>,
+    pub project_filter: String,
+    pub project_editor_open: bool,
+    pub project_editing_id: Option<String>,
+    pub project_draft_name: String,
+    pub project_draft_folders: Vec<ProjectPathItem>,
+    pub project_draft_desc: String,
+    pub project_picking: bool,
+    pub project_pending_delete: Option<String>,
+    pub project_notice: Option<String>,
+    /// What was just done to the memory, or what went wrong.
+    pub memory_notice: Option<Result<String, String>>,
+    pub memory_undo: Option<MemoryUndo>,
+    pub looking: crate::memory::Looking,
+    pub prompt: crate::prompt::Prompt,
+    pub memory_search: String,
+    pub memory_scope_filter: Option<String>,
+    pub memory_draft: String,
+    pub memory_draft_project: Option<String>,
+    pub voice: VoicePanel,
+    pub tools_panel: ToolsPanel,
+    pub chip: Chip,
+    /// The last finished turn's speed, in tokens a second.
+    pub speed: Option<f32>,
+    pub first_run: Option<FirstRun>,
+    pub thumbs: HashMap<PathBuf, Thumb>,
+    window: Option<WindowKey>,
+    stream: Option<MsgSender<Msg>>,
+    /// Pictures asked for before there was a stream to answer on.
+    wanted: Vec<PathBuf>,
+    /// The fixture launched, for its title in tests.
+    pub fixture: Option<String>,
+    /// What's open over the composer.
+    pub composer_menu: Option<ComposerMenu>,
+    /// What the sidebar's conversations are narrowed to.
+    pub conversation_search: String,
+    /// The model server, polled: a look under way, when the last ended,
+    /// and whether the desktop is showing the window (it looks less often
+    /// when it isn't).
+    polling: bool,
+    last_poll: Option<Instant>,
+    suspended: bool,
+    /// The window's title as last set.
+    title: String,
+    /// Conversations still being read from disk.
+    pub loading: bool,
+    /// The account being connected, on its sheet.
+    pub connect: Option<Connect>,
+}
+
+/// The fixtures `--fixture` takes.
+pub const FIXTURES: &[&str] = &[
+    "home",
+    "diagnose",
+    "root-approval",
+    "day-theme",
+    "checkup",
+    "server-down",
+    "models-8gb",
+    "models-32gb",
+    "models-unified",
+    "compare",
+    "compare-8gb",
+    "compare-cloud",
+    "connect",
+    "connected",
+    "cloud-home",
+    "downloading",
+    "first-run",
+    "first-run-laptop",
+    "models-laptop",
+    "memory",
+    "memory-backup",
+    "memory-table",
+    "prompt",
+    "voice",
+];
+
+impl Tasuke {
+    pub(crate) fn empty(backend: Backend, clock: Clock, fixed_clock: bool) -> Tasuke {
+        Tasuke {
+            backend,
+            clock,
+            fixed_clock,
+            launched: Instant::now(),
+            page: Page::Conversation(ConvId(0)),
+            conversations: Vec::new(),
+            next_id: 0,
+            models: Models {
+                hardware: None,
+                battery: false,
+                catalog: Catalog::load_default(),
+                prefs: Preferences::default(),
+                installs: Installs::new(),
+                in_use: None,
+                cloud: None,
+                accounts: Vec::new(),
+                openai_models: Vec::new(),
+                speeds: Speeds::default(),
+                timing: None,
+                timing_failed: None,
+                download: None,
+                server: String::new(),
+                idle_minutes: 10,
+                problem: None,
+                compare: crate::compare::View::default(),
+            },
+            expanded_model_notes: HashSet::new(),
+            folds: HashSet::new(),
+            tools_cloud: CloudProvider::OpenAi,
+            notes: Vec::new(),
+            states: Vec::new(),
+            tables: Vec::new(),
+            snapshots: Vec::new(),
+            projects: Vec::new(),
+            last_project: None,
+            last_project_rev: 0,
+            project_picker: None,
+            project_filter: String::new(),
+            project_editor_open: false,
+            project_editing_id: None,
+            project_draft_name: String::new(),
+            project_draft_folders: Vec::new(),
+            project_draft_desc: String::new(),
+            project_picking: false,
+            project_pending_delete: None,
+            project_notice: None,
+            memory_notice: None,
+            memory_undo: None,
+            looking: crate::memory::Looking::default(),
+            prompt: crate::prompt::Prompt::default(),
+            memory_search: String::new(),
+            memory_scope_filter: None,
+            memory_draft: String::new(),
+            memory_draft_project: None,
+            voice: VoicePanel::default(),
+            tools_panel: ToolsPanel::from_config(false, false, ToolsConfig::default()),
+            chip: Chip { name: String::new(), state: ModelState::Missing },
+            speed: None,
+            first_run: None,
+            thumbs: HashMap::new(),
+            window: None,
+            stream: None,
+            wanted: Vec::new(),
+            fixture: None,
+            composer_menu: None,
+            conversation_search: String::new(),
+            polling: false,
+            last_poll: None,
+            suspended: false,
+            title: String::new(),
+            loading: false,
+            connect: None,
+        }
+    }
+
+    /// The window on a fixture: made-up machines, conversations and notes,
+    /// the real catalog.
+    pub fn fixture(name: &str) -> Option<Tasuke> {
+        if !FIXTURES.contains(&name) {
+            return None;
+        }
+        let mut t = Tasuke::empty(Backend::Fixture, fixture::CLOCK, true);
+        t.fixture = Some(name.to_owned());
+        let hw = match name {
+            "models-8gb" | "compare-8gb" | "first-run" | "downloading" | "connect" | "connected" | "cloud-home" => {
+                fixture::laptop_8gb()
+            }
+            "first-run-laptop" | "models-laptop" => fixture::laptop_integrated(),
+            "models-unified" => fixture::apu_128gb(),
+            _ => fixture::desktop_32gb(),
+        };
+        let anthropic = if matches!(name, "compare-cloud" | "connected" | "cloud-home") {
+            Account::Connected { hint: "sk-ant-…7a3f".into(), from_env: false }
+        } else {
+            Account::Absent
+        };
+        t.models.set_account(CloudProvider::Anthropic, anthropic);
+        t.models.set_account(CloudProvider::OpenAi, Account::Absent);
+        if matches!(name, "compare" | "compare-cloud") {
+            for key in
+                ["gemma-4-31b", "anthropic/claude-sonnet-5-5"].into_iter().take(if name == "compare" { 1 } else { 2 })
+            {
+                if let Some(m) = fixture::timing(key, &t.models.catalog, &hw) {
+                    t.models.speeds.record(key, m);
+                }
+            }
+        }
+        t.models.server = format!("Running · a model unloads after {} minutes unused", t.models.idle_minutes);
+        t.notes = fixture::notes()
+            .into_iter()
+            .map(|(id, text, created)| Note {
+                id,
+                text: text.into(),
+                created,
+                category: "general".into(),
+                tags: Vec::new(),
+                pinned: false,
+                global: true,
+                projects: Vec::new(),
+                sessions: Vec::new(),
+            })
+            .collect();
+        // What's downloaded on each machine.
+        let installed: &[&str] = match name {
+            "models-8gb" | "compare-8gb" | "cloud-home" | "connected" => &["gemma-4-12b"],
+            "models-unified" => &["gemma-4-31b"],
+            "first-run" | "first-run-laptop" | "models-laptop" | "downloading" | "connect" => &[],
+            _ => &["gemma-4-31b", "gpt-oss-20b"],
+        };
+        for id in installed {
+            t.models.installs.insert(ModelId::new(*id), Install::Installed);
+        }
+        if name == "models-unified" {
+            let total =
+                t.models.catalog.get(&ModelId::new("nemotron-3.5-bolt")).map(|e| e.download_size()).unwrap_or_default();
+            t.models
+                .installs
+                .insert(ModelId::new("nemotron-3.5-bolt"), Install::Partial { have: total.scale(0.38), total });
+        }
+        t.models.in_use = installed.first().map(|id| ModelId::new(*id));
+        t.models.battery = !matches!(hw.gpus.first(), Some(g) if g.name.contains("RTX 5090") || g.name.contains("8060S"));
+        t.models.hardware = Some(hw);
+        t.chip = Chip {
+            name: t
+                .models
+                .in_use
+                .as_ref()
+                .and_then(|id| t.models.catalog.get(id))
+                .map(|e| e.name.clone())
+                .unwrap_or_default(),
+            state: if t.models.in_use.is_some() { ModelState::Asleep } else { ModelState::Missing },
+        };
+        // The earlier conversations, played to where they stopped, and the
+        // one the check-up and server-down fixtures add.
+        let n = fixture::CLOCK.now;
+        let mut all = fixture::conversations();
+        match name {
+            "checkup" => all.push(fixture::Conversation {
+                title: "Give my computer a check-up",
+                at: n - 40_000,
+                text: "Give my computer a check-up",
+                script: fixture::checkup(),
+                act: true,
+                desktop: false,
+            }),
+            "server-down" => all.push(fixture::Conversation {
+                title: "Is my graphics card running hot?",
+                at: n - 30_000,
+                text: "Is my graphics card running hot?",
+                script: fixture::server_down(),
+                act: true,
+                desktop: false,
+            }),
+            _ => {}
+        }
+        for c in all {
+            let id = t.add_conversation(c.at, c.act, false, false, false, c.desktop);
+            let conv = t.conversation_mut(id).expect("just added");
+            conv.title = c.title.to_owned();
+            conv.transcript.user(c.text, c.at);
+            let mut player = Player::new(c.script);
+            let mut at = c.at;
+            loop {
+                while let Some(d) = player.next_in() {
+                    at += d.as_millis() as Millis;
+                    if let Some(e) = player.advance() {
+                        conv.transcript.apply(e, at);
+                    }
+                }
+                // Earlier conversations were answered Run; the latest two
+                // wait for the person.
+                let pending = conv.transcript.pending_approval().map(|p| p.call_id.clone());
+                match pending {
+                    Some(call) if c.at < fixture::CLOCK.now - 10 * 60_000 => {
+                        conv.transcript.decide(&call, Decision::Allow);
+                        player.decide(&call, &Decision::Allow);
+                        at += 1_500;
+                    }
+                    _ => break,
+                }
+            }
+            conv.updated = at.min(fixture::CLOCK.now);
+            if !player.is_done() {
+                conv.turn = Some(Turn::Script(player));
+            }
+            if let Some(tps) = conv.transcript.decode_tps {
+                t.speed = Some(tps);
+            }
+        }
+        let by_title = |t: &Tasuke, title: &str| t.conversations.iter().find(|c| c.title == title).map(|c| c.id);
+        t.page = match name {
+            "diagnose" => {
+                t.chip.state = ModelState::Ready;
+                Page::Conversation(by_title(&t, "Why is my disk filling up?").expect("in the fixture"))
+            }
+            "root-approval" => {
+                t.chip.state = ModelState::Ready;
+                Page::Conversation(by_title(&t, "Clean up old system versions").expect("in the fixture"))
+            }
+            "day-theme" => Page::Conversation(by_title(&t, "Switch to the Day theme").expect("in the fixture")),
+            "checkup" => {
+                t.chip.state = ModelState::Ready;
+                Page::Conversation(by_title(&t, "Give my computer a check-up").expect("in the fixture"))
+            }
+            "server-down" => {
+                t.chip.state = ModelState::Off;
+                t.models.server = "Stopped · it starts when you send something".into();
+                Page::Conversation(by_title(&t, "Is my graphics card running hot?").expect("in the fixture"))
+            }
+            "models-8gb" | "models-32gb" | "models-unified" | "models-laptop" => Page::Models,
+            "compare" => {
+                t.models.compare.selected = Some("gemma-4-31b".into());
+                Page::Compare
+            }
+            "compare-8gb" => {
+                t.models.compare.fits_only = true;
+                t.models.compare.selected = Some("gemma-4-26b-a4b".into());
+                Page::Compare
+            }
+            "compare-cloud" => {
+                t.models.compare.selected = Some("anthropic/claude-sonnet-5-5".into());
+                Page::Compare
+            }
+            "prompt" => {
+                t.prompt.added = fixture::added_to_prompt();
+                Page::Prompt
+            }
+            "memory" | "memory-backup" | "memory-table" => {
+                fixture::remember(&mut t);
+                match name {
+                    "memory-backup" => {
+                        t.looking.backup = Some(fixture::BACKUP.into());
+                        Page::Backup
+                    }
+                    "memory-table" => {
+                        t.looking.table = Some(fixture::table());
+                        Page::Table
+                    }
+                    _ => Page::Memory,
+                }
+            }
+            "voice" => {
+                t.voice.daemon_running = true;
+                t.voice.daemon_pid = Some(4821);
+                t.voice.voice_state = "Idle".into();
+                t.voice.active_tts = "Kokoro (CPU)".into();
+                t.voice.last_vision = Some("World of Warcraft · 1024×576 · 24 ms".into());
+                t.voice.shortcuts = crate::shortcuts::VoiceShortcuts {
+                    push_to_talk: Some("Alt+Super+T".into()),
+                    interrupt: Some("Alt+Super+S".into()),
+                };
+                Page::Voice
+            }
+            _ => Page::Conversation(t.new_conversation_id()),
+        };
+        // Pending fixtures stay busy (their turns wait on a card): the
+        // others' players are done.
+        if matches!(name, "first-run" | "first-run-laptop" | "downloading") {
+            t.conversations.clear();
+            t.notes.clear();
+            t.speed = None;
+            let id = t.new_conversation_id();
+            t.page = Page::Conversation(id);
+            t.first_run = Some(FirstRun::Recommend);
+            if name == "downloading" {
+                t.first_run = Some(FirstRun::Downloading);
+                if let Some(rec) = t.first_choice() {
+                    let total = t.models.catalog.get(&rec).map(|e| e.download_size()).unwrap_or_default();
+                    t.models.download = Some(Downloading {
+                        id: rec,
+                        progress: Progress {
+                            done: total.scale(0.42),
+                            total,
+                            rate: Some(38.6 * 1024.0 * 1024.0),
+                            paused: false,
+                            checking: false,
+                        },
+                        simulated: true,
+                        #[cfg(feature = "live")]
+                        handle: None,
+                    });
+                }
+            }
+        }
+        if name == "home" {
+            t.chip.state = ModelState::Asleep;
+        }
+        // Someone whose laptop runs only a small model well, connecting their
+        // Claude account from first run; then using it.
+        if matches!(name, "connect" | "connected") {
+            t.conversations.clear();
+            t.notes.clear();
+            t.speed = None;
+            let id = t.new_conversation_id();
+            t.page = Page::Conversation(id);
+            if name == "connect" {
+                t.first_run = Some(FirstRun::Recommend);
+            }
+        }
+        if matches!(name, "connected" | "cloud-home") {
+            if let Some(r) = t.models.best_cloud(CloudProvider::Anthropic) {
+                t.use_cloud(r);
+            }
+            t.speed = None;
+        }
+        if matches!(name, "connect" | "connected") {
+            let then_use = t.models.best_cloud(CloudProvider::Anthropic);
+            let step = if name == "connect" {
+                ConnectStep::Editing { error: None }
+            } else {
+                ConnectStep::Connected { models: fixture::account_models(CloudProvider::Anthropic) }
+            };
+            let key = if name == "connect" { "sk-ant-api03-fixture-key-7a3f".to_owned() } else { String::new() };
+            t.connect = Some(Connect {
+                sheet: WindowKey::NONE,
+                provider: CloudProvider::Anthropic,
+                key,
+                step,
+                then_use,
+                oauth_cancel: None,
+                auth_url: None,
+            });
+        }
+        Some(t)
+    }
+
+    /// The window on this computer.
+    #[cfg(feature = "live")]
+    pub fn live() -> Tasuke {
+        let env = crate::live::Env::new();
+        let mut t = Tasuke::empty(Backend::Live(env), Clock::system(), false);
+        crate::live::load(&mut t);
+        t
+    }
+
+    pub fn clock(&self) -> Clock {
+        if self.fixed_clock {
+            Clock { now: self.clock.now + self.launched.elapsed().as_millis() as Millis, ..self.clock }
+        } else {
+            self.clock
+        }
+    }
+
+    pub fn now(&self) -> Millis {
+        if self.fixed_clock { self.clock().now } else { Clock::system().now }
+    }
+
+    pub fn is_voice_target(&self, c: &Conversation) -> bool {
+        let Some(pinned) = self.voice.voice_session.as_deref() else {
+            return false;
+        };
+        match &self.backend {
+            Backend::Fixture => pinned == format!("conv-{}", c.id.0),
+            #[cfg(feature = "live")]
+            Backend::Live(_) => c.session.as_ref().is_some_and(|s| s.id().as_str() == pinned),
+        }
+    }
+
+    pub fn can_pin_for_voice(&self, c: &Conversation) -> bool {
+        match &self.backend {
+            Backend::Fixture => !c.is_empty(),
+            #[cfg(feature = "live")]
+            Backend::Live(_) => c.session.is_some(),
+        }
+    }
+
+    pub fn voice_target_conversation(&self) -> Option<&Conversation> {
+        self.conversations.iter().find(|c| self.is_voice_target(c))
+    }
+
+    pub(crate) fn add_conversation(
+        &mut self,
+        at: Millis,
+        act: bool,
+        auto_approve: bool,
+        screen_vision: bool,
+        clipboard: bool,
+        desktop: bool,
+    ) -> ConvId {
+        self.next_id += 1;
+        let id = ConvId(self.next_id);
+        self.conversations.push(Conversation::new(id, at, act, auto_approve, screen_vision, clipboard, desktop));
+        id
+    }
+
+    /// A turn is running, not waiting for the person: the model is busy, and
+    /// timing it now would measure neither well.
+    pub fn generating(&self) -> bool {
+        self.conversations.iter().any(|c| c.turn.is_some() && !c.needs_you())
+    }
+
+    /// The empty conversation New shows: the one there is, or a new one.
+    pub(crate) fn new_conversation_id(&mut self) -> ConvId {
+        let default_project = self.default_new_conversation_project();
+        if let Some(existing_id) =
+            self.conversations.iter().rev().find(|c| c.is_empty() && c.turn.is_none()).map(|c| c.id)
+        {
+            let last_rev = self.last_project_rev;
+            if let Some(c) = self.conversation_mut(existing_id)
+                && c.draft.text().trim().is_empty()
+                && c.project_set_rev.is_none_or(|rev| rev < last_rev)
+            {
+                c.project = default_project;
+                c.project_set_rev = None;
+            }
+            return existing_id;
+        }
+        let default_vision = !self.backend.is_fixture();
+        let default_clipboard = self.tools_panel.clipboard_default;
+        let default_auto = self.tools_panel.auto_approve_default;
+        let (act, screen_vision, desktop) = self
+            .recent()
+            .first()
+            .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
+            .unwrap_or((true, default_vision, false));
+        let now = self.now();
+        let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
+        if let Some(c) = self.conversation_mut(id) {
+            c.project = default_project;
+        }
+        id
+    }
+
+    pub fn conversation(&self, id: ConvId) -> Option<&Conversation> {
+        self.conversations.iter().find(|c| c.id == id)
+    }
+
+    pub fn conversation_mut(&mut self, id: ConvId) -> Option<&mut Conversation> {
+        self.conversations.iter_mut().find(|c| c.id == id)
+    }
+
+    /// The conversations with something in them, the most recent first.
+    pub fn recent(&self) -> Vec<&Conversation> {
+        let mut v: Vec<&Conversation> = self.conversations.iter().filter(|c| !c.is_empty()).collect();
+        v.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+        v
+    }
+
+    /// Effective last-used timestamp for a project, combining its stored MRU
+    /// timestamp with the newest conversation attached to it.
+    pub fn project_recency(&self, p: &ProjectItem) -> Millis {
+        let conv_recent = self
+            .conversations
+            .iter()
+            .filter(|c| c.project.as_deref() == Some(p.id.as_str()))
+            .map(|c| c.updated)
+            .max()
+            .unwrap_or(0);
+        p.last_used.max(conv_recent)
+    }
+
+    fn max_project_recency(&self) -> Millis {
+        self.projects.iter().map(|p| self.project_recency(p)).max().unwrap_or(0)
+    }
+
+    /// Projects filtered by `query` (matching name, `@slug`, description,
+    /// folder paths, or git branch), ordered by match quality then most
+    /// recently used first. With an empty query, returns strict MRU order.
+    pub fn projects_mru(&self, query: &str) -> Vec<&ProjectItem> {
+        let trimmed = query.trim().to_ascii_lowercase();
+        let needle = trimmed.strip_prefix('@').unwrap_or(&trimmed);
+        let tokens: Vec<&str> = trimmed
+            .split_whitespace()
+            .map(|t| t.strip_prefix('@').unwrap_or(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let mut scored: Vec<(u8, Millis, String, &ProjectItem)> = self
+            .projects
+            .iter()
+            .filter_map(|p| {
+                let recency = self.project_recency(p);
+                let name_lo = p.name.to_ascii_lowercase();
+                let id_lo = p.id.to_ascii_lowercase();
+                if tokens.is_empty() {
+                    return Some((0, recency, name_lo, p));
+                }
+                let desc_lo = p.description.to_ascii_lowercase();
+                let path_blobs: Vec<String> = p
+                    .paths
+                    .iter()
+                    .map(|pp| {
+                        let mut s = pp.path.to_ascii_lowercase();
+                        if let Some(br) = &pp.git_branch {
+                            s.push(' ');
+                            s.push_str(&br.to_ascii_lowercase());
+                        }
+                        s
+                    })
+                    .collect();
+
+                let all_in_name_or_id =
+                    tokens.iter().all(|t| name_lo.contains(t) || id_lo.contains(t));
+                let all_anywhere = all_in_name_or_id
+                    || tokens.iter().all(|t| {
+                        name_lo.contains(t)
+                            || id_lo.contains(t)
+                            || desc_lo.contains(t)
+                            || path_blobs.iter().any(|b| b.contains(t))
+                    });
+                if !all_anywhere {
+                    return None;
+                }
+                let tier = if name_lo == needle || id_lo == needle {
+                    0
+                } else if name_lo.starts_with(needle) || id_lo.starts_with(needle) {
+                    1
+                } else if name_lo
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .chain(id_lo.split(['-', '_']))
+                    .any(|w| !w.is_empty() && w.starts_with(needle))
+                {
+                    2
+                } else if all_in_name_or_id {
+                    3
+                } else {
+                    4
+                };
+                Some((tier, recency, name_lo, p))
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.id.cmp(&b.3.id))
+        });
+        scored.into_iter().map(|(_, _, _, p)| p).collect()
+    }
+
+    /// Look up a project's human display name by slug.
+    pub fn project_name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.projects.iter().find(|p| p.id == id).map(|p| p.name.as_str()).unwrap_or(id)
+    }
+
+    pub fn has_project(&self, id: &str) -> bool {
+        self.projects.iter().any(|p| p.id == id)
+    }
+
+    /// Default project slug to attach when starting a new conversation.
+    pub fn default_new_conversation_project(&self) -> Option<String> {
+        self.last_project.as_ref().filter(|pid| self.loading || self.has_project(pid)).cloned()
+    }
+
+    /// Bump a project's recency timestamp locally and persist to `memory.db`.
+    pub fn touch_project(&mut self, id: &str) {
+        let bumped = self.now().max(self.max_project_recency() + 1);
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == id) {
+            p.last_used = bumped;
+        }
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            crate::live::touch_project(env, id);
+        }
+    }
+
+    /// Remember `id` as the last project started or interacted with, bumping
+    /// its MRU recency and persisting `[window].last_project` across restarts.
+    pub(crate) fn record_last_project(&mut self, id: &str) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        self.touch_project(id);
+        if !self.loading && !self.has_project(id) {
+            return;
+        }
+        let changed = self.last_project.as_deref() != Some(id);
+        if changed {
+            self.last_project = Some(id.to_owned());
+        }
+        self.last_project_rev += 1;
+        #[cfg(feature = "live")]
+        if changed && let Backend::Live(env) = &self.backend {
+            crate::live::save_last_project(env, Some(id));
+        }
+    }
+
+    /// Sync project recency and remembered default project from a live daemon
+    /// event without redundantly writing back to `memory.db`.
+    #[cfg(feature = "live")]
+    pub(crate) fn record_last_project_from_daemon(&mut self, id: &str) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let bumped = self.now().max(self.max_project_recency() + 1);
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == id) {
+            p.last_used = bumped;
+        }
+        if !self.loading && !self.has_project(id) {
+            return;
+        }
+        let changed = self.last_project.as_deref() != Some(id);
+        if changed {
+            self.last_project = Some(id.to_owned());
+        }
+        self.last_project_rev += 1;
+        if changed && let Backend::Live(env) = &self.backend {
+            crate::live::save_last_project(env, Some(id));
+        }
+    }
+
+    /// Reconcile `last_project` once disk projects and saved conversations
+    /// finish loading: drop deleted slugs, infer from the newest project
+    /// conversation on first run if unset, and sync untouched blank chats.
+    #[cfg(feature = "live")]
+    pub(crate) fn reconcile_last_project_after_load(&mut self) {
+        let mut persist_update = false;
+        if let Some(pid) = self.last_project.as_deref()
+            && !self.has_project(pid)
+        {
+            self.last_project = None;
+            self.last_project_rev += 1;
+            persist_update = true;
+        }
+        if self.last_project.is_none()
+            && let Some(pid) = self
+                .recent()
+                .into_iter()
+                .find_map(|c| c.project.as_ref().filter(|pid| self.has_project(pid)).cloned())
+        {
+            self.last_project = Some(pid);
+            self.last_project_rev += 1;
+        }
+        let default_project = self.default_new_conversation_project();
+        for c in &mut self.conversations {
+            if c.is_empty()
+                && c.turn.is_none()
+                && c.draft.text().trim().is_empty()
+                && c.project_set_rev.is_none()
+            {
+                c.project = default_project.clone();
+            }
+        }
+        if persist_update && let Backend::Live(env) = &self.backend {
+            crate::live::save_last_project(env, self.last_project.as_deref());
+        }
+    }
+
+    /// The model first run suggests.
+    pub fn first_choice(&self) -> Option<ModelId> {
+        let hw = self.models.hardware.as_ref()?;
+        models::first_choice(hw, &self.models.catalog, &self.models.prefs).map(|r| r.id)
+    }
+
+    /// The picture at `path`, shrunk: asked for once, then kept.
+    pub fn thumb(&self, path: &PathBuf) -> Option<&Thumb> {
+        self.thumbs.get(path)
+    }
+
+    fn want_thumbs(&mut self, cx: &mut Cx<Msg>) {
+        let mut paths: Vec<PathBuf> = std::mem::take(&mut self.wanted);
+        for c in &self.conversations {
+            for i in &c.transcript.items {
+                if let crate::transcript::Body::Tool(t) = &i.body
+                    && let Some(p) = t.output.as_ref().and_then(|o| o.image.clone())
+                    && !self.thumbs.contains_key(&p)
+                    && !paths.contains(&p)
+                {
+                    paths.push(p);
+                }
+            }
+        }
+        for p in paths {
+            self.thumbs.insert(p.clone(), Thumb::Loading);
+            let path = p.clone();
+            cx.spawn(move || Msg::Thumb(path.clone(), thumb::make(&path)));
+        }
+    }
+
+    fn schedule(&mut self, id: ConvId, cx: &mut Cx<Msg>) {
+        let Some(c) = self.conversation_mut(id) else { return };
+        if let Some(Turn::Script(p)) = &c.turn
+            && let Some(d) = p.next_in()
+        {
+            cx.after(d, Msg::Step(id, p.generation));
+        }
+    }
+
+    pub(crate) fn apply(&mut self, id: ConvId, events: Vec<Event>, cx: &mut Cx<Msg>) {
+        let now = self.now();
+        let Some(c) = self.conversation_mut(id) else { return };
+        let mut finished = false;
+        // The model answering (thinking, writing, asking for a tool) means
+        // it's loaded.
+        let mut answering = false;
+        let mut starting = false;
+        for e in events {
+            if let Event::Notice { text, .. } = &e
+                && text.starts_with("Starting the model server")
+            {
+                starting = true;
+            }
+            if matches!(e, Event::TurnFinished { .. } | Event::Error { .. }) {
+                finished = true;
+            }
+            if matches!(e, Event::ReasoningDelta { .. } | Event::TextDelta { .. } | Event::ToolCall { .. }) {
+                answering = true;
+            }
+            c.transcript.apply(e, now);
+        }
+        c.updated = now;
+        let memory_changed = std::mem::take(&mut c.transcript.memory_changed);
+        let tps = c.transcript.decode_tps;
+        if finished {
+            c.turn = None;
+        }
+        if let Some(tps) = tps {
+            self.speed = Some(tps);
+        }
+        if (finished || answering) && self.chip.state == ModelState::Loading {
+            self.chip.state = ModelState::Ready;
+        } else if starting && !matches!(self.chip.state, ModelState::Missing) {
+            self.chip.state = ModelState::Loading;
+        }
+        if memory_changed {
+            self.reload_notes(cx);
+        }
+        self.want_thumbs(cx);
+    }
+
+    pub(crate) fn reload_notes(&mut self, cx: &mut Cx<Msg>) {
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            let snap = crate::live::memory_snapshot(env);
+            self.notes = snap.notes;
+            self.states = snap.states;
+            self.tables = snap.tables;
+            self.snapshots = snap.snapshots;
+            self.projects = snap.projects;
+            if let Some(pid) = self.last_project.as_deref()
+                && !self.has_project(pid)
+            {
+                self.last_project = None;
+                self.last_project_rev += 1;
+                crate::live::save_last_project(env, None);
+            }
+        }
+        if matches!(self.page, Page::Memory | Page::Backup | Page::Table) {
+            self.look_at_backups(cx);
+        }
+    }
+
+    fn save_voice(&mut self) {
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend
+            && let Err(e) = crate::live::save_voice(env, &self.voice)
+        {
+            self.set_voice_notice(e, true, false);
+        }
+    }
+
+    fn save_tools(&mut self) {
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend
+            && let Err(e) = crate::live::save_tools(
+                env,
+                self.tools_panel.auto_approve_default,
+                self.tools_panel.clipboard_default,
+                &self.tools_panel.config,
+            )
+        {
+            self.tools_panel.notice = Some(e);
+        }
+    }
+
+    fn clear_daemon_turns(&mut self, cx: &mut Cx<Msg>) {
+        let stuck: Vec<(ConvId, bool)> = self
+            .conversations
+            .iter()
+            .filter(|c| c.daemon_running)
+            .map(|c| (c.id, c.turn.is_none() && c.transcript.busy))
+            .collect();
+        for (id, was_busy) in stuck {
+            if let Some(c) = self.conversation_mut(id) {
+                c.daemon_running = false;
+            }
+            if was_busy {
+                self.apply(
+                    id,
+                    vec![
+                        Event::Notice {
+                            level: Level::Warning,
+                            text: "Background service stopped before this reply finished.".into(),
+                        },
+                        Event::TurnFinished {
+                            reason: crate::agent::FinishReason::Cancelled,
+                            usage: crate::agent::Usage::default(),
+                            decode_tps: None,
+                        },
+                    ],
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn finish_add_mcp(
+        &mut self,
+        provider: CloudProvider,
+        label: String,
+        url: String,
+        approval: String,
+        allowed: Vec<String>,
+        token_in_keyring: bool,
+    ) {
+        match provider {
+            CloudProvider::OpenAi => {
+                self.tools_panel.config.openai.mcp_servers.retain(|s| s.label != label);
+                self.tools_panel.config.openai.mcp_servers.push(McpServerConfig {
+                    label: label.clone(),
+                    url,
+                    authorization_token: None,
+                    token_in_keyring,
+                    require_approval: approval,
+                    allowed_tools: allowed,
+                });
+                self.tools_panel.config.openai.mcp = true;
+                self.tools_panel.openai_mcp_label.clear();
+                self.tools_panel.openai_mcp_url.clear();
+                self.tools_panel.openai_mcp_token.clear();
+                self.tools_panel.openai_mcp_allowed.clear();
+                self.tools_panel.notice = Some(if token_in_keyring {
+                    format!("Added OpenAI MCP server {label:?} (token kept in keyring).")
+                } else {
+                    format!("Added OpenAI MCP server {label:?}.")
+                });
+            }
+            CloudProvider::Anthropic => {
+                self.tools_panel.config.anthropic.mcp_servers.retain(|s| s.label != label);
+                self.tools_panel.config.anthropic.mcp_servers.push(McpServerConfig {
+                    label: label.clone(),
+                    url,
+                    authorization_token: None,
+                    token_in_keyring,
+                    require_approval: "always".to_owned(),
+                    allowed_tools: allowed,
+                });
+                self.tools_panel.config.anthropic.mcp = true;
+                self.tools_panel.anthropic_mcp_label.clear();
+                self.tools_panel.anthropic_mcp_url.clear();
+                self.tools_panel.anthropic_mcp_token.clear();
+                self.tools_panel.anthropic_mcp_allowed.clear();
+                self.tools_panel.notice = Some(if token_in_keyring {
+                    format!("Added Anthropic MCP server {label:?} (token kept in keyring).")
+                } else {
+                    format!("Added Anthropic MCP server {label:?}.")
+                });
+            }
+        }
+        self.save_tools();
+    }
+
+    fn set_voice_notice(&mut self, msg: impl Into<String>, is_error: bool, in_speech: bool) {
+        self.voice.notice = Some(msg.into());
+        self.voice.notice_is_error = is_error;
+        self.voice.notice_in_speech = in_speech;
+    }
+
+    /// Ordered selectable choices shown in the open project picker: `(row_key, selection)`.
+    pub fn picker_choices(&self, picker: &ProjectPickerState) -> Vec<(String, Option<String>)> {
+        let q_lo = picker.query.trim().to_ascii_lowercase();
+        let matches_kw = |kws: &[&str]| q_lo.is_empty() || kws.iter().any(|k| k.contains(&q_lo));
+        let mut out = Vec::new();
+        match picker.target {
+            ProjectPickerTarget::Conversation(_) => {
+                if matches_kw(&["none", "no project", "clear", "detach", "general"]) {
+                    out.push(("__none__".to_owned(), None));
+                }
+            }
+            ProjectPickerTarget::MemoryDraft | ProjectPickerTarget::MemoryEdit => {
+                if matches_kw(&["global", "all sessions", "shared", "none"]) {
+                    out.push(("__global__".to_owned(), None));
+                }
+            }
+            ProjectPickerTarget::MemoryFilter => {
+                if matches_kw(&["all", "all memories", "everything"]) {
+                    out.push(("__all__".to_owned(), None));
+                }
+                if matches_kw(&["global", "global only", "shared"]) {
+                    out.push(("__global__".to_owned(), Some("global".to_owned())));
+                }
+            }
+        }
+        for p in self.projects_mru(&picker.query) {
+            out.push((p.id.clone(), Some(p.id.clone())));
+        }
+        out
+    }
+
+    fn assign_voice_shortcut(
+        &mut self,
+        action: crate::shortcuts::ShortcutAction,
+        chord: crate::shortcuts::Chord,
+        force: bool,
+    ) {
+        if !chord.has_modifier() && !chord.stands_alone() {
+            self.voice.recording_shortcut = Some(action);
+            self.set_voice_notice(
+                "Use ⌃, ⌥, or ❖ with a key (Shift alone isn't allowed), or a standalone key like F13–F24, Pause, Scroll Lock, or Print.",
+                true,
+                false,
+            );
+            return;
+        }
+        let glyphs = chord.glyphs().concat();
+        let config_str = chord.to_config();
+        match &self.backend {
+            Backend::Fixture => {
+                let other_action = match action {
+                    crate::shortcuts::ShortcutAction::PushToTalk => crate::shortcuts::ShortcutAction::Interrupt,
+                    crate::shortcuts::ShortcutAction::Interrupt => crate::shortcuts::ShortcutAction::PushToTalk,
+                };
+                let collides = self
+                    .voice
+                    .shortcuts
+                    .for_action(other_action)
+                    .and_then(crate::shortcuts::Chord::parse)
+                    .is_some_and(|c| c == chord);
+                if collides && !force {
+                    self.voice.shortcut_conflict = Some(ShortcutConflict {
+                        action,
+                        chord: config_str,
+                        existing_label: other_action.label().to_owned(),
+                    });
+                    return;
+                }
+                if collides {
+                    self.voice.shortcuts.set_for_action(other_action, None);
+                }
+                self.voice.shortcut_conflict = None;
+                self.voice.shortcuts.set_for_action(action, Some(config_str));
+                self.set_voice_notice(
+                    format!(
+                        "Bound {} to {glyphs} (synced with Settings ▸ Keyboard ▸ Shortcuts).",
+                        action.label()
+                    ),
+                    false,
+                    false,
+                );
+            }
+            #[cfg(feature = "live")]
+            Backend::Live(_) => {
+                if !force
+                    && let Some(existing_label) = crate::shortcuts::conflict(action, &chord)
+                {
+                    self.voice.shortcut_conflict = Some(ShortcutConflict {
+                        action,
+                        chord: config_str,
+                        existing_label,
+                    });
+                    return;
+                }
+                match crate::shortcuts::save(action, Some(&chord)) {
+                    Ok(shortcuts) => {
+                        self.voice.shortcut_conflict = None;
+                        self.voice.shortcuts = shortcuts;
+                        self.set_voice_notice(
+                            format!(
+                                "Bound {} to {glyphs} (synced with Settings ▸ Keyboard ▸ Shortcuts).",
+                                action.label()
+                            ),
+                            false,
+                            false,
+                        );
+                    }
+                    Err(e) => self.set_voice_notice(e, true, false),
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, id: ConvId, text: String, cx: &mut Cx<Msg>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let now = self.now();
+        let fixture = self.backend.is_fixture();
+        let missing = self.chip.state == ModelState::Missing && !fixture;
+        let no_account = match self.chip.state {
+            ModelState::NoAccount(p) => Some(p.company()),
+            _ => None,
+        };
+        let active_project = {
+            let Some(c) = self.conversation_mut(id) else { return };
+            if c.turn.is_some() || c.daemon_running || c.transcript.busy {
+                return;
+            }
+            if c.title.is_empty() {
+                c.title = title_of(&text);
+            }
+            // The composer moves from the middle of the first page to the
+            // window's foot: the next words still go to it.
+            if c.is_empty() {
+                cx.focus("composer");
+            }
+            c.transcript.user(&text, now);
+            c.draft = EditorContent::new("");
+            c.sent += 1;
+            c.updated = now;
+            c.project.clone()
+        };
+        if let Some(pid) = active_project {
+            self.record_last_project(&pid);
+        }
+        if missing {
+            if let Some(c) = self.conversation_mut(id) {
+                c.transcript.apply(
+                    Event::Notice {
+                        level: Level::Warning,
+                        text: "No model is downloaded yet. Choose one in Settings, and it will answer.".into(),
+                    },
+                    now,
+                );
+            }
+            return;
+        }
+        if let Some(company) = no_account {
+            if let Some(c) = self.conversation_mut(id) {
+                c.transcript.apply(
+                    Event::Notice {
+                        level: Level::Warning,
+                        text: format!(
+                            "Tasuke uses a {company} model, but no {company} account is connected.                              Models, or choose a model on this computer."
+                        ),
+                    },
+                    now,
+                );
+            }
+            return;
+        }
+        match &self.backend {
+            Backend::Fixture => {
+                let p = Player::new(fixture::script_for(&text));
+                if let Some(c) = self.conversation_mut(id) {
+                    c.turn = Some(Turn::Script(p));
+                }
+                if self.chip.state == ModelState::Asleep {
+                    self.chip.state = ModelState::Loading;
+                }
+                self.schedule(id, cx);
+            }
+            #[cfg(feature = "live")]
+            Backend::Live(_) => crate::live::start(self, id, &text, cx),
+        }
+    }
+
+    /// Look at the model server, unless a look is under way or one was
+    /// made lately: every 5 seconds while the window shows, every 30 while
+    /// the desktop isn't showing it. Fixtures have no server.
+    fn poll(&mut self, cx: &mut Cx<Msg>) {
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            let every = if self.suspended { POLL_HIDDEN } else { POLL_SHOWN };
+            if self.polling || self.last_poll.is_some_and(|t| t.elapsed() + Duration::from_millis(500) < every) {
+                return;
+            }
+            self.polling = true;
+            let server = env.server();
+            cx.spawn(move || Msg::Polled(Box::new(crate::server::poll(&server))));
+            cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+        }
+        let _ = cx;
+    }
+
+    pub fn set_stream(&mut self, s: MsgSender<Msg>) {
+        self.stream = Some(s);
+    }
+
+    pub fn stream(&self) -> Option<&MsgSender<Msg>> {
+        self.stream.as_ref()
+    }
+
+    fn start_download(&mut self, id: ModelId, cx: &mut Cx<Msg>) {
+        if self.models.download.is_some() {
+            return;
+        }
+        let Some(entry) = self.models.catalog.get(&id).cloned() else { return };
+        let total = entry.download_size();
+        let have = match self.models.installs.get(&id) {
+            Some(Install::Partial { have, .. }) => *have,
+            _ => Bytes::ZERO,
+        };
+        self.models.problem = None;
+        let progress = Progress { done: have, total, rate: None, paused: false, checking: have > Bytes::ZERO };
+        match &self.backend {
+            Backend::Fixture => {
+                self.models.download = Some(Downloading {
+                    id,
+                    progress,
+                    simulated: true,
+                    #[cfg(feature = "live")]
+                    handle: None,
+                });
+                cx.after(Duration::from_millis(250), Msg::DownloadTick);
+            }
+            #[cfg(feature = "live")]
+            Backend::Live(env) => {
+                let handle = crate::live::download(env, &entry, self.stream.clone(), id.clone());
+                self.models.download = Some(Downloading { id, progress, simulated: false, handle: Some(handle) });
+            }
+        }
+    }
+
+    fn download_finished(&mut self, id: &ModelId) {
+        self.models.download = None;
+        self.models.installs.insert(id.clone(), Install::Installed);
+        if self.models.in_use.is_none() && self.models.cloud.is_none() {
+            self.use_model(id.clone());
+        }
+        if self.first_run == Some(FirstRun::Downloading) {
+            self.first_run = Some(FirstRun::Ready);
+        }
+    }
+
+    fn use_model(&mut self, id: ModelId) {
+        let name = self.models.catalog.get(&id).map(|e| e.name.clone()).unwrap_or_else(|| id.0.clone());
+        if self.chip.name != name {
+            // The last turn's speed was another model's.
+            self.speed = None;
+        }
+        self.chip = Chip { name, state: ModelState::Asleep };
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            crate::live::save_model(env, &id);
+        }
+        self.models.in_use = Some(id);
+        self.models.cloud = None;
+    }
+
+    /// Make a cloud model Tasuke's, through the person's account.
+    pub(crate) fn use_cloud(&mut self, r: CloudModelRef) {
+        let name = self.models.cloud_name(&r);
+        if self.chip.name != name {
+            self.speed = None;
+        }
+        let state = if self.models.account(r.provider).connected() {
+            ModelState::Cloud(r.provider)
+        } else {
+            ModelState::NoAccount(r.provider)
+        };
+        self.chip = Chip { name, state };
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            crate::live::save_cloud(env, &r);
+        }
+        self.models.in_use = None;
+        self.models.cloud = Some(r);
+    }
+
+    /// The chip, after an account came or went.
+    fn account_changed(&mut self) {
+        if let Some(r) = &self.models.cloud {
+            let p = r.provider;
+            self.chip.state =
+                if self.models.account(p).connected() { ModelState::Cloud(p) } else { ModelState::NoAccount(p) };
+        }
+    }
+
+    fn open_connect(&mut self, provider: CloudProvider, then_use: Option<CloudModelRef>, cx: &mut Cx<Msg>) {
+        if self.connect.is_some() {
+            return;
+        }
+        let Some(w) = self.window else { return };
+        let sheet = cx.show_sheet(w);
+        self.connect = Some(Connect {
+            sheet,
+            provider,
+            key: String::new(),
+            step: ConnectStep::Editing { error: None },
+            then_use,
+            oauth_cancel: None,
+            auth_url: None,
+        });
+        cx.focus("connect-key");
+    }
+
+    /// Time the model whose row's key is `key`, on another thread (or, for
+    /// a fixture, made up on timers).
+    fn measure(&mut self, key: String, cx: &mut Cx<Msg>) {
+        if self.models.timing.is_some() || self.generating() {
+            return;
+        }
+        let cloud = CloudModelRef::parse(&key);
+        // A local model's timing says which GPU it ran on.
+        let hw = self.models.hardware.clone();
+        if cloud.is_none() && hw.is_none() {
+            return;
+        }
+        let first = if cloud.is_some() { "Measuring…" } else { "Loading the model…" };
+        self.models.timing = Some(Timing { key: key.clone(), step: "Starting…".into() });
+        self.models.timing_failed = None;
+        match &self.backend {
+            Backend::Fixture => {
+                let made_up = hw
+                    .as_ref()
+                    .and_then(|hw| fixture::timing(&key, &self.models.catalog, hw))
+                    .ok_or_else(|| "it isn't a model Tasuke can run".to_owned());
+                cx.after(Duration::from_millis(400), Msg::Measuring(key.clone(), first.into()));
+                if cloud.is_none() {
+                    cx.after(Duration::from_millis(1400), Msg::Measuring(key.clone(), "Measuring…".into()));
+                }
+                cx.after(Duration::from_millis(2600), Msg::Measured(key, made_up));
+            }
+            #[cfg(feature = "live")]
+            Backend::Live(env) => {
+                crate::live::measure(env, key, cloud, &self.models.catalog, hw, self.stream.clone());
+            }
+        }
+    }
+}
+
+/// Why a key didn't check out, in the window's words.
+pub fn check_words(p: CloudProvider, e: &tasuke_models::CheckError) -> String {
+    use tasuke_models::CheckError;
+    let company = p.company();
+    match e {
+        CheckError::Rejected => format!("{company} didn't accept that key. Check that it was copied whole."),
+        CheckError::Billing(m) => format!("The key works, but the account can't pay for requests yet: {m}"),
+        CheckError::Unreachable(_) => format!("{company} couldn't be reached. Is this computer online?"),
+        CheckError::Other { status, message } => format!("{company} answered {status}: {message}"),
+    }
+}
+
+impl Program for Tasuke {
+    type Msg = Msg;
+
+    fn info(&self) -> AppInfo {
+        AppInfo::new(APP_ID, "Tasuke", "Assistant").icon(Icon::MessageSquare)
+    }
+
+    fn launched(&mut self, cx: &mut Cx<Msg>) {
+        let w = cx.open_window(WindowSpec::new("Tasuke").size(1180.0, 780.0).min_size(760.0, 520.0));
+        self.window = Some(w);
+        self.stream = Some(cx.stream());
+        self.want_thumbs(cx);
+        // Relative times in the sidebar and the notes.
+        cx.every(Duration::from_secs(30), Msg::Tick);
+        if self.models.download.as_ref().is_some_and(|d| d.simulated) {
+            cx.after(Duration::from_millis(250), Msg::DownloadTick);
+        }
+        // A fixture's sheet, open from the start.
+        if let Some(c) = self.connect.as_mut() {
+            c.sheet = cx.show_sheet(w);
+        } else {
+            // Opened to ask something: the words go straight in.
+            cx.focus("composer");
+        }
+        #[cfg(feature = "live")]
+        if let Backend::Live(_) = &self.backend {
+            crate::live::launched(self, cx);
+            cx.every(POLL_SHOWN, Msg::Poll);
+            cx.send(Msg::Poll);
+        }
+    }
+
+    fn menus(&self) -> MenuBar<Msg> {
+        let current = match self.page {
+            Page::Conversation(id) => Some(id),
+            _ => None,
+        };
+        let busy = current.and_then(|id| self.conversation(id)).is_some_and(|c| c.turn.is_some() || c.daemon_running);
+        let mut file = Menu::new("File")
+            .item(MenuItem::new("New conversation", Msg::NewConversation).shortcut(Shortcut::cmd('N')));
+        if let Some(id) = current {
+            if !self.projects.is_empty() {
+                file = file.item(
+                    MenuItem::new("Switch project…", Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(id)))
+                        .shortcut(Shortcut::cmd('K')),
+                );
+            }
+            file =
+                file.separator().item(MenuItem::new("Stop", Msg::Stop(id)).shortcut(Shortcut::cmd('.')).enabled(busy));
+        }
+        // Whatever is being written on the page, the note or the row or the prompt.
+        let save = match self.page {
+            Page::Prompt => Some((Msg::Prompt(crate::prompt::Act::Save), self.prompt.unsaved().is_some())),
+            Page::Memory => {
+                let fits = self.looking.edit.as_ref().is_some_and(crate::memory::Edit::fits);
+                Some((Msg::Memory(crate::memory::Act::Save), fits))
+            }
+            Page::Table => {
+                let written = self.looking.table.as_ref().is_some_and(|t| t.rewritten().is_some());
+                Some((Msg::Memory(crate::memory::Act::SaveRow), written))
+            }
+            _ => None,
+        };
+        if let Some((msg, ready)) = save {
+            file = file.separator().item(MenuItem::new("Save", msg).shortcut(Shortcut::cmd('S')).enabled(ready));
+        }
+        // ❖⇧3 to ❖⇧5 are the desktop's, for screenshots.
+        let go = Menu::new("Go")
+            .item(MenuItem::new("Settings", Msg::Show(Page::Models)).shortcut(Shortcut::cmd(',')))
+            .separator()
+            .item(MenuItem::new("Model", Msg::Show(Page::Models)).shortcut(Shortcut::cmd('1')))
+            .item(MenuItem::new("Prompt", Msg::Show(Page::Prompt)).shortcut(Shortcut::cmd('2')))
+            .item(MenuItem::new("Voice", Msg::Show(Page::Voice)).shortcut(Shortcut::cmd('3')))
+            .item(MenuItem::new("Permissions", Msg::Show(Page::Tools)).shortcut(Shortcut::cmd('4')))
+            .item(MenuItem::new("Projects", Msg::Show(Page::Projects)).shortcut(Shortcut::cmd('5')))
+            .item(MenuItem::new("Memory", Msg::Show(Page::Memory)).shortcut(Shortcut::cmd('6')))
+            .separator()
+            .item(MenuItem::new("Compare Models", Msg::Show(Page::Compare)).shortcut(Shortcut::cmd('7')));
+        MenuBar::standard(&self.info()).with_file_menu(file).with_menu(go)
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+        self.handle(msg, cx);
+        let title = self.window_title();
+        if title != self.title
+            && let Some(w) = self.window
+        {
+            cx.set_title(w, title.clone());
+            self.title = title;
+        }
+    }
+
+    fn window_state(&mut self, _window: WindowKey, state: WindowState, cx: &mut Cx<Msg>) {
+        let shown_again = self.suspended && !state.suspended;
+        self.suspended = state.suspended;
+        if shown_again {
+            cx.send(Msg::Poll);
+        }
+    }
+
+    fn view(&self, window: WindowKey) -> Element<Msg> {
+        if let Some(c) = self.connect.as_ref().filter(|c| c.sheet == window) {
+            return crate::ui::connect_sheet(self, c);
+        }
+        crate::ui::view(self)
+    }
+}
+
+impl Tasuke {
+    /// "Why is my disk filling up? — Tasuke", "Models — Tasuke".
+    pub fn window_title(&self) -> String {
+        let page = match (self.first_run.is_some(), self.page) {
+            (true, _) => None,
+            (_, Page::Projects) => Some("Projects".to_owned()),
+            (_, Page::Models) => Some("Model".to_owned()),
+            (_, Page::Voice) => Some("Voice".to_owned()),
+            (_, Page::Memory) => Some("Memory".to_owned()),
+            (_, Page::Prompt) => Some("System Prompt".to_owned()),
+            (_, Page::Backup) => Some("A Backup of the Memory".to_owned()),
+            (_, Page::Table) => self.looking.table.as_ref().map(|t| t.name.clone()),
+            (_, Page::Tools) => Some("Permissions".to_owned()),
+            (_, Page::Compare) => Some("Compare Models".to_owned()),
+            (_, Page::Conversation(id)) => self.conversation(id).map(|c| c.title.clone()).filter(|t| !t.is_empty()),
+        };
+        match page {
+            Some(p) => format!("{p} — Tasuke"),
+            None => "Tasuke".to_owned(),
+        }
+    }
+
+    fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+        match msg {
+            Msg::Show(page) => {
+                self.project_picker = None;
+                self.composer_menu = None;
+                if page != Page::Voice {
+                    self.voice.recording_shortcut = None;
+                    self.voice.shortcut_conflict = None;
+                }
+                if page != self.page {
+                    (self.memory_notice, self.memory_undo) = (None, None);
+                }
+                self.page = page;
+                if matches!(page, Page::Memory | Page::Backup) {
+                    self.look_at_backups(cx);
+                }
+                if page == Page::Prompt {
+                    self.read_prompt(cx);
+                }
+                if let Page::Conversation(cid) = page {
+                    if let Some(pid) = self.conversation(cid).and_then(|c| c.project.clone()) {
+                        self.record_last_project(&pid);
+                    }
+                    cx.focus("composer");
+                }
+                #[cfg(feature = "live")]
+                if page == Page::Voice && matches!(self.backend, Backend::Live(_)) {
+                    cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                }
+            }
+            Msg::NewConversation => {
+                self.project_picker = None;
+                self.composer_menu = None;
+                let id = self.new_conversation_id();
+                self.page = Page::Conversation(id);
+                cx.focus("composer");
+            }
+            Msg::Edit(id, action) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.draft.perform(action);
+                }
+            }
+            Msg::Send(id) => {
+                let text = self.conversation(id).map(|c| c.draft.text()).unwrap_or_default();
+                self.send(id, text, cx);
+            }
+            Msg::Suggest(id, text) => self.send(id, text, cx),
+            Msg::ComposerMenu(which) => self.composer_menu = which,
+            Msg::ConversationSearch(words) => self.conversation_search = words,
+            Msg::Stop(id) => {
+                let now = self.now();
+                let Some(c) = self.conversation_mut(id) else { return };
+                match c.turn.as_mut() {
+                    Some(Turn::Script(p)) => {
+                        let events = p.cancel();
+                        for e in events {
+                            c.transcript.apply(e, now);
+                        }
+                        c.turn = None;
+                    }
+                    #[cfg(feature = "live")]
+                    Some(Turn::Live(l)) => l.cancel(),
+                    None => {
+                        #[cfg(feature = "live")]
+                        if c.daemon_running
+                            && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
+                        {
+                            crate::live::daemon_cancel(sid);
+                        }
+                    }
+                }
+            }
+            Msg::Retry(id) => {
+                let Some(text) = self.conversation(id).and_then(|c| c.transcript.last_prompt()).map(str::to_owned)
+                else {
+                    return;
+                };
+                // The message and what went wrong stay; the turn runs again
+                // (once: a turn under way isn't started twice).
+                if self.conversation(id).is_none_or(|c| c.turn.is_some() || c.daemon_running) {
+                    return;
+                }
+                if let Some(pid) = self.conversation(id).and_then(|c| c.project.clone()) {
+                    self.record_last_project(&pid);
+                }
+                if self.chip.state == ModelState::Asleep || self.chip.state == ModelState::Off {
+                    self.chip.state = ModelState::Loading;
+                }
+                match &self.backend {
+                    Backend::Fixture => {
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.turn = Some(Turn::Script(Player::new(fixture::script_for(&text))));
+                        }
+                        self.schedule(id, cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => crate::live::start(self, id, &text, cx),
+                }
+            }
+            Msg::Decide(id, call, decision) => {
+                let (sent, active_project) = {
+                    let Some(c) = self.conversation_mut(id) else { return };
+                    let Some(sent) = c.transcript.decide(&call, decision) else { return };
+                    (sent, c.project.clone())
+                };
+                if let Some(pid) = active_project {
+                    self.record_last_project(&pid);
+                }
+                let Some(c) = self.conversation_mut(id) else { return };
+                match c.turn.as_mut() {
+                    Some(Turn::Script(p)) => {
+                        p.decide(&call, &sent);
+                        self.schedule(id, cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Some(Turn::Live(l)) => l.decide(&call, sent),
+                    None => {
+                        #[cfg(feature = "live")]
+                        if c.daemon_running
+                            && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
+                        {
+                            crate::live::daemon_decide(sid, call, sent);
+                        }
+                    }
+                }
+            }
+            Msg::Toggle(id, key) => {
+                if let Some(c) = self.conversation_mut(id)
+                    && !c.open.remove(&key)
+                {
+                    c.open.insert(key);
+                }
+            }
+            Msg::Read(id, r) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.reading = r;
+                }
+            }
+            Msg::Act(id, on) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.act = on;
+                    if !on {
+                        c.auto_approve = false;
+                    }
+                }
+            }
+            Msg::AutoApprove(id, on) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.auto_approve = on;
+                    if on {
+                        c.act = true;
+                    }
+                }
+            }
+            Msg::CommandMode(id, mode) => {
+                self.composer_menu = None;
+                if let Some(c) = self.conversation_mut(id) {
+                    match mode {
+                        0 => {
+                            c.act = false;
+                            c.auto_approve = false;
+                        }
+                        2 => {
+                            c.act = true;
+                            c.auto_approve = true;
+                        }
+                        _ => {
+                            c.act = true;
+                            c.auto_approve = false;
+                        }
+                    }
+                }
+            }
+            Msg::ScreenVision(id, on) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.screen_vision = on;
+                }
+            }
+            Msg::Clipboard(id, on) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.clipboard = on;
+                }
+            }
+            Msg::Desktop(id, on) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.desktop = on;
+                }
+            }
+            Msg::Step(id, generation) => {
+                let Some(c) = self.conversation_mut(id) else { return };
+                let Some(Turn::Script(p)) = c.turn.as_mut() else { return };
+                if p.generation != generation {
+                    return;
+                }
+                let events: Vec<Event> = p.advance().into_iter().collect();
+                self.apply(id, events, cx);
+                self.schedule(id, cx);
+            }
+            Msg::Woke(id) => {
+                #[cfg(feature = "live")]
+                {
+                    let events = match self.conversation(id).and_then(|c| c.turn.as_ref()) {
+                        Some(Turn::Live(l)) => l.drain(),
+                        _ => Vec::new(),
+                    };
+                    if !events.is_empty() {
+                        self.apply(id, events, cx);
+                    }
+                }
+                let _ = id;
+            }
+            Msg::Thumb(path, thumb) => {
+                self.thumbs.insert(path, thumb);
+            }
+            Msg::OpenLink(url) => cx.open_url(&url),
+            Msg::Poll => self.poll(cx),
+            Msg::Polled(p) => {
+                self.polling = false;
+                self.last_poll = Some(Instant::now());
+                let in_use = self.models.in_use.clone();
+                let installed = in_use.as_ref().is_some_and(|id| self.models.install(id) == Install::Installed);
+                let busy = self.conversations.iter().any(|c| c.turn.is_some() || c.daemon_running);
+                // A cloud model's state is its account's, not the server's.
+                if self.models.cloud.is_none() {
+                    self.chip.state = crate::server::chip_state(&p, in_use.as_ref(), installed, busy, self.chip.state);
+                }
+                let name = self.chip.name.clone();
+                self.models.server =
+                    crate::server::line(&p, in_use.as_ref().map(|id| (id, name.as_str())), self.models.idle_minutes);
+            }
+            #[cfg(feature = "live")]
+            Msg::Loaded(l) => crate::live::loaded(self, *l, cx),
+            #[cfg(feature = "live")]
+            Msg::DaemonEvent(ev) => crate::live::on_daemon_event(self, *ev, cx),
+            Msg::DaemonDisconnected => {
+                self.voice.daemon_running = false;
+                self.voice.daemon_pid = None;
+                self.voice.voice_state = "Idle".into();
+                self.voice.wake_active = false;
+                self.voice.active_tts.clear();
+                self.voice.tts_testing = false;
+                self.clear_daemon_turns(cx);
+            }
+            Msg::Copy(text) => cx.set_clipboard_text(&text),
+            Msg::Tick => {
+                if !self.fixed_clock {
+                    self.clock = Clock::system();
+                }
+            }
+            Msg::Hardware(hw) => {
+                self.models.hardware = Some(*hw);
+                if self.first_run == Some(FirstRun::Looking) {
+                    self.first_run = Some(FirstRun::Recommend);
+                }
+            }
+            Msg::HideOrigin(origin, hide) => {
+                let list = &mut self.models.prefs.exclude_lineage;
+                list.retain(|o| !o.eq_ignore_ascii_case(&origin));
+                if hide {
+                    list.push(origin);
+                }
+                #[cfg(feature = "live")]
+                if let Backend::Live(env) = &self.backend {
+                    crate::live::save_prefs(env, &self.models.prefs);
+                }
+            }
+            Msg::CompareSort(column, ascending) => {
+                if let Some(&c) = crate::compare::Column::ALL.get(column) {
+                    // A new column sorts best first; the same one again flips.
+                    let view = &mut self.models.compare;
+                    view.ascending = if view.sort == c { ascending } else { c.ascending_first() };
+                    view.sort = c;
+                }
+            }
+            Msg::CompareSelect(key) => self.models.compare.selected = key,
+            Msg::CompareFitsOnly(on) => self.models.compare.fits_only = on,
+            Msg::CompareCloud(on) => self.models.compare.cloud = on,
+            Msg::Measure(key) => self.measure(key, cx),
+            Msg::Measuring(key, step) => {
+                if let Some(t) = self.models.timing.as_mut().filter(|t| t.key == key) {
+                    t.step = step;
+                }
+            }
+            Msg::Measured(key, result) => {
+                if self.models.timing.as_ref().is_some_and(|t| t.key == key) {
+                    self.models.timing = None;
+                }
+                match result {
+                    Ok(m) => self.models.speeds.record(&key, m),
+                    Err(e) => self.models.timing_failed = Some((key, e)),
+                }
+            }
+            Msg::Connect(p, then_use) => self.open_connect(p, then_use, cx),
+            Msg::ConnectProvider(p) => {
+                let best = self.models.best_cloud(p);
+                if let Some(c) = self
+                    .connect
+                    .as_mut()
+                    .filter(|c| !matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser) && c.provider != p)
+                {
+                    c.provider = p;
+                    c.key.clear();
+                    c.step = ConnectStep::Editing { error: None };
+                    // A model of the other provider was to be used: this one's best instead.
+                    if c.then_use.is_some() {
+                        c.then_use = best;
+                    }
+                }
+                cx.focus("connect-key");
+            }
+            Msg::ConnectKey(k) => {
+                if let Some(c) = self
+                    .connect
+                    .as_mut()
+                    .filter(|c| !matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser))
+                {
+                    c.key = k;
+                    c.step = ConnectStep::Editing { error: None };
+                }
+            }
+            Msg::ConnectCheck => {
+                let Some(c) = self.connect.as_mut().filter(|c| matches!(c.step, ConnectStep::Editing { .. })) else {
+                    return;
+                };
+                let p = c.provider;
+                let Some(key) = ApiKey::new(&c.key) else {
+                    c.step = ConnectStep::Editing { error: Some("Paste the key first.".into()) };
+                    return;
+                };
+                c.step = ConnectStep::Checking;
+                match &self.backend {
+                    Backend::Fixture => cx.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(700));
+                        Msg::ConnectChecked(p, fixture::check(p, &key))
+                    }),
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => cx.spawn(move || Msg::ConnectChecked(p, crate::live::connect(p, &key))),
+                }
+            }
+            Msg::ConnectChatGpt(force_consent) => {
+                if self.connect.is_none() {
+                    self.open_connect(CloudProvider::OpenAi, None, cx);
+                }
+                let Some(c) = self.connect.as_mut() else { return };
+                if matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser) {
+                    return;
+                }
+                c.provider = CloudProvider::OpenAi;
+                c.step = ConnectStep::WaitingBrowser;
+                c.auth_url = None;
+                let cancel = Arc::new(AtomicBool::new(false));
+                c.oauth_cancel = Some(cancel.clone());
+                match &self.backend {
+                    Backend::Fixture => cx.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(600));
+                        Msg::ConnectChatGptDone(Ok((
+                            "alice@example.com".into(),
+                            vec![
+                                CloudModelInfo {
+                                    id: "gpt-6.2-sol".into(),
+                                    name: "GPT-6.2 Sol".into(),
+                                    context: Some(272_000),
+                                },
+                                CloudModelInfo {
+                                    id: "gpt-6.1-terra".into(),
+                                    name: "GPT-6.1 Terra".into(),
+                                    context: Some(272_000),
+                                },
+                            ],
+                        )))
+                    }),
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let stream = self.stream.clone();
+                        cx.spawn(move || {
+                            Msg::ConnectChatGptDone(crate::live::connect_chatgpt(force_consent, cancel, stream))
+                        });
+                    }
+                }
+            }
+            Msg::ConnectAuthUrl(url) => {
+                if let Some(c) = self.connect.as_mut().filter(|c| c.step == ConnectStep::WaitingBrowser) {
+                    c.auth_url = Some(url);
+                }
+            }
+            Msg::ConnectChatGptDone(result) => {
+                if let Some(c) = self.connect.as_mut() {
+                    c.auth_url = None;
+                }
+                if let Ok((label, models)) = &result {
+                    let existing_key_hint = match self.models.account(CloudProvider::OpenAi) {
+                        Account::Connected { hint, .. } => Some(hint.clone()),
+                        Account::Subscription { api_key_hint, .. } => api_key_hint.clone(),
+                        _ => None,
+                    };
+                    self.models.set_account(
+                        CloudProvider::OpenAi,
+                        Account::Subscription {
+                            label: label.clone(),
+                            plan_usage: true,
+                            api_key_hint: existing_key_hint,
+                        },
+                    );
+                    self.models.openai_models = models.clone();
+                    self.account_changed();
+                }
+                let Some(c) = self
+                    .connect
+                    .as_mut()
+                    .filter(|c| c.provider == CloudProvider::OpenAi && c.step == ConnectStep::WaitingBrowser)
+                else {
+                    return;
+                };
+                c.oauth_cancel = None;
+                match result {
+                    Ok((_, models)) => {
+                        let names: Vec<String> = models.iter().take(6).map(|m| m.name.clone()).collect();
+                        let first = models
+                            .first()
+                            .map(|m| CloudModelRef { provider: CloudProvider::OpenAi, id: m.id.clone() });
+                        // On first run nobody chose a model: one the plan has, if it
+                        // doesn't have Sekka's favourite.
+                        if self.first_run.is_some()
+                            && let Some(r) = &c.then_use
+                            && !models.iter().any(|m| m.id == r.id)
+                        {
+                            c.then_use = first.clone().or(c.then_use.take());
+                        }
+                        let pick = c.then_use.clone().or(first);
+                        c.step = ConnectStep::Connected { models: names };
+                        if let Some(r) = pick {
+                            if c.then_use.is_some() {
+                                self.use_cloud(r);
+                                if self.first_run.is_some() {
+                                    self.first_run = None;
+                                    let id = self.new_conversation_id();
+                                    self.page = Page::Conversation(id);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
+                }
+            }
+            Msg::ConnectChecked(p, result) => {
+                let hint = self.connect.as_ref().filter(|c| c.provider == p).and_then(|c| ApiKey::new(&c.key));
+                if result.is_ok() {
+                    // Kept in the keyring even if the sheet was closed meanwhile.
+                    let hint = hint.map_or_else(|| "kept in the keyring".to_owned(), |k| k.hint());
+                    if p == CloudProvider::OpenAi {
+                        self.voice.openai_api_key_ready = true;
+                        if self.voice.notice_is_error {
+                            self.voice.notice = None;
+                            self.voice.notice_is_error = false;
+                        }
+                    }
+                    // If OpenAI is already connected via ChatGPT subscription, keep that
+                    // subscription active for GPT chat models while recording the API key
+                    // (which enables OpenAI Speech /v1/audio/speech).
+                    if p == CloudProvider::OpenAi
+                        && let Account::Subscription { label, plan_usage, .. } =
+                            self.models.account(CloudProvider::OpenAi).clone()
+                    {
+                        self.models.set_account(
+                            p,
+                            Account::Subscription { label, plan_usage, api_key_hint: Some(hint) },
+                        );
+                    } else {
+                        self.models.set_account(p, Account::Connected { hint, from_env: false });
+                    }
+                    self.account_changed();
+                }
+                let Some(c) = self.connect.as_mut().filter(|c| c.provider == p && c.step == ConnectStep::Checking)
+                else {
+                    return;
+                };
+                match result {
+                    Ok(models) => {
+                        c.key.clear();
+                        c.step = ConnectStep::Connected { models };
+                        if let Some(r) = c.then_use.clone() {
+                            self.use_cloud(r);
+                            if self.first_run.is_some() {
+                                self.first_run = None;
+                                let id = self.new_conversation_id();
+                                self.page = Page::Conversation(id);
+                            }
+                        }
+                    }
+                    Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
+                }
+            }
+            Msg::ConnectClose => {
+                if let Some(c) = self.connect.take() {
+                    if let Some(cancel) = c.oauth_cancel {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    cx.close_window(c.sheet);
+                }
+            }
+            Msg::Disconnect(p) => {
+                // On a ChatGPT subscription with a separate Platform API key, signing
+                // out of ChatGPT keeps the Platform API key intact for OpenAI Speech.
+                let prev = self.models.account(p).clone();
+                match prev {
+                    Account::Subscription { api_key_hint: Some(hint), .. } if p == CloudProvider::OpenAi => {
+                        self.models.set_account(p, Account::Connected { hint, from_env: false });
+                        self.models.openai_models.clear();
+                    }
+                    _ => {
+                        self.models.set_account(p, Account::Absent);
+                        if p == CloudProvider::OpenAi {
+                            self.models.openai_models.clear();
+                            self.voice.openai_api_key_ready = false;
+                        }
+                    }
+                }
+                self.account_changed();
+                #[cfg(feature = "live")]
+                if let Backend::Live(_) = &self.backend {
+                    cx.spawn(move || Msg::Accounts(crate::live::disconnect(p)));
+                }
+            }
+            Msg::RemoveApiKey(p) => {
+                let prev = self.models.account(p).clone();
+                match prev {
+                    Account::Subscription { label, plan_usage, .. } => {
+                        self.models.set_account(p, Account::Subscription { label, plan_usage, api_key_hint: None });
+                    }
+                    _ => {
+                        self.models.set_account(p, Account::Absent);
+                    }
+                }
+                if p == CloudProvider::OpenAi {
+                    self.voice.openai_api_key_ready = false;
+                }
+                self.account_changed();
+                #[cfg(feature = "live")]
+                if let Backend::Live(_) = &self.backend {
+                    cx.spawn(move || Msg::Accounts(crate::live::remove_api_key(p)));
+                }
+            }
+            Msg::Accounts(list) => {
+                let openai_connected =
+                    list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.connected());
+                self.voice.openai_api_key_ready =
+                    list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.has_api_key());
+                for (p, a) in list {
+                    self.models.set_account(p, a);
+                }
+                self.account_changed();
+                #[cfg(feature = "live")]
+                if openai_connected && self.models.openai_models.is_empty() && matches!(self.backend, Backend::Live(_))
+                {
+                    cx.spawn(|| Msg::OpenAiModels(crate::live::openai_models()));
+                }
+                let _ = openai_connected;
+            }
+            Msg::OpenAiModels(models) => {
+                self.models.openai_models = models;
+                if let Some(r) = self.models.cloud.clone()
+                    && r.provider == CloudProvider::OpenAi
+                {
+                    self.chip.name = self.models.cloud_name(&r);
+                }
+            }
+            Msg::UseCloud(r) => {
+                if self.models.account(r.provider).connected() {
+                    self.use_cloud(r);
+                } else {
+                    self.open_connect(r.provider, Some(r), cx);
+                }
+            }
+            Msg::Download(id) => self.start_download(id, cx),
+            Msg::Pause => {
+                if let Some(d) = &mut self.models.download {
+                    d.progress.paused = true;
+                    #[cfg(feature = "live")]
+                    if let Some(h) = &d.handle {
+                        h.pause();
+                    }
+                }
+            }
+            Msg::Resume => {
+                if let Some(d) = &mut self.models.download {
+                    d.progress.paused = false;
+                    #[cfg(feature = "live")]
+                    if let Some(h) = &d.handle {
+                        h.resume();
+                    }
+                    if d.simulated {
+                        cx.after(Duration::from_millis(250), Msg::DownloadTick);
+                    }
+                }
+            }
+            Msg::CancelDownload => {
+                if let Some(d) = self.models.download.take() {
+                    #[cfg(feature = "live")]
+                    if let Some(h) = &d.handle {
+                        h.cancel();
+                    }
+                    let p = d.progress;
+                    if p.done > Bytes::ZERO {
+                        self.models.installs.insert(d.id, Install::Partial { have: p.done, total: p.total });
+                    }
+                    if self.first_run == Some(FirstRun::Downloading) {
+                        self.first_run = Some(FirstRun::Recommend);
+                    }
+                }
+            }
+            Msg::DownloadTick => {
+                let Some(d) = self.models.download.as_mut().filter(|d| d.simulated) else { return };
+                if d.progress.paused {
+                    return;
+                }
+                let p = &mut d.progress;
+                p.checking = false;
+                // A steady connection, a little uneven.
+                let wobble = 1.0 + 0.06 * ((p.done.0 / (37 << 20)) % 5) as f64 / 4.0;
+                let rate = 38.6 * 1024.0 * 1024.0 * wobble;
+                p.rate = Some(rate);
+                p.done = Bytes((p.done.0 + (rate / 4.0) as u64).min(p.total.0));
+                if p.done >= p.total {
+                    let id = d.id.clone();
+                    self.download_finished(&id);
+                } else {
+                    cx.after(Duration::from_millis(250), Msg::DownloadTick);
+                }
+            }
+            Msg::Downloaded(id, news) => {
+                let Some(d) = self.models.download.as_mut().filter(|d| d.id == id) else { return };
+                match news {
+                    DownloadNews::Progress { done, total, rate } => {
+                        d.progress.done = done;
+                        d.progress.total = total;
+                        d.progress.rate = (rate > 0.0).then_some(rate);
+                        d.progress.checking = false;
+                    }
+                    DownloadNews::Checking => d.progress.checking = true,
+                    DownloadNews::Paused => d.progress.paused = true,
+                    DownloadNews::Resumed => d.progress.paused = false,
+                    DownloadNews::Finished => self.download_finished(&id),
+                    DownloadNews::Failed(why) => {
+                        let p = self.models.download.take().map(|d| d.progress);
+                        if let Some(p) = p.filter(|p| p.done > Bytes::ZERO) {
+                            self.models.installs.insert(id, Install::Partial { have: p.done, total: p.total });
+                        }
+                        self.models.problem = Some(format!("The download stopped: {why}"));
+                        if self.first_run == Some(FirstRun::Downloading) {
+                            self.first_run = Some(FirstRun::Recommend);
+                        }
+                    }
+                    DownloadNews::Cancelled => {
+                        self.models.download = None;
+                    }
+                }
+            }
+            Msg::Use(id) => self.use_model(id),
+            Msg::Remove(id) => match &self.backend {
+                Backend::Fixture => {
+                    self.models.installs.insert(id.clone(), Install::Absent);
+                    if self.models.in_use.as_ref() == Some(&id) {
+                        self.models.in_use = None;
+                        self.chip.state = ModelState::Missing;
+                    }
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => {
+                    let store = env.store();
+                    let target = id.clone();
+                    cx.spawn(move || Msg::Removed(target.clone(), store.remove(&target).map_err(|e| e.to_string())));
+                }
+            },
+            Msg::Removed(id, result) => match result {
+                Ok(()) => {
+                    self.models.installs.insert(id.clone(), Install::Absent);
+                    if self.models.in_use.as_ref() == Some(&id) {
+                        self.models.in_use = None;
+                        self.chip.state = ModelState::Missing;
+                    }
+                }
+                Err(e) => self.models.problem = Some(format!("It couldn't be removed: {e}")),
+            },
+            Msg::Fold(name) => {
+                if !self.folds.remove(name) {
+                    self.folds.insert(name);
+                }
+            }
+            Msg::ToolsCloud(p) => self.tools_cloud = p,
+            Msg::ToggleModelNotes(id) => {
+                if !self.expanded_model_notes.remove(&id) {
+                    self.expanded_model_notes.insert(id);
+                }
+            }
+            Msg::Memory(act) => self.memory_act(act, cx),
+            Msg::Prompt(act) => self.prompt_act(act),
+            Msg::Forget(id) => {
+                let Some(at) = self.notes.iter().position(|n| n.id == id) else { return };
+                if matches!(&self.looking.edit, Some(crate::memory::Edit::Note { id: open, .. }) if *open == id) {
+                    self.looking.edit = None;
+                }
+                #[cfg(feature = "live")]
+                if let Backend::Live(env) = &self.backend
+                    && let Err(e) = crate::live::forget(env, &id)
+                {
+                    (self.memory_notice, self.memory_undo) = (Some(Err(e)), None);
+                    return;
+                }
+                let note = self.notes.remove(at);
+                self.say("Forgot the note.", Some(MemoryUndo::Note(note)));
+                self.look_at_backups(cx);
+            }
+            Msg::MemoryUndo => {
+                if let Some(undo) = self.memory_undo.take() {
+                    self.undo_memory(undo, cx);
+                }
+            }
+            Msg::MemorySearch(q) => {
+                self.memory_search = q;
+            }
+            Msg::MemoryScopeFilter(scope) => {
+                self.memory_scope_filter = scope;
+            }
+            Msg::MemoryDraft(text) => {
+                self.memory_draft = text;
+            }
+            Msg::MemoryDraftProject(proj) => {
+                self.memory_draft_project = proj;
+            }
+            Msg::MemoryAdd => {
+                let text = self.memory_draft.trim().to_owned();
+                if text.is_empty() {
+                    return;
+                }
+                self.memory_draft.clear();
+                let target_project = self.memory_draft_project.clone();
+                match &self.backend {
+                    Backend::Fixture => {
+                        let id = format!("m{}", self.notes.len() + 1);
+                        let now = self.now();
+                        let global = target_project.is_none();
+                        let projects = target_project.into_iter().collect();
+                        self.notes.push(Note {
+                            id,
+                            text,
+                            created: now,
+                            category: "general".into(),
+                            tags: Vec::new(),
+                            pinned: false,
+                            global,
+                            projects,
+                            sessions: Vec::new(),
+                        });
+                        self.look_at_backups(cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => {
+                        crate::live::remember_note(env, &text, target_project.as_deref());
+                        self.reload_notes(cx);
+                    }
+                }
+            }
+            Msg::ProjectOpenNew => {
+                self.project_editor_open = true;
+                self.project_editing_id = None;
+                self.project_draft_name.clear();
+                self.project_draft_folders.clear();
+                self.project_draft_desc.clear();
+                self.project_notice = None;
+                cx.focus("project-name");
+            }
+            Msg::ProjectEdit(id) => {
+                if let Some(p) = self.projects.iter().find(|p| p.id == id).cloned() {
+                    self.project_editor_open = true;
+                    self.project_editing_id = Some(p.id);
+                    self.project_draft_name = p.name;
+                    self.project_draft_folders = p.paths;
+                    self.project_draft_desc = p.description;
+                    self.project_notice = None;
+                    cx.focus("project-name");
+                }
+            }
+            Msg::ProjectCancelEdit => {
+                self.project_editor_open = false;
+                self.project_editing_id = None;
+                self.project_draft_name.clear();
+                self.project_draft_folders.clear();
+                self.project_draft_desc.clear();
+            }
+            Msg::ProjectDraftName(v) => self.project_draft_name = v,
+            Msg::ProjectDraftDesc(v) => self.project_draft_desc = v,
+            Msg::ProjectDraftRemoveFolder(idx) => {
+                if idx < self.project_draft_folders.len() {
+                    self.project_draft_folders.remove(idx);
+                }
+            }
+            Msg::ProjectDraftMakePrimary(idx) => {
+                if idx > 0 && idx < self.project_draft_folders.len() {
+                    let item = self.project_draft_folders.remove(idx);
+                    self.project_draft_folders.insert(0, item);
+                }
+            }
+            Msg::ProjectPickFolders(target) => {
+                if self.project_picking {
+                    return;
+                }
+                match &self.backend {
+                    Backend::Fixture => {
+                        if matches!(target, PickFolderTarget::Draft) {
+                            self.project_notice = None;
+                        }
+                        let sample = ProjectPathItem {
+                            path: "/home/alice/work/wow-quest-pilot".into(),
+                            exists: true,
+                            git_branch: Some("main".into()),
+                        };
+                        self.handle(Msg::ProjectFoldersPicked(target, Ok(vec![sample])), cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        self.project_picking = true;
+                        self.project_notice = None;
+                        let initial = match &target {
+                            PickFolderTarget::Draft => self
+                                .project_draft_folders
+                                .last()
+                                .and_then(|p| std::path::Path::new(&p.path).parent().map(PathBuf::from)),
+                            PickFolderTarget::Project(pid) => self
+                                .projects
+                                .iter()
+                                .find(|p| p.id == *pid)
+                                .and_then(|p| p.paths.last())
+                                .and_then(|p| std::path::Path::new(&p.path).parent().map(PathBuf::from)),
+                        };
+                        let title = match &target {
+                            PickFolderTarget::Draft => "Choose project folder".to_owned(),
+                            PickFolderTarget::Project(pid) => {
+                                let label = self
+                                    .projects
+                                    .iter()
+                                    .find(|p| p.id == *pid)
+                                    .map(|p| p.name.as_str())
+                                    .unwrap_or(pid);
+                                format!("Add folder to {label}")
+                            }
+                        };
+                        cx.spawn(move || {
+                            let res = crate::live::pick_folders_with_hako(initial, &title, "Choose folder");
+                            Msg::ProjectFoldersPicked(target, res)
+                        });
+                    }
+                }
+            }
+            Msg::ProjectFoldersPicked(target, res) => {
+                self.project_picking = false;
+                let picked = match res {
+                    Ok(v) if v.is_empty() => return,
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.project_notice = Some(e);
+                        return;
+                    }
+                };
+                match target {
+                    PickFolderTarget::Draft => {
+                        self.project_editor_open = true;
+                        if self.project_draft_name.trim().is_empty()
+                            && let Some(first) = picked.first()
+                            && let Some(stem) = std::path::Path::new(&first.path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .filter(|s| !s.is_empty())
+                        {
+                            self.project_draft_name = prettify_folder_name(stem);
+                        }
+                        for item in picked {
+                            if !self.project_draft_folders.iter().any(|p| p.path == item.path) {
+                                self.project_draft_folders.push(item);
+                            }
+                        }
+                        cx.focus("project-name");
+                    }
+                    PickFolderTarget::Project(pid) => {
+                        match &self.backend {
+                            Backend::Fixture => {
+                                if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid) {
+                                    for item in picked {
+                                        if !p.paths.iter().any(|x| x.path == item.path) {
+                                            p.paths.push(item);
+                                        }
+                                    }
+                                    self.project_notice = Some(format!("Added folder to @{pid}."));
+                                }
+                            }
+                            #[cfg(feature = "live")]
+                            Backend::Live(env) => {
+                                let paths: Vec<PathBuf> = picked.iter().map(|i| PathBuf::from(&i.path)).collect();
+                                match crate::live::add_project_folders(env, &pid, &paths) {
+                                    Ok(()) => {
+                                        self.project_notice = Some(format!(
+                                            "Added {} folder{} to @{pid}.",
+                                            paths.len(),
+                                            if paths.len() == 1 { "" } else { "s" }
+                                        ));
+                                        self.reload_notes(cx);
+                                    }
+                                    Err(e) => self.project_notice = Some(format!("Couldn't add folder: {e}")),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Msg::ProjectCreate => {
+                let name = self.project_draft_name.trim().to_owned();
+                let desc = self.project_draft_desc.trim().to_owned();
+                let edit_id = self.project_editing_id.clone().unwrap_or_default();
+                let folders = self.project_draft_folders.clone();
+                if name.is_empty() {
+                    self.project_notice = Some("Give the project a name first.".into());
+                    return;
+                }
+                let raw_paths: Vec<String> = folders.iter().map(|p| p.path.clone()).collect();
+                let saved_id: Result<String, String> = match &self.backend {
+                    Backend::Fixture => {
+                        let slug_res = if !edit_id.is_empty() {
+                            Ok(edit_id.clone())
+                        } else {
+                            let slug = name
+                                .to_ascii_lowercase()
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                .collect::<String>()
+                                .split('-')
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("-");
+                            if slug.is_empty() {
+                                Err("Project name must contain letters or numbers.".to_owned())
+                            } else if self.projects.iter().any(|p| p.id == slug) {
+                                Err(format!(
+                                    "Project @{slug} already exists. Choose a different name or edit @{slug}."
+                                ))
+                            } else {
+                                Ok(slug)
+                            }
+                        };
+                        slug_res.map(|id| {
+                            let bumped = self.now().max(self.max_project_recency() + 1);
+                            self.projects.retain(|p| p.id != id);
+                            self.projects.push(ProjectItem {
+                                id: id.clone(),
+                                name: name.clone(),
+                                paths: folders,
+                                description: desc,
+                                last_used: bumped,
+                            });
+                            id
+                        })
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => crate::live::save_project(env, &edit_id, &name, &raw_paths, &desc),
+                };
+                match saved_id {
+                    Ok(id) => {
+                        self.project_editor_open = false;
+                        self.project_editing_id = None;
+                        self.project_draft_name.clear();
+                        self.project_draft_folders.clear();
+                        self.project_draft_desc.clear();
+                        self.project_notice = Some(format!("Saved project @{id}."));
+                        self.reload_notes(cx);
+                    }
+                    Err(e) => {
+                        // Keep the editor and draft fields intact so the user can fix the name or retry.
+                        self.project_notice = Some(format!("Couldn't save project: {e}"));
+                    }
+                }
+            }
+            Msg::ProjectRemoveFolder(pid, path) => match &self.backend {
+                Backend::Fixture => {
+                    if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid) {
+                        p.paths.retain(|x| x.path != path);
+                    }
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => match crate::live::remove_project_folder(env, &pid, &path) {
+                    Ok(()) => {
+                        self.reload_notes(cx);
+                    }
+                    Err(e) => self.project_notice = Some(format!("Couldn't remove folder: {e}")),
+                },
+            },
+            Msg::ProjectOpenInHako(path) => match &self.backend {
+                Backend::Fixture => {
+                    self.project_notice = Some(format!("Opened {path} in Hako."));
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    if let Err(e) = crate::live::open_in_hako(&path) {
+                        self.project_notice = Some(e);
+                    }
+                }
+            },
+            Msg::ProjectDelete(id) => {
+                self.project_pending_delete = Some(id);
+            }
+            Msg::ProjectDeleteCancel => {
+                self.project_pending_delete = None;
+            }
+            Msg::ProjectDeleteConfirm(id) => {
+                self.project_pending_delete = None;
+                self.project_picker = None;
+                #[cfg(feature = "live")]
+                if let Backend::Live(env) = &self.backend
+                    && let Err(e) = crate::live::delete_project(env, &id)
+                {
+                    self.project_notice = Some(format!("Couldn't remove @{id}: {e}"));
+                    return;
+                }
+                self.projects.retain(|p| p.id != id);
+                let affected_convs: Vec<ConvId> = self
+                    .conversations
+                    .iter()
+                    .filter(|c| c.project.as_deref() == Some(id.as_str()))
+                    .map(|c| c.id)
+                    .collect();
+                for cid in affected_convs {
+                    if let Some(c) = self.conversation_mut(cid) {
+                        c.project = None;
+                    }
+                    #[cfg(feature = "live")]
+                    if matches!(self.backend, Backend::Live(_)) {
+                        crate::live::set_conversation_project(self, cid, None);
+                    }
+                }
+                if self.last_project.as_deref() == Some(id.as_str()) {
+                    self.last_project = None;
+                    self.last_project_rev += 1;
+                    #[cfg(feature = "live")]
+                    if let Backend::Live(env) = &self.backend {
+                        crate::live::save_last_project(env, None);
+                    }
+                }
+                if self.memory_scope_filter.as_deref() == Some(id.as_str()) {
+                    self.memory_scope_filter = None;
+                }
+                if self.memory_draft_project.as_deref() == Some(id.as_str()) {
+                    self.memory_draft_project = None;
+                }
+                self.project_notice = Some(format!("Removed project @{id}."));
+                self.reload_notes(cx);
+            }
+            Msg::NewProjectConversation(project_id) => {
+                self.project_picker = None;
+                self.record_last_project(&project_id);
+                let set_rev = self.last_project_rev;
+                let default_vision = !self.backend.is_fixture();
+                let default_clipboard = self.tools_panel.clipboard_default;
+                let default_auto = self.tools_panel.auto_approve_default;
+                let (act, screen_vision, desktop) = self
+                    .recent()
+                    .first()
+                    .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
+                    .unwrap_or((true, default_vision, false));
+                let now = self.now();
+                let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
+                if let Some(c) = self.conversation_mut(id) {
+                    c.project = Some(project_id);
+                    c.project_set_rev = Some(set_rev);
+                }
+                self.page = Page::Conversation(id);
+                cx.focus("composer");
+            }
+            Msg::SetConversationProject(conv_id, project_id) => {
+                if let Some(pid) = project_id.as_deref() {
+                    self.record_last_project(pid);
+                }
+                let set_rev = self.last_project_rev;
+                if let Some(c) = self.conversation_mut(conv_id) {
+                    c.project = project_id.clone();
+                    c.project_set_rev = Some(set_rev);
+                }
+                #[cfg(feature = "live")]
+                if let Backend::Live(_) = &self.backend {
+                    crate::live::set_conversation_project(self, conv_id, project_id);
+                }
+            }
+            Msg::ProjectPickerOpen(target) => {
+                if self.project_picker.as_ref().is_some_and(|p| p.target == target) {
+                    self.project_picker = None;
+                } else {
+                    let mut picker = ProjectPickerState { target, query: String::new(), hovered: None, highlighted: 0 };
+                    // In a project already: Return goes to the one used
+                    // before it, rather than to none.
+                    if let ProjectPickerTarget::Conversation(id) = target
+                        && let Some(now) = self.conversation(id).and_then(|c| c.project.clone())
+                    {
+                        let choices = self.picker_choices(&picker);
+                        let other = choices.iter().position(|(_, p)| p.as_ref().is_some_and(|p| *p != now));
+                        let same = choices.iter().position(|(_, p)| p.as_ref() == Some(&now));
+                        picker.highlighted = other.or(same).unwrap_or(0);
+                    }
+                    self.project_picker = Some(picker);
+                    cx.focus("project-picker-search");
+                }
+            }
+            Msg::ProjectPickerQuery(q) => {
+                let Some(mut picker) = self.project_picker.clone() else { return };
+                picker.query = q;
+                picker.hovered = None;
+                let q_lo = picker.query.trim().to_ascii_lowercase();
+                let exact_special = matches!(
+                    q_lo.as_str(),
+                    "none" | "no project" | "clear" | "detach" | "global" | "all" | "all memories" | "global only"
+                );
+                let choices = self.picker_choices(&picker);
+                picker.highlighted = if !q_lo.is_empty() && !exact_special {
+                    choices.iter().position(|(k, _)| !k.starts_with("__")).unwrap_or(0)
+                } else {
+                    0
+                };
+                self.project_picker = Some(picker);
+            }
+            Msg::ProjectPickerHover(row) => {
+                if let Some(picker) = &mut self.project_picker {
+                    picker.hovered = row;
+                }
+            }
+            Msg::ProjectPickerMove(delta) => {
+                let Some(picker) = self.project_picker.clone() else { return };
+                let count = self.picker_choices(&picker).len();
+                if count == 0 {
+                    return;
+                }
+                if let Some(p) = &mut self.project_picker {
+                    let cur = p.highlighted.min(count - 1) as isize;
+                    let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
+                    p.highlighted = next;
+                    p.hovered = None;
+                }
+            }
+            Msg::ProjectPickerClose => {
+                self.project_picker = None;
+            }
+            Msg::ProjectPickerSelect(choice) => {
+                let Some(picker) = self.project_picker.take() else { return };
+                match picker.target {
+                    ProjectPickerTarget::Conversation(conv_id) => {
+                        self.handle(Msg::SetConversationProject(conv_id, choice), cx);
+                    }
+                    ProjectPickerTarget::MemoryDraft => {
+                        if let Some(pid) = choice.as_deref() {
+                            self.touch_project(pid);
+                        }
+                        self.memory_draft_project = choice;
+                    }
+                    ProjectPickerTarget::MemoryEdit => {
+                        if let Some(crate::memory::Edit::Note { global, projects, .. }) = &mut self.looking.edit {
+                            *global = choice.is_none();
+                            *projects = choice.into_iter().collect();
+                        }
+                    }
+                    ProjectPickerTarget::MemoryFilter => {
+                        // Filtering memories is read-only and should not bump project recency.
+                        self.memory_scope_filter = choice;
+                    }
+                }
+            }
+            Msg::ProjectPickerSubmit => {
+                let Some(picker) = self.project_picker.clone() else { return };
+                let choices = self.picker_choices(&picker);
+                let selected = choices
+                    .get(picker.highlighted)
+                    .or_else(|| choices.first())
+                    .map(|(_, v)| v.clone());
+                if let Some(choice) = selected {
+                    self.handle(Msg::ProjectPickerSelect(choice), cx);
+                }
+            }
+            Msg::ProjectListFilter(q) => {
+                self.project_filter = q;
+            }
+            Msg::MemoryDropTable(name) => {
+                let Some(at) = self.tables.iter().position(|t| t.name == name) else { return };
+                let snapshot = match &self.backend {
+                    Backend::Fixture => Ok(String::new()),
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => crate::live::drop_table(env, &name),
+                };
+                match snapshot {
+                    Ok(snapshot) => {
+                        let table = self.tables.remove(at);
+                        self.reload_notes(cx);
+                        self.page = Page::Memory;
+                        self.say(format!("Deleted the table {name}."), Some(MemoryUndo::Table { table, snapshot }));
+                    }
+                    Err(e) => (self.memory_notice, self.memory_undo) = (Some(Err(e)), None),
+                }
+            }
+            Msg::VoiceTrigger(idx) => {
+                self.voice.trigger = idx.min(2);
+                self.save_voice();
+                #[cfg(feature = "live")]
+                if matches!(self.backend, Backend::Live(_)) {
+                    cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                }
+            }
+            Msg::VoiceWakePhrases(s) => {
+                self.voice.wake_phrases = s;
+            }
+            Msg::VoiceSilence(idx) => {
+                self.voice.silence_index = idx.min(2);
+                self.save_voice();
+            }
+            Msg::VoiceBargeIn(on) => {
+                self.voice.barge_in = on;
+                self.save_voice();
+            }
+            Msg::VoiceChimeStyle(idx) => {
+                self.voice.chime_style = idx.min(2);
+                self.save_voice();
+                if self.voice.chime_style > 0 && self.voice.daemon_running {
+                    #[cfg(feature = "live")]
+                    if matches!(self.backend, Backend::Live(_)) {
+                        cx.spawn(|| Msg::VoiceActionDone(crate::live::voice_chime(true)));
+                    }
+                }
+            }
+            Msg::VoiceChimeVolume(idx) => {
+                self.voice.chime_volume_index = idx.min(2);
+                self.save_voice();
+                if self.voice.chime_style > 0 && self.voice.daemon_running {
+                    #[cfg(feature = "live")]
+                    if matches!(self.backend, Backend::Live(_)) {
+                        cx.spawn(|| Msg::VoiceActionDone(crate::live::voice_chime(true)));
+                    }
+                }
+            }
+            Msg::VoiceTestChime(is_start) => {
+                if !self.voice.daemon_running {
+                    self.set_voice_notice("Turn voice on to hear the chimes.", true, false);
+                    return;
+                }
+                self.save_voice();
+                match &self.backend {
+                    Backend::Fixture => {
+                        let which = if is_start { "start" } else { "stop" };
+                        self.set_voice_notice(format!("Played {which} listening chime."), false, false);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        cx.spawn(move || Msg::VoiceActionDone(crate::live::voice_chime(is_start)));
+                    }
+                }
+            }
+            Msg::VoiceCaptureScreen(full) => {
+                self.voice.capture_screen = full;
+                self.save_voice();
+            }
+            Msg::VoiceTtsBackend(idx) => {
+                self.voice.tts_backend = idx.min(8);
+                self.voice.notice = None;
+                self.voice.notice_is_error = false;
+                self.voice.notice_in_speech = false;
+                self.voice.tts_error = None;
+                self.voice.dismissed_tts_error = None;
+                self.voice.tts_testing = false;
+                self.save_voice();
+                #[cfg(feature = "live")]
+                if matches!(self.backend, Backend::Live(_)) {
+                    cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                }
+            }
+            Msg::VoiceKokoroSpeaker(name) => {
+                self.voice.kokoro_voice = name;
+                self.save_voice();
+            }
+            Msg::VoicePocketSpeaker(name) => {
+                self.voice.pocket_voice = name;
+                self.save_voice();
+            }
+            Msg::VoicePhononSpeaker(name) => {
+                self.voice.phonon_voice = name;
+                self.save_voice();
+            }
+            Msg::VoiceQwen3Speaker(name) => {
+                self.voice.qwen3_voice = name;
+                self.save_voice();
+            }
+            Msg::VoiceChatterboxSpeaker(name) => {
+                self.voice.chatterbox_voice = name;
+                self.save_voice();
+            }
+            Msg::VoiceOpenAiSpeaker(name) => {
+                self.voice.openai_voice = name;
+                self.save_voice();
+            }
+            Msg::VoiceConnectOpenAiKey => {
+                self.open_connect(CloudProvider::OpenAi, None, cx);
+            }
+            Msg::VoiceSpeed(idx) => {
+                self.voice.speed_index = idx.min(3);
+                self.save_voice();
+            }
+            Msg::VoiceTestText(text) => {
+                self.voice.test_text = text;
+            }
+            Msg::VoiceSaveConfig => {
+                let has_phrase = self.voice.wake_phrases.split(',').any(|p| !p.trim().is_empty());
+                if !has_phrase {
+                    self.set_voice_notice("It needs at least one wake word.", true, false);
+                    return;
+                }
+                self.voice.wake_phrases_saved = self.voice.wake_phrases.clone();
+                self.save_voice();
+                if !self.voice.notice_is_error {
+                    self.set_voice_notice("Saved voice settings.", false, false);
+                }
+            }
+            Msg::VoiceSpeakTest => {
+                if !self.voice.daemon_running {
+                    self.set_voice_notice("Turn voice on to hear it.", true, true);
+                    return;
+                }
+                if self.voice.tts_backend == 8 {
+                    self.set_voice_notice("Choose a voice to hear it.", true, true);
+                    return;
+                }
+                let text = self.voice.test_text.trim().to_owned();
+                if text.is_empty() {
+                    return;
+                }
+                self.save_voice();
+                self.voice.notice_in_speech = true;
+                match &self.backend {
+                    Backend::Fixture => {
+                        if self.voice.tts_backend == 6
+                            && !self.voice.openai_api_key_ready
+                            && !self.models.account(CloudProvider::OpenAi).has_api_key()
+                            && !self.voice.openai_custom_url
+                        {
+                            self.set_voice_notice(
+                                "OpenAI Speech requires an OpenAI Platform API key (ChatGPT subscription sign-in \
+                                 covers chat models only).",
+                                true,
+                                true,
+                            );
+                        } else {
+                            let voice = match self.voice.tts_backend {
+                                2 => crate::ui::voice::voice_display_name("pocket", &self.voice.pocket_voice),
+                                3 => crate::ui::voice::voice_display_name("phonon", &self.voice.phonon_voice),
+                                4 => crate::ui::voice::voice_display_name("qwen3", &self.voice.qwen3_voice),
+                                5 => crate::ui::voice::voice_display_name("chatterbox", &self.voice.chatterbox_voice),
+                                6 => crate::ui::voice::voice_display_name("openai_speech", &self.voice.openai_voice),
+                                7 => "system speech".to_owned(),
+                                _ => crate::ui::voice::voice_display_name("kokoro", &self.voice.kokoro_voice),
+                            };
+                            self.set_voice_notice(format!("Previewing with {voice}."), false, true);
+                        }
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => {
+                        let paths = env.paths.clone();
+                        self.voice.tts_testing = true;
+                        let msg = match self.voice.tts_backend {
+                            4 => "Loading Qwen3-TTS on GPU and speaking sample…",
+                            5 => "Loading Chatterbox Turbo on GPU and speaking sample…",
+                            _ => "Speaking sample…",
+                        };
+                        self.set_voice_notice(msg, false, true);
+                        cx.spawn(move || Msg::VoiceSpeakDone(crate::live::voice_speak(&paths, &text)));
+                    }
+                }
+            }
+            Msg::VoiceStartDaemon => match &self.backend {
+                Backend::Fixture => {
+                    self.voice.daemon_running = true;
+                    self.set_voice_notice("Voice is on.", false, false);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    self.set_voice_notice("Turning voice on…", false, false);
+                    cx.spawn(|| Msg::VoiceActionDone(crate::live::start_daemon()));
+                }
+            },
+            Msg::VoiceStopDaemon => match &self.backend {
+                Backend::Fixture => {
+                    self.handle(Msg::DaemonDisconnected, cx);
+                    self.set_voice_notice("Voice is off.", false, false);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    self.set_voice_notice("Turning voice off…", false, false);
+                    cx.spawn(|| Msg::VoiceActionDone(crate::live::stop_daemon()));
+                }
+            },
+            Msg::VoiceLaunchHud => match &self.backend {
+                Backend::Fixture => {
+                    self.voice.hud_running = true;
+                    self.set_voice_notice("The overlay is on. It shows when you speak, and when something needs you.", false, false);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    cx.spawn(|| Msg::VoiceActionDone(crate::live::launch_hud()));
+                }
+            },
+            Msg::VoiceCloseHud => match &self.backend {
+                Backend::Fixture => {
+                    self.voice.hud_running = false;
+                    self.set_voice_notice("The overlay is off.", false, false);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    cx.spawn(|| Msg::VoiceActionDone(crate::live::close_hud()));
+                }
+            },
+            Msg::VoicePollNow => match &self.backend {
+                Backend::Fixture => {
+                    self.set_voice_notice("Looked again at which voices are installed.", false, true);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                }
+            },
+            Msg::VoicePushToTalk => match &self.backend {
+                Backend::Fixture => {
+                    self.voice.voice_state =
+                        if self.voice.voice_state == "Listening" { "Idle".into() } else { "Listening".into() };
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    cx.spawn(|| Msg::VoiceActionDone(crate::live::voice_toggle()));
+                }
+            },
+            Msg::VoiceTalk(id) => {
+                let listening = self.voice.voice_state == "Listening";
+                match &self.backend {
+                    Backend::Fixture => {
+                        self.voice.voice_session =
+                            self.conversation(id).filter(|c| !c.is_empty()).map(|c| format!("conv-{}", c.id.0));
+                        self.voice.voice_state = if listening { "Idle".into() } else { "Listening".into() };
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let session = self
+                            .conversation(id)
+                            .and_then(|c| c.session.as_ref())
+                            .map(|s| s.id().as_str().to_owned());
+                        // Where the words go is settled before anyone speaks.
+                        let moves = !listening && self.voice.voice_session != session;
+                        if moves {
+                            self.voice.voice_session.clone_from(&session);
+                        }
+                        cx.spawn(move || {
+                            let there = if moves { crate::live::set_voice_session(session).map(drop) } else { Ok(()) };
+                            Msg::VoiceActionDone(there.and_then(|()| crate::live::voice_toggle()))
+                        });
+                    }
+                }
+            }
+            Msg::VoiceInterrupt => match &self.backend {
+                Backend::Fixture => {
+                    self.voice.voice_state = "Idle".into();
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    cx.spawn(|| Msg::VoiceActionDone(crate::live::voice_interrupt()));
+                }
+            },
+            Msg::VoiceTestVision => match &self.backend {
+                Backend::Fixture => {
+                    self.voice.last_vision = Some("World of Warcraft · 1024×576 · 24 ms".into());
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    let full_screen = self.voice.capture_screen;
+                    self.voice.notice = Some("Looking at the screen…".into());
+                    self.voice.notice_is_error = false;
+                    self.voice.notice_in_speech = false;
+                    cx.spawn(move || Msg::VoiceActionDone(crate::live::test_vision(full_screen)));
+                }
+            },
+            Msg::VoicePinConversation(id) => {
+                if let Some(pid) = self.conversation(id).and_then(|c| c.project.clone()) {
+                    self.record_last_project(&pid);
+                }
+                match &self.backend {
+                    Backend::Fixture => {
+                        if self.conversation(id).is_some_and(|c| !c.is_empty()) {
+                            self.voice.voice_session = Some(format!("conv-{}", id.0));
+                            self.voice.notice = Some("What you say next continues this conversation.".into());
+                            self.voice.notice_is_error = false;
+                            self.voice.notice_in_speech = false;
+                        }
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let Some(sid) = self
+                            .conversation(id)
+                            .and_then(|c| c.session.as_ref())
+                            .map(|s| s.id().as_str().to_owned())
+                        else {
+                            return;
+                        };
+                        self.voice.voice_session = Some(sid.clone());
+                        cx.spawn(move || Msg::VoiceActionDone(crate::live::set_voice_session(Some(sid))));
+                    }
+                }
+            }
+            Msg::VoiceNewSession => match &self.backend {
+                Backend::Fixture => {
+                    self.voice.voice_session = None;
+                    self.voice.notice = Some("What you say next starts a new conversation.".into());
+                    self.voice.notice_is_error = false;
+                    self.voice.notice_in_speech = false;
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    self.voice.voice_session = None;
+                    cx.spawn(|| Msg::VoiceActionDone(crate::live::set_voice_session(None)));
+                }
+            },
+            Msg::VoiceStatusPolled(st) => {
+                // Only `Msg::DaemonDisconnected` (real subscription EOF) clears
+                // in-flight daemon turns so a transient status-poll timeout never
+                // marks an active voice turn Cancelled.
+                self.voice.apply_status(*st);
+            }
+            Msg::VoiceActionDone(res) => {
+                match res {
+                    Ok(msg) => {
+                        self.voice.notice = Some(msg);
+                        self.voice.notice_is_error = false;
+                    }
+                    Err(err) => {
+                        self.voice.notice = Some(err);
+                        self.voice.notice_is_error = true;
+                    }
+                }
+                self.voice.notice_in_speech = false;
+                #[cfg(feature = "live")]
+                if matches!(self.backend, Backend::Live(_)) {
+                    cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                }
+            }
+            Msg::VoiceSpeakDone(res) => {
+                self.voice.tts_testing = false;
+                match res {
+                    Ok(msg) => {
+                        self.voice.notice = Some(msg);
+                        self.voice.notice_is_error = false;
+                    }
+                    Err(err) => {
+                        self.voice.notice = Some(err);
+                        self.voice.notice_is_error = true;
+                    }
+                }
+                self.voice.notice_in_speech = true;
+                #[cfg(feature = "live")]
+                if matches!(self.backend, Backend::Live(_)) {
+                    cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                }
+            }
+            Msg::VoiceDismissNotice => {
+                self.voice.notice = None;
+                self.voice.notice_is_error = false;
+                self.voice.notice_in_speech = false;
+            }
+            Msg::VoiceDismissTtsError => {
+                self.voice.dismissed_tts_error = self.voice.tts_error.take();
+            }
+            Msg::VoiceRecordShortcut(action) => {
+                self.voice.recording_shortcut = Some(action);
+                self.voice.shortcut_conflict = None;
+                cx.focus("voice-shortcut-recorder");
+            }
+            Msg::VoiceShortcutRecordCancel => {
+                self.voice.recording_shortcut = None;
+                self.voice.shortcut_conflict = None;
+            }
+            Msg::VoiceShortcutRecorded(chord) => {
+                let Some(action) = self.voice.recording_shortcut.take() else { return };
+                self.assign_voice_shortcut(action, chord, false);
+            }
+            Msg::VoiceShortcutUseDefault(action) => {
+                self.voice.recording_shortcut = None;
+                if let Some(chord) = crate::shortcuts::Chord::parse(action.default_chord()) {
+                    self.assign_voice_shortcut(action, chord, false);
+                }
+            }
+            Msg::VoiceShortcutConfirmReplace => {
+                let Some(conflict) = self.voice.shortcut_conflict.take() else { return };
+                if let Some(chord) = crate::shortcuts::Chord::parse(&conflict.chord) {
+                    self.assign_voice_shortcut(conflict.action, chord, true);
+                }
+            }
+            Msg::VoiceShortcutClear(action) => {
+                self.voice.recording_shortcut = None;
+                self.voice.shortcut_conflict = None;
+                match &self.backend {
+                    Backend::Fixture => {
+                        self.voice.shortcuts.set_for_action(action, None);
+                        self.set_voice_notice(format!("Cleared {} shortcut.", action.label()), false, false);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => match crate::shortcuts::save(action, None) {
+                        Ok(shortcuts) => {
+                            self.voice.shortcuts = shortcuts;
+                            self.set_voice_notice(
+                                format!(
+                                    "Cleared {} shortcut (synced with Settings ▸ Keyboard ▸ Shortcuts).",
+                                    action.label()
+                                ),
+                                false,
+                                false,
+                            );
+                        }
+                        Err(e) => self.set_voice_notice(e, true, false),
+                    },
+                }
+            }
+            Msg::VoiceOpenKeyboardSettings => match &self.backend {
+                Backend::Fixture => {
+                    self.set_voice_notice("Opened Settings, at Keyboard.", false, false);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => match crate::shortcuts::open_keyboard_settings() {
+                    Ok(msg) => self.set_voice_notice(msg, false, false),
+                    Err(e) => self.set_voice_notice(e, true, false),
+                },
+            },
+            Msg::ToolsSetDefaultAutoApprove(on) => {
+                self.tools_panel.auto_approve_default = on;
+                self.tools_panel.notice = Some(if on {
+                    "Auto-approve enabled for new conversations and voice turns (existing chats keep their own switches)."
+                        .into()
+                } else {
+                    "Auto-approve disabled for new conversations and voice turns.".into()
+                });
+                self.save_tools();
+            }
+            Msg::ToolsSetDefaultClipboard(on) => {
+                self.tools_panel.clipboard_default = on;
+                self.tools_panel.notice = Some(if on {
+                    "Clipboard access enabled by default for new conversations and voice turns.".into()
+                } else {
+                    "Clipboard access disabled by default for new conversations and voice turns.".into()
+                });
+                self.save_tools();
+            }
+            Msg::ToolsToggleGeneric(id, on) => {
+                self.tools_panel.config.generic.set(id, on);
+                self.tools_panel.notice = None;
+                self.save_tools();
+            }
+            Msg::ToolsToggleOpenAi(id, on) => {
+                self.tools_panel.config.openai.set(id, on);
+                self.tools_panel.notice = None;
+                self.save_tools();
+            }
+            Msg::ToolsToggleAnthropic(id, on) => {
+                self.tools_panel.config.anthropic.set(id, on);
+                self.tools_panel.notice = None;
+                self.save_tools();
+            }
+            Msg::ToolsOpenAiSearchSize(sz) => {
+                self.tools_panel.config.openai.web_search_context_size = sz.to_owned();
+                self.save_tools();
+            }
+            Msg::ToolsOpenAiMemory(mem) => {
+                self.tools_panel.config.openai.code_interpreter_memory = mem.to_owned();
+                self.save_tools();
+            }
+            Msg::ToolsOpenAiImageQuality(q) => {
+                self.tools_panel.config.openai.image_generation_quality = q.to_owned();
+                self.save_tools();
+            }
+            Msg::ToolsOpenAiImageSize(sz) => {
+                self.tools_panel.config.openai.image_generation_size = sz.to_owned();
+                self.save_tools();
+            }
+            Msg::ToolsAnthropicToolSearchMode(mode) => {
+                self.tools_panel.config.anthropic.tool_search_mode = mode.to_owned();
+                self.save_tools();
+            }
+            Msg::ToolsField(field, val) => match field {
+                ToolsField::OpenAiAllowedDomains => self.tools_panel.openai_allowed_domains = val,
+                ToolsField::OpenAiVectorStores => self.tools_panel.openai_vector_stores = val,
+                ToolsField::AnthropicAllowedDomains => self.tools_panel.anthropic_allowed_domains = val,
+                ToolsField::AnthropicBlockedDomains => self.tools_panel.anthropic_blocked_domains = val,
+                ToolsField::AnthropicMaxUses => self.tools_panel.anthropic_max_uses = val,
+                ToolsField::OpenAiMcpLabel => self.tools_panel.openai_mcp_label = val,
+                ToolsField::OpenAiMcpUrl => self.tools_panel.openai_mcp_url = val,
+                ToolsField::OpenAiMcpToken => self.tools_panel.openai_mcp_token = val,
+                ToolsField::OpenAiMcpAllowed => self.tools_panel.openai_mcp_allowed = val,
+                ToolsField::AnthropicMcpLabel => self.tools_panel.anthropic_mcp_label = val,
+                ToolsField::AnthropicMcpUrl => self.tools_panel.anthropic_mcp_url = val,
+                ToolsField::AnthropicMcpToken => self.tools_panel.anthropic_mcp_token = val,
+                ToolsField::AnthropicMcpAllowed => self.tools_panel.anthropic_mcp_allowed = val,
+            },
+            Msg::ToolsOpenAiMcpAutoApprove(on) => {
+                self.tools_panel.openai_mcp_auto_approve = on;
+            }
+            Msg::ToolsApplyOptions => {
+                self.tools_panel.config.openai.web_search_allowed_domains =
+                    parse_csv_list(&self.tools_panel.openai_allowed_domains);
+                self.tools_panel.config.openai.file_search_vector_store_ids =
+                    parse_csv_list(&self.tools_panel.openai_vector_stores);
+                self.tools_panel.config.anthropic.web_allowed_domains =
+                    parse_csv_list(&self.tools_panel.anthropic_allowed_domains);
+                self.tools_panel.config.anthropic.web_blocked_domains =
+                    parse_csv_list(&self.tools_panel.anthropic_blocked_domains);
+                let max_raw = self.tools_panel.anthropic_max_uses.trim();
+                if max_raw.is_empty() {
+                    self.tools_panel.config.anthropic.web_max_uses = None;
+                } else if let Ok(n) = max_raw.parse::<u32>()
+                    && n > 0
+                {
+                    self.tools_panel.config.anthropic.web_max_uses = Some(n.min(50));
+                } else {
+                    self.tools_panel.notice = Some("Anthropic max web uses must be a positive number (1–50).".into());
+                    return;
+                }
+                self.tools_panel.sync_text_fields();
+                self.tools_panel.notice = Some("Saved tool options to config.toml.".into());
+                self.save_tools();
+            }
+            Msg::ToolsAddMcp(provider) => {
+                let (label, url, token, allowed, approval) = match provider {
+                    CloudProvider::OpenAi => (
+                        self.tools_panel.openai_mcp_label.trim().to_owned(),
+                        self.tools_panel.openai_mcp_url.trim().to_owned(),
+                        self.tools_panel.openai_mcp_token.trim().to_owned(),
+                        parse_csv_list(&self.tools_panel.openai_mcp_allowed),
+                        if self.tools_panel.openai_mcp_auto_approve { "never" } else { "always" }.to_owned(),
+                    ),
+                    CloudProvider::Anthropic => (
+                        self.tools_panel.anthropic_mcp_label.trim().to_owned(),
+                        self.tools_panel.anthropic_mcp_url.trim().to_owned(),
+                        self.tools_panel.anthropic_mcp_token.trim().to_owned(),
+                        parse_csv_list(&self.tools_panel.anthropic_mcp_allowed),
+                        "always".to_owned(),
+                    ),
+                };
+                if label.is_empty() || url.is_empty() {
+                    let who = if provider == CloudProvider::OpenAi { "OpenAI" } else { "Anthropic" };
+                    let noun = if provider == CloudProvider::OpenAi { "server label" } else { "server name" };
+                    self.tools_panel.notice = Some(format!("Enter both a {noun} and URL to add an {who} MCP server."));
+                    return;
+                }
+                if matches!(self.backend, Backend::Fixture) {
+                    let token_in_keyring = !token.is_empty();
+                    self.finish_add_mcp(provider, label, url, approval, allowed, token_in_keyring);
+                } else {
+                    self.tools_panel.notice = Some(format!("Saving MCP server {label:?}…"));
+                    cx.spawn(move || {
+                        let result = if !token.is_empty() {
+                            tasuke_models::secrets::store_mcp_token(provider, &label, &token)
+                                .map(|()| true)
+                                .map_err(|e| {
+                                    format!("Couldn't store MCP token in your keyring ({e}); server not added.")
+                                })
+                        } else {
+                            let _ = tasuke_models::secrets::clear_mcp_token(provider, &label);
+                            Ok(false)
+                        };
+                        Msg::ToolsMcpSaved { provider, label, url, approval, allowed, result }
+                    });
+                }
+            }
+            Msg::ToolsMcpSaved { provider, label, url, approval, allowed, result } => match result {
+                Ok(token_in_keyring) => {
+                    self.finish_add_mcp(provider, label, url, approval, allowed, token_in_keyring);
+                }
+                Err(e) => {
+                    self.tools_panel.notice = Some(e);
+                }
+            },
+            Msg::ToolsRemoveMcp(provider, label) => {
+                match provider {
+                    CloudProvider::OpenAi => self.tools_panel.config.openai.mcp_servers.retain(|s| s.label != label),
+                    CloudProvider::Anthropic => {
+                        self.tools_panel.config.anthropic.mcp_servers.retain(|s| s.label != label)
+                    }
+                }
+                if !matches!(self.backend, Backend::Fixture) {
+                    let lbl = label.clone();
+                    let _ = std::thread::Builder::new().name("tasuke-keyring-clear".into()).spawn(move || {
+                        let _ = tasuke_models::secrets::clear_mcp_token(provider, &lbl);
+                    });
+                }
+                self.tools_panel.notice = Some(format!("Removed MCP server {label:?}."));
+                self.save_tools();
+            }
+            Msg::ToolsRequestReset => {
+                self.tools_panel.confirm_reset = true;
+            }
+            Msg::ToolsCancelReset => {
+                self.tools_panel.confirm_reset = false;
+            }
+            Msg::ToolsConfirmReset => {
+                self.tools_panel.config.reset_defaults_keeping_mcp();
+                self.tools_panel.auto_approve_default = false;
+                self.tools_panel.confirm_reset = false;
+                self.tools_panel.sync_text_fields();
+                self.tools_panel.notice =
+                    Some("Restored default tool settings (your remote MCP servers were kept).".into());
+                self.save_tools();
+            }
+            Msg::FirstRunDownload => {
+                if let Some(id) = self.first_choice() {
+                    self.first_run = Some(FirstRun::Downloading);
+                    self.start_download(id, cx);
+                }
+            }
+            // Straight to the browser: the sheet says what it's waiting for.
+            Msg::FirstRunChatGpt => {
+                self.open_connect(CloudProvider::OpenAi, self.models.best_cloud(CloudProvider::OpenAi), cx);
+                self.handle(Msg::ConnectChatGpt(false), cx);
+            }
+            Msg::FirstRunUse(p) => {
+                if let Some(r) = self.models.best_cloud(p) {
+                    self.use_cloud(r);
+                    self.handle(Msg::FirstRunDone, cx);
+                }
+            }
+            Msg::FirstRunDone => {
+                self.first_run = None;
+                let id = self.new_conversation_id();
+                self.page = Page::Conversation(id);
+            }
+            // To every model, and what else there is to choose from.
+            Msg::FirstRunSkip => {
+                self.first_run = None;
+                self.page = Page::Models;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::Body;
+
+    #[test]
+    fn every_fixture_builds() {
+        for name in FIXTURES {
+            let t = Tasuke::fixture(name).unwrap_or_else(|| panic!("{name}"));
+            assert!(t.models.hardware.is_some(), "{name}");
+        }
+        assert!(Tasuke::fixture("nonsense").is_none());
+    }
+
+    #[test]
+    fn the_diagnosis_waits_on_its_card_and_earlier_ones_were_answered() {
+        let t = Tasuke::fixture("diagnose").unwrap();
+        let Page::Conversation(id) = t.page else { panic!() };
+        let c = t.conversation(id).unwrap();
+        assert_eq!(c.title, "Why is my disk filling up?");
+        assert!(c.needs_you(), "the card waits");
+        assert!(c.transcript.busy);
+        let sound = t.conversations.iter().find(|c| c.title == "My sound stopped working").unwrap();
+        assert!(!sound.needs_you() && !sound.transcript.busy);
+        assert!(matches!(sound.transcript.items.last().map(|i| &i.body), Some(Body::Answer(_))));
+        // The sidebar's order: the most recent first.
+        let titles: Vec<&str> = t.recent().iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles[..2], ["Clean up old system versions", "Why is my disk filling up?"]);
+        assert_eq!(*titles.last().unwrap(), "What's a swap file?");
+    }
+
+    #[test]
+    fn new_reuses_an_empty_conversation_and_keeps_modes() {
+        let mut t = Tasuke::fixture("home").unwrap();
+        let Page::Conversation(first) = t.page else { panic!() };
+        assert!(t.conversation(first).unwrap().is_empty());
+        assert_eq!(t.new_conversation_id(), first, "one empty conversation at a time");
+        assert_eq!(t.recent().len(), 6, "empty ones aren't listed");
+    }
+}

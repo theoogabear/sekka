@@ -1,0 +1,1954 @@
+//! The tools: what the model is offered (by mode), how its arguments are
+//! checked into a [`ToolCall`], what each needs before it runs, and
+//! running it.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use crate::desktop::Desktop;
+use crate::event::{Approval, MouseButton, ScreenPoint, ToolCall, ToolOutput, ToolStatus};
+use crate::exec;
+use crate::ids::{MarkId, NoteId};
+use crate::memory::Memory;
+use crate::options::{Options, home_dir};
+use crate::policy;
+
+const DEFAULT_TIMEOUT: u32 = 60;
+const MAX_TIMEOUT: u32 = 300;
+const READ_LINES: u64 = 400;
+
+fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": required}}})
+}
+
+/// The tools offered for these options, in a stable order (the prompt cache).
+pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
+    let mut t = Vec::new();
+    let g = &o.tools.generic;
+    let shell_tools = !o.desktop_only;
+    let purpose = json!({"type": "string",
+        "description": "Why, in a few plain words the person sees, e.g. \"See why the sound service stopped\"."});
+    let timeout = json!({"type": "integer", "description": "Seconds before it is stopped (default 60, at most 300)."});
+    if shell_tools {
+        if g.run_command {
+            t.push(function(
+                "run_command",
+                if o.act && o.auto_approve_commands {
+                    "Run a bash command as the user and get its exit status and output (stdout and stderr, cut when long). \
+                     No terminal and no input: use non-interactive flags (--no-pager). Automatic command permission is on: \
+                     non-refused commands run at once."
+                } else if o.act {
+                    "Run a bash command as the user and get its exit status and output (stdout and stderr, cut when long). \
+                     No terminal and no input: use non-interactive flags (--no-pager). Commands that only look run at once; \
+                     anything that may change something waits for the person's approval."
+                } else {
+                    "Run a bash command as the user and get its exit status and output (stdout and stderr, cut when long). \
+                     No terminal and no input: use non-interactive flags (--no-pager). Only commands that look run: Act is off."
+                },
+                json!({"command": {"type": "string", "description": "The bash command line."}, "purpose": purpose, "timeout": timeout}),
+                &["command", "purpose"],
+            ));
+        }
+        if o.act && g.run_as_root {
+            t.push(function(
+                "run_as_root",
+                "Run a bash command as root (administrator): for system services, system files and logs only root can \
+                 read. It starts in / with HOME=/root; use absolute paths for the person's files. \
+                 The person approves it and then enters their password.",
+                json!({"command": {"type": "string", "description": "The bash command line."}, "purpose": purpose, "timeout": timeout}),
+                &["command", "purpose"],
+            ));
+        }
+        if g.read_file {
+            t.push(function(
+                "read_file",
+                "Read a text file, up to 400 lines at a time.",
+                json!({"path": {"type": "string", "description": "Absolute, or relative to the home folder; ~ works."},
+                   "offset": {"type": "integer", "description": "The first line to read, from 1."},
+                   "limit": {"type": "integer", "description": "How many lines (at most 400)."}}),
+                &["path"],
+            ));
+        }
+        if g.system_usage {
+            t.push(function(
+                "system_usage",
+                "See what is using this computer, every figure labelled: memory in all and available, the processes \
+                 using the most memory and processor time (with pid and user), and each disk's free space. Use it \
+                 rather than free, ps, top or df, whose bare columns are easy to misread.",
+                json!({}),
+                &[],
+            ));
+        }
+        if o.act && g.write_file {
+            t.push(function(
+                "write_file",
+                "Create a file or replace its whole content. The person sees the change and approves it.",
+                json!({"path": {"type": "string"}, "content": {"type": "string"}}),
+                &["path", "content"],
+            ));
+        }
+        if o.act && g.edit_file {
+            t.push(function(
+                "edit_file",
+                "Replace one exact piece of text in a file (it must occur once). The person sees the change and approves it.",
+                json!({"path": {"type": "string"}, "old": {"type": "string", "description": "The exact text to replace."},
+                   "new": {"type": "string", "description": "What replaces it."}}),
+                &["path", "old", "new"],
+            ));
+        }
+    }
+    if !o.skills.is_empty() && g.load_skill {
+        let names: Vec<&str> = o.skills.index().iter().map(|s| s.name.as_str()).collect();
+        t.push(function(
+            "load_skill",
+            "Read one of the guides to this computer (listed in your instructions) before answering or acting in its area.",
+            json!({"name": {"type": "string", "enum": names},
+                   "section": {"type": "string", "description": "Optional: a heading in that guide, to read only that part."}}),
+            &["name"],
+        ));
+    }
+    if g.search_conversations {
+        t.push(function(
+            "search_conversations",
+            "Search the person's earlier conversations with you: what they asked, what was found, and what was \
+             changed. Use it when they say it happened again or ask what was done before.",
+            json!({"query": {"type": "string", "description": "A few words: a service, a file, a symptom."}}),
+            &["query"],
+        ));
+    }
+    if g.memory_notes {
+        t.push(function(
+            "remember",
+            "Keep a short note in persistent memory for future conversations: something the person told you about \
+             themselves, their preferences, a game or project, or this computer. Supports global memories (default when \
+             no projects/sessions are passed), project-scoped memories, or multi-session memories. Never secrets.",
+            json!({
+                "text": {"type": "string"},
+                "category": {"type": "string", "description": "Optional short category such as general, preference, system, game, or project."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional short search tags."},
+                "pinned": {"type": "boolean", "description": "Pin so this note always stays in the prompt context."},
+                "global": {"type": "boolean", "description": "True for a global memory available in every session; false to scope strictly to listed projects/sessions (defaults to true when projects and sessions are empty)."},
+                "projects": {"type": "array", "items": {"type": "string"}, "description": "Optional project slug(s) this memory belongs to (use \"current\" for the active session's project)."},
+                "sessions": {"type": "array", "items": {"type": "string"}, "description": "Optional session ID(s) this memory is relevant to (use \"current\" for this session; may list multiple sessions)."}
+            }),
+            &["text"],
+        ));
+        t.push(function(
+            "tag_memory",
+            "Add or remove project or session tags on an existing memory note (e.g. share a memory across multiple \
+             sessions/projects, or promote/demote global visibility).",
+            json!({
+                "id": {"type": "string", "description": "Note id such as m3."},
+                "add_projects": {"type": "array", "items": {"type": "string"}, "description": "Project slug(s) to add (\"current\" for active project)."},
+                "remove_projects": {"type": "array", "items": {"type": "string"}, "description": "Project slug(s) to remove."},
+                "add_sessions": {"type": "array", "items": {"type": "string"}, "description": "Session ID(s) to tag (\"current\" for this session)."},
+                "remove_sessions": {"type": "array", "items": {"type": "string"}, "description": "Session ID(s) to remove."},
+                "global": {"type": "boolean", "description": "Optional: set true to make global across all sessions, or false to keep scoped."}
+            }),
+            &["id"],
+        ));
+        t.push(function("forget", "Remove a note by its id (like m3).", json!({"id": {"type": "string"}}), &["id"]));
+        t.push(function(
+            "recall_memory",
+            "Full-text search persistent memory notes by keyword, topic, category, project, session, or scope. \
+             Defaults to scope=\"all\" so you can search global, project, and session memories at will. Pass query=\"*\" to list.",
+            json!({
+                "query": {"type": "string", "description": "Keywords to search for (or \"*\" to list notes matching filters)."},
+                "category": {"type": "string", "description": "Optional category filter."},
+                "scope": {"type": "string", "enum": ["all", "global", "project", "session", "relevant"], "description": "Which memory scope to search (default \"all\")."},
+                "project": {"type": "string", "description": "Optional project slug filter (or \"current\" for the active session's project)."},
+                "session": {"type": "string", "description": "Optional session ID filter (or \"current\" for this session)."},
+                "limit": {"type": "integer", "description": "Maximum notes to return (default 8, max 20)."}
+            }),
+            &["query"],
+        ));
+        t.push(function(
+            "update_state",
+            "Save or update a compact live working-state fact (for example scope=\"wow\", key=\"character\", \
+             value=\"Level 34 Frost Mage in STV\"). Pass an empty value to clear it.",
+            json!({
+                "scope": {"type": "string", "description": "Short topic or app scope (e.g. wow, project, desktop)."},
+                "key": {"type": "string", "description": "Short key within the scope (e.g. character, quest, goal)."},
+                "value": {"type": "string", "description": "Concise current value, or empty string to clear."}
+            }),
+            &["scope", "key", "value"],
+        ));
+    }
+    if g.memory_sql {
+        t.push(function(
+            "memory_query",
+            "Run a read-only SQLite SELECT query against Tasuke's persistent memory database (`notes`, `kv_state`, \
+             `_tasuke_note_history`, `_tasuke_state_history`, `_tasuke_audit`, `sqlite_master`, and any custom tables \
+             you created). Supports joins, CTEs, aggregations, JSON1, FTS5 MATCH, and linear-time REGEXP.",
+            json!({
+                "sql": {"type": "string", "description": "Single read-only SQLite SELECT/WITH query."}
+            }),
+            &["sql"],
+        ));
+        t.push(function(
+            "memory_exec",
+            "Create or update structured SQLite tables, indexes, views, or FTS5 virtual tables in Tasuke's persistent \
+             memory database (e.g. quests, characters, projects, logs). Core `notes`, `kv_state`, and `_tasuke_*` \
+             history tables are read-only here (use remember/forget/update_state for them). Destructive SQL (DROP, \
+             ALTER, DELETE, or bulk UPDATE) asks the person to approve and saves an automatic safety snapshot first. \
+             Never store secrets.",
+            json!({
+                "sql": {"type": "string", "description": "One or more SQLite DDL/DML statements executed atomically."},
+                "purpose": {"type": "string", "description": "Short plain-English reason for this memory schema/data change."}
+            }),
+            &["sql"],
+        ));
+    }
+    if o.clipboard && g.clipboard {
+        t.push(function(
+            "read_clipboard",
+            "Read text currently on the person's clipboard (read-only; e.g. pasted game/addon exports, logs, or snippets). \
+             Supports character-offset pagination for large exports. Never store passwords or secrets from the clipboard.",
+            json!({
+                "offset": {"type": "integer", "description": "0-based character offset to start reading from (default 0)."},
+                "max_chars": {"type": "integer", "description": "Maximum characters to return (default 32000, max 128000)."}
+            }),
+            &[],
+        ));
+    }
+    if o.screen_vision && o.vision && g.screen_vision {
+        t.push(function(
+            "look_at_screen",
+            "Inspect the person's active window (or full screen) as a compact overview image (read-only; no input). \
+             Reuses a fresh pre-captured frame when available unless fresh is true.",
+            json!({
+                "target": {"type": "string", "enum": ["window", "screen"], "description": "Active window (default) or full primary display."},
+                "fresh": {"type": "boolean", "description": "Set true to force a new capture instead of reusing a recent preflight frame."}
+            }),
+            &[],
+        ));
+        t.push(function(
+            "zoom_screen",
+            "Crop a rectangle from the latest screen capture at crisp 1:1 native resolution to read small text \
+             (tooltips, quest logs, stats, error dialogs). Coordinates are pixels in the latest overview image.",
+            json!({
+                "x": {"type": "integer", "description": "Left edge in overview pixels."},
+                "y": {"type": "integer", "description": "Top edge in overview pixels."},
+                "width": {"type": "integer", "description": "Crop width in overview pixels."},
+                "height": {"type": "integer", "description": "Crop height in overview pixels."}
+            }),
+            &["x", "y", "width", "height"],
+        ));
+    }
+    if o.desktop_control && g.desktop_control {
+        let doc = o.coords.describe(screen.0, screen.1);
+        let xy = json!({"x": {"type": "number", "description": doc}, "y": {"type": "number", "description": "See x."}});
+        let with = |extra: Value| {
+            let mut m = xy.as_object().cloned().unwrap_or_default();
+            if let Value::Object(e) = extra {
+                m.extend(e);
+            }
+            Value::Object(m)
+        };
+        if o.vision {
+            t.push(function("screenshot", "Look at the screen again.", json!({}), &[]));
+        }
+        t.push(function("ui_elements", "List the windows and the numbered controls on screen.", json!({}), &[]));
+        if o.act {
+            if o.set_of_marks {
+                t.push(function(
+                    "click_element",
+                    "Click a numbered control (its number from the screenshot or the list).",
+                    json!({"mark": {"type": "integer"}}),
+                    &["mark"],
+                ));
+                t.push(function(
+                    "type_into",
+                    "Click a numbered text field, then type text into it.",
+                    json!({"mark": {"type": "integer"}, "text": {"type": "string"}}),
+                    &["mark", "text"],
+                ));
+            }
+            t.push(function(
+                "click",
+                "Move the pointer to a point and click.",
+                with(json!({"button": {"type": "string", "enum": ["left", "right", "middle"]},
+                            "count": {"type": "integer", "description": "2 for a double click."}})),
+                &["x", "y"],
+            ));
+            t.push(function(
+                "drag",
+                "Press the left button at one point, move to another and release.",
+                with(json!({"to_x": {"type": "number"}, "to_y": {"type": "number"}})),
+                &["x", "y", "to_x", "to_y"],
+            ));
+            t.push(function(
+                "scroll",
+                "Scroll at a point: positive lines scroll down, negative up.",
+                with(json!({"lines": {"type": "number"}})),
+                &["x", "y", "lines"],
+            ));
+            t.push(function(
+                "type_text",
+                "Type text into whatever has the keyboard focus (ASCII only).",
+                json!({"text": {"type": "string"}}),
+                &["text"],
+            ));
+            t.push(function(
+                "key",
+                "Press a key or chord: return, escape, tab, backspace, up, down, f1…f12, or a chord like super+space \
+                 (the command palette), super+q (quit an app), super+w (close a window), ctrl+a.",
+                json!({"keys": {"type": "string"}}),
+                &["keys"],
+            ));
+            t.push(function(
+                "open_app",
+                "Open an app by its name in the Toolchest (Settings, Files, Notes, Terminal, Logs, Calculator…).",
+                json!({"name": {"type": "string"}}),
+                &["name"],
+            ));
+        }
+        t.push(function(
+            "wait",
+            "Wait for the screen to settle (seconds, at most 10).",
+            json!({"seconds": {"type": "number"}}),
+            &["seconds"],
+        ));
+    }
+    t
+}
+
+/// The names of the tools offered (generic schemas only).
+pub(crate) fn names(schemas: &[Value]) -> Vec<String> {
+    schemas.iter().filter_map(|s| s.pointer("/function/name")?.as_str().map(str::to_owned)).collect()
+}
+
+/// All tool names accepted by [`parse`] for this turn: generic function tools
+/// plus enabled client-executed provider-native tools (OpenAI / Anthropic).
+pub(crate) fn accepted_names(o: &Options, schemas: &[Value]) -> Vec<String> {
+    let mut out = names(schemas);
+    match o.provider {
+        Some(tasuke_models::CloudProvider::OpenAi) => {
+            if o.tools.openai.local_shell {
+                out.push("__openai_local_shell".into());
+                out.push("__openai_shell".into());
+            }
+            if o.tools.openai.apply_patch && o.act {
+                out.push("__openai_apply_patch".into());
+            }
+            if o.tools.openai.computer_use && o.desktop_control && o.act {
+                out.push("__openai_computer".into());
+            }
+            if o.tools.openai.mcp {
+                out.push("__openai_mcp_approval".into());
+            }
+        }
+        Some(tasuke_models::CloudProvider::Anthropic) => {
+            if o.tools.anthropic.bash {
+                out.push("bash".into());
+            }
+            if o.tools.anthropic.text_editor {
+                out.push("str_replace_based_edit_tool".into());
+            }
+            if o.tools.anthropic.memory {
+                out.push("memory".into());
+            }
+            if o.tools.anthropic.computer && o.desktop_control && o.act {
+                out.push("computer".into());
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+fn invalid(name: &str, arguments: &str, error: impl Into<String>) -> ToolCall {
+    ToolCall::Invalid { name: name.to_owned(), arguments: arguments.to_owned(), error: error.into() }
+}
+
+fn text_arg(args: &Map<String, Value>, key: &str) -> Option<String> {
+    match args.get(key)? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn string_list_arg(args: &Map<String, Value>, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(Value::Array(items)) => items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+        Some(Value::String(s)) => s
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_project_refs(items: &[String], current_project: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in items {
+        let val = if raw.trim().eq_ignore_ascii_case("current") {
+            let Some(p) = current_project else { continue };
+            p.to_owned()
+        } else {
+            raw.trim().to_owned()
+        };
+        if !val.is_empty() && !out.contains(&val) {
+            out.push(val);
+        }
+    }
+    out
+}
+
+fn resolve_session_refs(items: &[String], current_session: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in items {
+        let val = if raw.trim().eq_ignore_ascii_case("current") {
+            let Some(s) = current_session else { continue };
+            s.to_owned()
+        } else {
+            raw.trim().to_owned()
+        };
+        if !val.is_empty() && !out.contains(&val) {
+            out.push(val);
+        }
+    }
+    out
+}
+
+fn format_recalled_note(n: &crate::memory::Note) -> String {
+    let mut meta = vec![n.id.as_str().to_owned(), n.category.clone()];
+    meta.push(if n.global { "global".to_owned() } else { "scoped".to_owned() });
+    for p in &n.projects {
+        meta.push(format!("@{p}"));
+    }
+    if !n.sessions.is_empty() {
+        meta.push(format!("sessions:{}", n.sessions.join(",")));
+    }
+    for t in &n.tags {
+        meta.push(format!("#{t}"));
+    }
+    format!("- [{}] {}", meta.join(" "), n.text)
+}
+
+fn number_arg(args: &Map<String, Value>, key: &str) -> Option<f64> {
+    match args.get(key)? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// `~`, `~/x` and relative paths, against the home folder.
+pub(crate) fn expand_path(raw: &str, home: &Path) -> PathBuf {
+    let raw = raw.trim();
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() { p } else { home.join(p) }
+}
+
+/// Parse the model's call into a typed one (or an `Invalid` saying why).
+pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &Desktop<'_>) -> ToolCall {
+    if !offered.iter().any(|n| n == name) {
+        return invalid(
+            name,
+            arguments,
+            format!("there is no tool named {name:?}; the tools are: {}", offered.join(", ")),
+        );
+    }
+    let args: Map<String, Value> = if arguments.trim().is_empty() {
+        Map::new()
+    } else {
+        match serde_json::from_str::<Value>(arguments) {
+            Ok(Value::Object(m)) => m,
+            // Some templates double-encode the arguments.
+            Ok(Value::String(s)) => match serde_json::from_str::<Value>(&s) {
+                Ok(Value::Object(m)) => m,
+                _ => return invalid(name, arguments, "the arguments must be a JSON object"),
+            },
+            _ => return invalid(name, arguments, "the arguments must be a JSON object"),
+        }
+    };
+    let need = |key: &str| text_arg(&args, key).ok_or_else(|| format!("{name} needs a text argument {key:?}"));
+    let home = home_dir();
+    let timeout = number_arg(&args, "timeout").map_or(DEFAULT_TIMEOUT, |t| (t as u32).clamp(1, MAX_TIMEOUT));
+    let point = |kx: &str, ky: &str| -> Result<ScreenPoint, String> {
+        match (number_arg(&args, kx), number_arg(&args, ky)) {
+            (Some(x), Some(y)) => Ok(desktop.point(x, y)),
+            _ => Err(format!("{name} needs numbers {kx:?} and {ky:?}")),
+        }
+    };
+    let mark = |key: &str| -> Result<(MarkId, String, ScreenPoint), String> {
+        let n = number_arg(&args, key).ok_or_else(|| format!("{name} needs the control's number, {key:?}"))?;
+        let m = desktop
+            .mark(MarkId(n as u32))
+            .ok_or_else(|| format!("there is no control [{n}] on the screen now; look again with ui_elements"))?;
+        Ok((m.id, m.label.clone(), m.area.center()))
+    };
+    let call = (|| -> Result<ToolCall, String> {
+        Ok(match name {
+            "run_command" | "run_as_root" => {
+                let command = need("command")?;
+                if command.trim().is_empty() {
+                    return Err("the command is empty".into());
+                }
+                let purpose = text_arg(&args, "purpose").unwrap_or_default();
+                if name == "run_command" {
+                    ToolCall::RunCommand { command, purpose, timeout_seconds: timeout }
+                } else {
+                    ToolCall::RunAsRoot { command, purpose, timeout_seconds: timeout }
+                }
+            }
+            "read_file" => ToolCall::ReadFile {
+                path: expand_path(&need("path")?, &home),
+                offset: number_arg(&args, "offset").map(|v| v.max(1.0) as u64),
+                limit: number_arg(&args, "limit").map(|v| (v.max(1.0) as u64).min(READ_LINES)),
+            },
+            "write_file" => {
+                let path = expand_path(&need("path")?, &home);
+                let content = need("content")?;
+                let old = std::fs::read_to_string(&path).unwrap_or_default();
+                let diff = unified_diff(&old, &content, &path);
+                ToolCall::WriteFile { path, content, diff }
+            }
+            "edit_file" => {
+                let path = expand_path(&need("path")?, &home);
+                let (old, new) = (need("old")?, need("new")?);
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                match text.matches(old.as_str()).count() {
+                    0 => {
+                        return Err(format!(
+                            "the text to replace isn't in {}; read the file and copy it exactly",
+                            path.display()
+                        ));
+                    }
+                    1 => {}
+                    n => {
+                        return Err(format!(
+                            "the text to replace occurs {n} times in {}; include more of its surroundings",
+                            path.display()
+                        ));
+                    }
+                }
+                let diff = unified_diff(&text, &text.replacen(old.as_str(), &new, 1), &path);
+                ToolCall::EditFile { path, old, new, diff }
+            }
+            "load_skill" => ToolCall::LoadSkill {
+                name: need("name")?,
+                section: text_arg(&args, "section").filter(|s| !s.trim().is_empty()),
+            },
+            "search_conversations" => ToolCall::SearchConversations { query: need("query")? },
+            "system_usage" => ToolCall::SystemUsage,
+            "remember" => ToolCall::Remember {
+                text: need("text")?,
+                category: text_arg(&args, "category").filter(|s| !s.trim().is_empty()),
+                tags: string_list_arg(&args, "tags"),
+                pinned: args.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                global: args.get("global").and_then(Value::as_bool),
+                projects: string_list_arg(&args, "projects"),
+                sessions: string_list_arg(&args, "sessions"),
+            },
+            "tag_memory" => ToolCall::TagMemory {
+                id: NoteId::new(need("id")?.trim()),
+                add_projects: string_list_arg(&args, "add_projects"),
+                remove_projects: string_list_arg(&args, "remove_projects"),
+                add_sessions: string_list_arg(&args, "add_sessions"),
+                remove_sessions: string_list_arg(&args, "remove_sessions"),
+                global: args.get("global").and_then(Value::as_bool),
+            },
+            "forget" => ToolCall::Forget { id: NoteId::new(need("id")?.trim()) },
+            "recall_memory" => ToolCall::RecallMemory {
+                query: text_arg(&args, "query").unwrap_or_else(|| "*".into()),
+                category: text_arg(&args, "category").filter(|s| !s.trim().is_empty()),
+                scope: text_arg(&args, "scope").filter(|s| !s.trim().is_empty()),
+                project: text_arg(&args, "project").filter(|s| !s.trim().is_empty()),
+                session: text_arg(&args, "session").filter(|s| !s.trim().is_empty()),
+                limit: number_arg(&args, "limit").map_or(8, |v| (v as u32).clamp(1, 20)),
+            },
+            "update_state" => ToolCall::UpdateState {
+                scope: need("scope")?,
+                key: need("key")?,
+                value: text_arg(&args, "value").unwrap_or_default(),
+            },
+            "memory_query" => {
+                let sql = need("sql")?;
+                if sql.trim().is_empty() {
+                    return Err("memory_query sql is empty".into());
+                }
+                ToolCall::MemoryQuery { sql }
+            }
+            "memory_exec" => {
+                let sql = need("sql")?;
+                if sql.trim().is_empty() {
+                    return Err("memory_exec sql is empty".into());
+                }
+                ToolCall::MemoryExec { sql, purpose: text_arg(&args, "purpose").unwrap_or_default() }
+            }
+            "read_clipboard" => ToolCall::ReadClipboard {
+                offset: number_arg(&args, "offset").map(|v| v.max(0.0) as usize),
+                max_chars: number_arg(&args, "max_chars").map(|v| (v.max(500.0) as usize).min(CLIPBOARD_MAX_CHARS)),
+            },
+            "screenshot" => ToolCall::Screenshot,
+            "look_at_screen" => ToolCall::LookAtScreen {
+                target: text_arg(&args, "target")
+                    .and_then(|s| crate::vision::CaptureTarget::parse(&s))
+                    .unwrap_or(crate::vision::CaptureTarget::FocusedWindow),
+                fresh: args.get("fresh").and_then(Value::as_bool).unwrap_or(false),
+            },
+            "zoom_screen" => {
+                let u = |k: &str| -> Result<u32, String> {
+                    number_arg(&args, k)
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| v.round() as u32)
+                        .ok_or_else(|| format!("zoom_screen needs a non-negative integer {k:?}"))
+                };
+                ToolCall::ZoomScreen { x: u("x")?, y: u("y")?, width: u("width")?.max(16), height: u("height")?.max(16) }
+            }
+            "list_windows" => ToolCall::ListWindows,
+            "ui_elements" => ToolCall::UiElements,
+            "click" => {
+                let at = point("x", "y")?;
+                let button = match text_arg(&args, "button").as_deref().map(str::to_lowercase).as_deref() {
+                    Some("right") => MouseButton::Right,
+                    Some("middle") => MouseButton::Middle,
+                    _ => MouseButton::Left,
+                };
+                if number_arg(&args, "count").is_some_and(|c| c >= 2.0) {
+                    ToolCall::DoubleClick { at }
+                } else {
+                    ToolCall::Click { at, button }
+                }
+            }
+            "double_click" => ToolCall::DoubleClick { at: point("x", "y")? },
+            "drag" => ToolCall::Drag { from: point("x", "y")?, to: point("to_x", "to_y")? },
+            "scroll" => {
+                let lines =
+                    number_arg(&args, "lines").or_else(|| number_arg(&args, "dy")).ok_or("scroll needs \"lines\"")?;
+                ToolCall::Scroll { at: point("x", "y")?, lines: lines.clamp(-50.0, 50.0) }
+            }
+            "type_text" => ToolCall::TypeText { text: need("text")? },
+            "key" => ToolCall::Key { keys: need("keys")? },
+            "open_app" => ToolCall::OpenApp { name: need("name")? },
+            "click_element" => {
+                let (mark, label, at) = mark("mark")?;
+                ToolCall::ClickElement { mark, label, at }
+            }
+            "type_into" => {
+                let (mark, label, at) = mark("mark")?;
+                let control = desktop.mark(mark).expect("mark was resolved above");
+                if !matches!(
+                    control.role.as_str(),
+                    "textinput" | "multilinetextinput" | "searchinput" | "passwordinput"
+                ) {
+                    return Err(format!(
+                        "control [{mark}] {label:?} is a {}, not a text field; choose a text field from the latest ui_elements",
+                        control.role
+                    ));
+                }
+                ToolCall::TypeInto { mark, label, at, text: need("text")? }
+            }
+            "wait" => ToolCall::Wait { seconds: number_arg(&args, "seconds").unwrap_or(1.0).clamp(0.0, 10.0) },
+            "bash" => {
+                if args.get("restart").and_then(Value::as_bool) == Some(true)
+                    && text_arg(&args, "command").is_none_or(|c| c.trim().is_empty())
+                {
+                    ToolCall::RunCommand {
+                        command: "true".into(),
+                        purpose: "Reset bash session".into(),
+                        timeout_seconds: DEFAULT_TIMEOUT,
+                    }
+                } else {
+                    let command = need("command")?;
+                    if command.trim().is_empty() {
+                        return Err("the bash command is empty".into());
+                    }
+                    ToolCall::RunCommand {
+                        command,
+                        purpose: "Run bash command".into(),
+                        timeout_seconds: timeout,
+                    }
+                }
+            }
+            "__openai_local_shell" | "__openai_shell" => {
+                let command = if let Some(cmd) = text_arg(&args, "command").filter(|c| !c.trim().is_empty()) {
+                    cmd
+                } else if let Some(arr) = args.get("commands").and_then(Value::as_array) {
+                    let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                    if parts.is_empty() {
+                        return Err("shell call had no commands".into());
+                    }
+                    parts.join(" && ")
+                } else {
+                    return Err("shell call needs command or commands".into());
+                };
+                let t = number_arg(&args, "timeout_ms")
+                    .map(|ms| ((ms / 1000.0).ceil() as u32).clamp(1, MAX_TIMEOUT))
+                    .unwrap_or(timeout);
+                ToolCall::RunCommand { command, purpose: "Run shell command".into(), timeout_seconds: t }
+            }
+            "__openai_apply_patch" => {
+                let operation = need("type").or_else(|_| need("operation"))?;
+                let base = desktop.options().working_dir.as_deref().unwrap_or(&home);
+                let path = expand_path(&need("path")?, base);
+                let diff = text_arg(&args, "diff").unwrap_or_default();
+                ToolCall::ApplyPatch { operation, path, diff }
+            }
+            "str_replace_based_edit_tool" => {
+                let command = need("command")?;
+                let base = desktop.options().working_dir.as_deref().unwrap_or(&home);
+                let path = expand_path(&need("path")?, base);
+                let diff = match command.as_str() {
+                    "create" => {
+                        let old = std::fs::read_to_string(&path).unwrap_or_default();
+                        let content = args.get("file_text").and_then(Value::as_str).unwrap_or("");
+                        unified_diff(&old, content, &path)
+                    }
+                    "str_replace" => {
+                        let old_str = args.get("old_str").and_then(Value::as_str).unwrap_or("");
+                        let new_str = args.get("new_str").and_then(Value::as_str).unwrap_or("");
+                        std::fs::read_to_string(&path)
+                            .ok()
+                            .filter(|t| !old_str.is_empty() && t.matches(old_str).count() == 1)
+                            .map(|t| unified_diff(&t, &t.replacen(old_str, new_str, 1), &path))
+                            .unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                ToolCall::TextEditor { command, path, params: Value::Object(args.clone()), diff }
+            }
+            "memory" => {
+                let command = need("command")?;
+                let path = text_arg(&args, "path").unwrap_or_else(|| "/memories".into());
+                ToolCall::AnthropicMemory { command, path, params: Value::Object(args.clone()) }
+            }
+            "computer" | "__openai_computer" => {
+                let provider = if name == "computer" { "anthropic" } else { "openai" }.to_owned();
+                let action = text_arg(&args, "action")
+                    .or_else(|| text_arg(&args, "type"))
+                    .unwrap_or_else(|| "screenshot".into());
+                ToolCall::ComputerAction { provider, action, params: Value::Object(args.clone()) }
+            }
+            "__openai_mcp_approval" => ToolCall::McpApproval {
+                server_label: text_arg(&args, "server_label").unwrap_or_else(|| "mcp".into()),
+                tool_name: text_arg(&args, "name").unwrap_or_else(|| "tool".into()),
+                arguments: text_arg(&args, "arguments").unwrap_or_default(),
+            },
+            other => return Err(format!("{other} isn't a tool Tasuke knows")),
+        })
+    })();
+    call.unwrap_or_else(|e| invalid(name, arguments, e))
+}
+
+/// What a call needs before it runs. `desktop_asked` says whether this turn
+/// already had the person's yes for using the mouse and keyboard.
+pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> Approval {
+    let home = home_dir();
+    let g = &o.tools.generic;
+    let act_off = || Approval::Refused { reason: "Act is off, so Tasuke only looks and explains.".into() };
+    let tool_off = |label: &str| Approval::Refused { reason: format!("{label} is disabled in Tasuke Tools settings.") };
+    match call {
+        ToolCall::RunCommand { command, .. } => {
+            let allow_native = match o.provider {
+                Some(tasuke_models::CloudProvider::OpenAi) => o.tools.openai.local_shell,
+                Some(tasuke_models::CloudProvider::Anthropic) => o.tools.anthropic.bash,
+                None => false,
+            };
+            if !g.run_command && !allow_native {
+                return tool_off("Run commands");
+            }
+            match policy::classify_command(command, &home) {
+                Approval::Ask { .. } if !o.act => act_off(),
+                Approval::Ask { .. } if o.auto_approve_commands => Approval::None,
+                a => a,
+            }
+        }
+        ToolCall::RunAsRoot { command, .. } => {
+            if !g.run_as_root {
+                return tool_off("Run as root");
+            }
+            if !o.act {
+                return act_off();
+            }
+            match policy::refused(command, &home) {
+                Some(reason) => Approval::Refused { reason },
+                None => {
+                    Approval::AskRoot { reason: "It runs as administrator, with full control of the system.".into() }
+                }
+            }
+        }
+        ToolCall::ReadFile { path, .. } => {
+            if !g.read_file {
+                return tool_off("Read files");
+            }
+            policy::classify_read(path, &home)
+        }
+        ToolCall::WriteFile { path, .. } => {
+            if !g.write_file {
+                tool_off("Write files")
+            } else if !o.act {
+                act_off()
+            } else if path.exists() {
+                Approval::Ask { reason: "It changes a file.".into() }
+            } else {
+                Approval::Ask { reason: "It creates a file.".into() }
+            }
+        }
+        ToolCall::EditFile { path, .. } => {
+            if !g.edit_file {
+                tool_off("Edit files")
+            } else if !o.act {
+                act_off()
+            } else if path.exists() {
+                Approval::Ask { reason: "It changes a file.".into() }
+            } else {
+                Approval::Ask { reason: "It creates a file.".into() }
+            }
+        }
+        ToolCall::ApplyPatch { operation, path, .. } => {
+            if !o.act {
+                act_off()
+            } else if operation == "delete_file" {
+                Approval::Ask { reason: format!("It deletes {}.", path.display()) }
+            } else if path.exists() {
+                Approval::Ask { reason: format!("It patches {}.", path.display()) }
+            } else {
+                Approval::Ask { reason: format!("It creates {}.", path.display()) }
+            }
+        }
+        ToolCall::TextEditor { command, path, .. } => {
+            if command == "view" {
+                policy::classify_read(path, &home)
+            } else if !o.act {
+                act_off()
+            } else if path.exists() {
+                Approval::Ask { reason: format!("It edits {}.", path.display()) }
+            } else {
+                Approval::Ask { reason: format!("It creates {}.", path.display()) }
+            }
+        }
+        ToolCall::AnthropicMemory { .. } => Approval::None,
+        ToolCall::McpApproval { server_label, tool_name, .. } => Approval::Ask {
+            reason: format!("Remote MCP server {server_label:?} wants to run {tool_name:?}."),
+        },
+        ToolCall::SystemUsage => {
+            if g.system_usage { Approval::None } else { tool_off("System usage") }
+        }
+        ToolCall::LoadSkill { .. } => {
+            if g.load_skill { Approval::None } else { tool_off("Sekka skills") }
+        }
+        ToolCall::SearchConversations { .. } => {
+            if g.search_conversations { Approval::None } else { tool_off("Search conversations") }
+        }
+        ToolCall::Remember { .. }
+        | ToolCall::TagMemory { .. }
+        | ToolCall::Forget { .. }
+        | ToolCall::RecallMemory { .. }
+        | ToolCall::UpdateState { .. } => {
+            if g.memory_notes { Approval::None } else { tool_off("Memory notes") }
+        }
+        ToolCall::LookAtScreen { .. } | ToolCall::ZoomScreen { .. } => {
+            if !g.screen_vision {
+                tool_off("Screen sight")
+            } else if !o.screen_vision || !o.vision {
+                Approval::Refused { reason: "Screen sight is off.".into() }
+            } else {
+                Approval::None
+            }
+        }
+        c if c.is_desktop_action() => {
+            let allow_native = match o.provider {
+                Some(tasuke_models::CloudProvider::OpenAi) => o.tools.openai.computer_use,
+                Some(tasuke_models::CloudProvider::Anthropic) => o.tools.anthropic.computer,
+                None => false,
+            };
+            if !g.desktop_control && !allow_native {
+                tool_off("Desktop control")
+            } else if !o.desktop_control {
+                Approval::Refused { reason: "Desktop control is off.".into() }
+            } else if !o.act {
+                act_off()
+            } else if desktop_asked {
+                Approval::None
+            } else {
+                Approval::Ask { reason: "Tasuke will use your mouse and keyboard for this request.".into() }
+            }
+        }
+        ToolCall::ReadClipboard { .. } => {
+            if !g.clipboard {
+                tool_off("Read clipboard")
+            } else if o.clipboard {
+                Approval::None
+            } else {
+                Approval::Refused { reason: "Clipboard access is off.".into() }
+            }
+        }
+        ToolCall::MemoryQuery { .. } => {
+            if g.memory_sql { Approval::None } else { tool_off("Memory SQLite") }
+        }
+        ToolCall::MemoryExec { sql, .. } => {
+            if !g.memory_sql {
+                return tool_off("Memory SQLite");
+            }
+            match Memory::load(&o.data_dir) {
+                Ok(mem) => match mem.classify_sql(sql) {
+                    crate::memory::SqlClass::Forbidden { reason } => Approval::Refused { reason },
+                    crate::memory::SqlClass::Destructive { reasons } => Approval::Ask {
+                        reason: format!(
+                            "Destructive change to Tasuke's memory database: {}. A safety snapshot is saved automatically first.",
+                            reasons.join("; ")
+                        ),
+                    },
+                    crate::memory::SqlClass::Empty
+                    | crate::memory::SqlClass::ReadOnly
+                    | crate::memory::SqlClass::Write { .. } => Approval::None,
+                },
+                Err(e) => Approval::Refused { reason: format!("couldn't open memory database: {e}") },
+            }
+        }
+        _ => Approval::None,
+    }
+}
+
+/// A call's result: what the person sees, what the model is told, and a
+/// screenshot to show it.
+pub(crate) struct Outcome {
+    pub output: ToolOutput,
+    pub for_model: String,
+    pub image: Option<PathBuf>,
+    pub memory_changed: bool,
+}
+
+impl Outcome {
+    fn text(output: ToolOutput) -> Outcome {
+        let for_model = match output.status {
+            ToolStatus::Failed => format!("Error: {}", output.text),
+            // Said outright, or a model may report a fix that never ran.
+            ToolStatus::Refused => format!("Not run: Tasuke refused it. {}", output.text),
+            _ => output.text.clone(),
+        };
+        Outcome { output, for_model, image: None, memory_changed: false }
+    }
+}
+
+const COMMAND_ENV: &[(&str, &str)] = &[
+    ("PAGER", "cat"),
+    ("SYSTEMD_PAGER", ""),
+    ("GIT_PAGER", "cat"),
+    ("SYSTEMD_COLORS", "0"),
+    ("NO_COLOR", "1"),
+    ("TERM", "dumb"),
+];
+
+fn run_output(run: &exec::Run, timeout: Duration) -> ToolOutput {
+    let status = if run.timed_out {
+        ToolStatus::TimedOut
+    } else if run.cancelled {
+        ToolStatus::Cancelled
+    } else {
+        ToolStatus::Done
+    };
+    ToolOutput {
+        status,
+        text: exec::describe(run, timeout),
+        exit_code: run.exit_code,
+        image: None,
+        truncated: run.truncated,
+    }
+}
+
+/// Run an allowed call. `approved_destructive` is true when an approval card
+/// (`Approval::Ask` / `AskRoot`) was explicitly approved by the person.
+pub(crate) fn execute(
+    call: &ToolCall,
+    o: &Options,
+    desktop: &mut Desktop<'_>,
+    cancel: &AtomicBool,
+    approved_destructive: bool,
+) -> Outcome {
+    match call {
+        ToolCall::RunCommand { command, timeout_seconds, .. } => {
+            let mut argv = o.user_command_prefix.clone();
+            // No profile, no rc file, no inherited functions: the policy judged
+            // the command as written, so nothing may redefine its programs.
+            argv.extend(["bash".into(), "--noprofile".into(), "--norc".into(), "-c".into(), command.clone()]);
+            let timeout = Duration::from_secs(u64::from(*timeout_seconds));
+            let default_cwd = home_dir();
+            let cwd = o.working_dir.as_deref().filter(|p| p.is_dir()).unwrap_or(&default_cwd);
+            match exec::run(&argv, Some(cwd), COMMAND_ENV, None, timeout, cancel) {
+                Ok(run) => Outcome::text(run_output(&run, timeout)),
+                Err(e) => Outcome::text(ToolOutput::failed(format!("couldn't start bash: {e}"))),
+            }
+        }
+        ToolCall::RunAsRoot { command, purpose, timeout_seconds } => {
+            Outcome::text(run_as_root(command, purpose, *timeout_seconds))
+        }
+        ToolCall::ReadFile { path, offset, limit } => Outcome::text(read_file(path, *offset, *limit)),
+        ToolCall::WriteFile { path, content, .. } => Outcome::text(match write_file(path, content) {
+            Ok(()) => ToolOutput::done(format!("Wrote {} ({} bytes).", path.display(), content.len())),
+            Err(e) => ToolOutput::failed(e),
+        }),
+        ToolCall::EditFile { path, old, new, .. } => Outcome::text(match std::fs::read_to_string(path) {
+            Ok(text) if text.matches(old.as_str()).count() == 1 => {
+                match write_file(path, &text.replacen(old.as_str(), new, 1)) {
+                    Ok(()) => ToolOutput::done(format!("Edited {}.", path.display())),
+                    Err(e) => ToolOutput::failed(e),
+                }
+            }
+            Ok(_) => ToolOutput::failed(format!("{} changed since; read it again", path.display())),
+            Err(e) => ToolOutput::failed(format!("{}: {e}", path.display())),
+        }),
+        ToolCall::SystemUsage => Outcome::text(ToolOutput::done(crate::usage::report())),
+        ToolCall::SearchConversations { query } => {
+            Outcome::text(ToolOutput::done(crate::session::search(&o.data_dir, query, o.session.as_ref(), 1500)))
+        }
+        ToolCall::LoadSkill { name, section } => Outcome::text(match o.skills.load_section(name, section.as_deref()) {
+            Ok(body) => ToolOutput::done(body),
+            Err(e) => ToolOutput::failed(e),
+        }),
+        ToolCall::Remember { text, category, tags, pinned, global, projects, sessions } => {
+            let cat = category.as_deref().unwrap_or("general");
+            let resolved_projects = resolve_project_refs(projects, o.project.as_deref());
+            let resolved_sessions = resolve_session_refs(sessions, o.session.as_ref().map(|s| s.as_str()));
+            let r = Memory::load(&o.data_dir)
+                .and_then(|mut m| m.add_scoped(text, cat, tags, *pinned, *global, &resolved_projects, &resolved_sessions));
+            match r {
+                Ok(id) => {
+                    let is_global = global.unwrap_or(resolved_projects.is_empty() && resolved_sessions.is_empty());
+                    let mut meta = Vec::new();
+                    if is_global {
+                        meta.push("global".to_owned());
+                    }
+                    for p in &resolved_projects {
+                        meta.push(format!("@{p}"));
+                    }
+                    if !resolved_sessions.is_empty() {
+                        meta.push(format!("{} session(s)", resolved_sessions.len()));
+                    }
+                    let suffix = if meta.is_empty() { String::new() } else { format!(" ({})", meta.join(", ")) };
+                    Outcome {
+                        memory_changed: true,
+                        ..Outcome::text(ToolOutput::done(format!("Remembered as {id}{suffix}.")))
+                    }
+                }
+                Err(e) => Outcome::text(ToolOutput::failed(e.to_string())),
+            }
+        }
+        ToolCall::TagMemory { id, add_projects, remove_projects, add_sessions, remove_sessions, global } => {
+            let add_p = resolve_project_refs(add_projects, o.project.as_deref());
+            let rem_p = resolve_project_refs(remove_projects, o.project.as_deref());
+            let add_s = resolve_session_refs(add_sessions, o.session.as_ref().map(|s| s.as_str()));
+            let rem_s = resolve_session_refs(remove_sessions, o.session.as_ref().map(|s| s.as_str()));
+            match Memory::load(&o.data_dir).and_then(|mut m| m.tag_note(id, &add_p, &rem_p, &add_s, &rem_s, *global)) {
+                Ok(note) => Outcome {
+                    memory_changed: true,
+                    ..Outcome::text(ToolOutput::done(format!("Updated {}", format_recalled_note(&note))))
+                },
+                Err(e) => Outcome::text(ToolOutput::failed(e.to_string())),
+            }
+        }
+        ToolCall::Forget { id } => match Memory::load(&o.data_dir).and_then(|mut m| m.remove(id)) {
+            Ok(true) => Outcome { memory_changed: true, ..Outcome::text(ToolOutput::done(format!("Forgot {id}."))) },
+            Ok(false) => Outcome::text(ToolOutput::failed(format!("there is no note {id}"))),
+            Err(e) => Outcome::text(ToolOutput::failed(e.to_string())),
+        },
+        ToolCall::RecallMemory { query, category, scope, project, session, limit } => {
+            let mem_scope = scope.as_deref().and_then(crate::memory::MemoryScope::parse).unwrap_or_default();
+            let resolved_proj = match project.as_deref() {
+                Some(p) if p.eq_ignore_ascii_case("current") => o.project.clone(),
+                Some(p) => Some(p.to_owned()),
+                None if matches!(mem_scope, crate::memory::MemoryScope::Project | crate::memory::MemoryScope::Relevant) => {
+                    o.project.clone()
+                }
+                None => None,
+            };
+            let resolved_sess = match session.as_deref() {
+                Some(s) if s.eq_ignore_ascii_case("current") => o.session.as_ref().map(|id| id.as_str().to_owned()),
+                Some(s) => Some(s.to_owned()),
+                None if matches!(mem_scope, crate::memory::MemoryScope::Session | crate::memory::MemoryScope::Relevant) => {
+                    o.session.as_ref().map(|id| id.as_str().to_owned())
+                }
+                None => None,
+            };
+            match Memory::load(&o.data_dir).and_then(|mut m| {
+                m.search_with(
+                    query,
+                    category.as_deref(),
+                    mem_scope,
+                    resolved_proj.as_deref(),
+                    resolved_sess.as_deref(),
+                    *limit as usize,
+                )
+            }) {
+                Ok(notes) if notes.is_empty() => Outcome::text(ToolOutput::done(format!(
+                    "No stored notes matched \"{query}\" (scope: {}).",
+                    mem_scope.as_str()
+                ))),
+                Ok(notes) => {
+                    let body = notes.iter().map(format_recalled_note).collect::<Vec<_>>().join("\n");
+                    Outcome::text(ToolOutput::done(body))
+                }
+                Err(e) => Outcome::text(ToolOutput::failed(e.to_string())),
+            }
+        }
+        ToolCall::UpdateState { scope, key, value } => {
+            match Memory::load(&o.data_dir).and_then(|mut m| m.set_state(scope, key, value)) {
+                Ok(changed) => {
+                    let msg = if value.trim().is_empty() {
+                        if changed { format!("Cleared state {scope}:{key}.") } else { format!("State {scope}:{key} was not set.") }
+                    } else {
+                        format!("Saved state {scope}:{key}.")
+                    };
+                    Outcome { memory_changed: changed, ..Outcome::text(ToolOutput::done(msg)) }
+                }
+                Err(e) => Outcome::text(ToolOutput::failed(e.to_string())),
+            }
+        }
+        ToolCall::MemoryQuery { sql } => match Memory::load(&o.data_dir) {
+            Ok(mem) => match mem.query_sql(sql, cancel) {
+                Ok(res) => Outcome::text(ToolOutput::done(res.format_for_model())),
+                Err(e) => Outcome::text(ToolOutput::failed(e)),
+            },
+            Err(e) => Outcome::text(ToolOutput::failed(e.to_string())),
+        },
+        ToolCall::MemoryExec { sql, .. } => match Memory::load(&o.data_dir) {
+            Ok(mut mem) => match mem.exec_sql(sql, approved_destructive, cancel) {
+                Ok(res) => Outcome {
+                    memory_changed: true,
+                    ..Outcome::text(ToolOutput::done(res.summary))
+                },
+                Err(e) => Outcome::text(ToolOutput::failed(e)),
+            },
+            Err(e) => Outcome::text(ToolOutput::failed(e.to_string())),
+        },
+        ToolCall::ReadClipboard { offset, max_chars } => {
+            Outcome::text(read_clipboard(o, *offset, *max_chars, cancel))
+        }
+        ToolCall::Screenshot | ToolCall::UiElements | ToolCall::ListWindows => {
+            let obs = desktop.observe();
+            let mut output = ToolOutput::done(obs.text.clone());
+            output.image = obs.image.clone();
+            Outcome { output, for_model: obs.text, image: obs.image, memory_changed: false }
+        }
+        ToolCall::LookAtScreen { target, fresh } => match desktop.look_at_screen(*target, *fresh, o.vision_max_width) {
+            Ok((obs, _)) => {
+                let mut output = ToolOutput::done(obs.text.clone());
+                output.image = obs.image.clone();
+                Outcome { output, for_model: obs.text, image: obs.image, memory_changed: false }
+            }
+            Err(e) => Outcome::text(ToolOutput::failed(e)),
+        },
+        ToolCall::ZoomScreen { x, y, width, height } => {
+            let rect = crate::vision::CropRect { x: *x, y: *y, width: *width, height: *height };
+            match desktop.zoom_screen(rect) {
+                Ok(obs) => {
+                    let mut output = ToolOutput::done(obs.text.clone());
+                    output.image = obs.image.clone();
+                    Outcome { output, for_model: obs.text, image: obs.image, memory_changed: false }
+                }
+                Err(e) => Outcome::text(ToolOutput::failed(e)),
+            }
+        }
+        ToolCall::Wait { seconds } => {
+            let until = std::time::Instant::now() + Duration::from_secs_f64(*seconds);
+            while std::time::Instant::now() < until && !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            after_action(desktop, Ok("Waited.".into()))
+        }
+        ToolCall::ApplyPatch { operation, path, diff } => {
+            Outcome::text(crate::provider_tools::exec_apply_patch(operation, path, diff))
+        }
+        ToolCall::TextEditor { command, path, params, .. } => {
+            Outcome::text(crate::provider_tools::exec_text_editor(command, path, params))
+        }
+        ToolCall::AnthropicMemory { command, path, params } => {
+            Outcome::text(crate::provider_tools::exec_anthropic_memory(&o.data_dir, command, path, params))
+        }
+        ToolCall::ComputerAction { provider, action, params } => {
+            let (output, image) = crate::provider_tools::exec_computer_action(provider, action, params, desktop, cancel);
+            let for_model = output.text.clone();
+            Outcome { output, for_model, image, memory_changed: false }
+        }
+        ToolCall::McpApproval { server_label, tool_name, .. } => {
+            Outcome::text(ToolOutput::done(format!("Approved MCP tool {server_label}/{tool_name}.")))
+        }
+        ToolCall::Invalid { error, .. } => Outcome::text(ToolOutput::failed(error.clone())),
+        action => {
+            let done = match action {
+                ToolCall::Click { at, button } => {
+                    desktop.click(*at, *button, 1).map(|()| format!("Clicked at ({:.0}, {:.0}).", at.x, at.y))
+                }
+                ToolCall::DoubleClick { at } => desktop
+                    .click(*at, MouseButton::Left, 2)
+                    .map(|()| format!("Double-clicked at ({:.0}, {:.0}).", at.x, at.y)),
+                ToolCall::Drag { from, to } => desktop.drag(*from, *to).map(|()| "Dragged.".to_owned()),
+                ToolCall::Scroll { at, lines } => desktop.scroll(*at, *lines).map(|()| format!("Scrolled {lines:+}.")),
+                ToolCall::TypeText { text } => {
+                    desktop.type_text(text).map(|()| format!("Typed {} characters.", text.chars().count()))
+                }
+                ToolCall::Key { keys } => desktop.key(keys).map(|k| format!("Pressed {k}.")),
+                ToolCall::OpenApp { name } => desktop.open_app(name).map(|n| {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    format!("Opened {n}.")
+                }),
+                ToolCall::ClickElement { mark, label, at } => {
+                    desktop.click(*at, MouseButton::Left, 1).map(|()| format!("Clicked [{mark}] \"{label}\"."))
+                }
+                ToolCall::TypeInto { mark, label, at, text } => desktop
+                    .click(*at, MouseButton::Left, 1)
+                    .and_then(|()| {
+                        std::thread::sleep(Duration::from_millis(150));
+                        desktop.type_text(text)
+                    })
+                    .map(|()| format!("Typed into [{mark}] \"{label}\".")),
+                _ => Err("not a desktop action".into()),
+            };
+            after_action(desktop, done)
+        }
+    }
+}
+
+/// After an action: what it did, then a fresh look at the screen.
+fn after_action(desktop: &mut Desktop<'_>, done: Result<String, String>) -> Outcome {
+    match done {
+        Err(e) => Outcome::text(ToolOutput::failed(e)),
+        Ok(done) => {
+            std::thread::sleep(Duration::from_millis(600));
+            let obs = desktop.observe();
+            let text = format!("{done}\n\n{}", obs.text);
+            let mut output = ToolOutput::done(done);
+            output.image = obs.image.clone();
+            Outcome { output, for_model: text, image: obs.image, memory_changed: false }
+        }
+    }
+}
+
+const CLIPBOARD_DEFAULT_CHARS: usize = 32_000;
+const CLIPBOARD_MAX_CHARS: usize = 128_000;
+const CLIPBOARD_RAW_CAP_BYTES: usize = 2 * 1024 * 1024;
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct CmdRaw {
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
+    truncated: bool,
+    timed_out: bool,
+    cancelled: bool,
+}
+
+fn run_clipboard_cmd(
+    prefix: &[String],
+    program: &str,
+    args: &[&str],
+    cancel: &AtomicBool,
+) -> Result<CmdRaw, std::io::Error> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let mut argv: Vec<String> = prefix.to_vec();
+    argv.push(program.to_owned());
+    argv.extend(args.iter().map(|s| (*s).to_owned()));
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut truncated = false;
+        if let Some(ref mut r) = stdout_pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let room = CLIPBOARD_RAW_CAP_BYTES.saturating_sub(buf.len());
+                if room > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                if n > room {
+                    truncated = true;
+                }
+            }
+        }
+        (buf, truncated)
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.take(16 * 1024).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let started = Instant::now();
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let exit_code = loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        if started.elapsed() >= CLIPBOARD_TIMEOUT {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        match child.try_wait()? {
+            Some(status) => break status.code(),
+            None => std::thread::sleep(Duration::from_millis(15)),
+        }
+    };
+
+    let (stdout, truncated) = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(CmdRaw { exit_code, stdout, stderr, truncated, timed_out, cancelled })
+}
+
+/// Choose the best UTF-8/text MIME type from `wl-paste --list-types`.
+fn select_clipboard_text_mime(types: &[String]) -> Option<String> {
+    let preferred = [
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "utf8_string",
+        "application/json",
+    ];
+    for want in preferred {
+        if let Some(found) = types.iter().find(|t| t.trim().eq_ignore_ascii_case(want)) {
+            return Some(found.trim().to_owned());
+        }
+    }
+    if let Some(found) = types.iter().find(|t| t.trim().to_ascii_lowercase().starts_with("text/")) {
+        return Some(found.trim().to_owned());
+    }
+    types.iter().find(|t| t.trim().eq_ignore_ascii_case("string")).map(|t| t.trim().to_owned())
+}
+
+/// Paginate clipboard text losslessly on UTF-8 character boundaries.
+fn paginate_clipboard_text(text: &str, offset: Option<usize>, max_chars: Option<usize>, raw_truncated: bool) -> ToolOutput {
+    let total_chars = text.chars().count();
+    if total_chars == 0 {
+        return ToolOutput::done("The clipboard is empty.");
+    }
+    let start = offset.unwrap_or(0);
+    let limit = max_chars.unwrap_or(CLIPBOARD_DEFAULT_CHARS).clamp(500, CLIPBOARD_MAX_CHARS);
+    if start >= total_chars {
+        return ToolOutput::done(format!(
+            "Offset {start} is past the end of the clipboard ({total_chars} characters total)."
+        ));
+    }
+    let slice: String = text.chars().skip(start).take(limit).collect();
+    let end = start + slice.chars().count();
+    let more = end < total_chars || raw_truncated;
+    if start == 0 && !more {
+        ToolOutput::done(slice)
+    } else {
+        let mut note = format!("\n\n(clipboard chars {start}..{end} of {total_chars}");
+        if raw_truncated {
+            note.push_str("+; raw read capped at 2 MiB");
+        }
+        if end < total_chars {
+            note.push_str(&format!("; call read_clipboard(offset={end}) for more"));
+        }
+        note.push(')');
+        ToolOutput {
+            status: ToolStatus::Done,
+            text: format!("{slice}{note}"),
+            exit_code: Some(0),
+            image: None,
+            truncated: more,
+        }
+    }
+}
+
+fn read_clipboard(o: &Options, offset: Option<usize>, max_chars: Option<usize>, cancel: &AtomicBool) -> ToolOutput {
+    if !o.clipboard {
+        return ToolOutput::with_status(ToolStatus::Refused, "Clipboard access is off.");
+    }
+
+    // 1. Wayland (`wl-paste`), the native Sekka/Aizome path.
+    match run_clipboard_cmd(&o.user_command_prefix, "wl-paste", &["--list-types"], cancel) {
+        Ok(list) if list.cancelled => return ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"),
+        Ok(list) if list.timed_out => return ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out"),
+        Ok(list) => {
+            let stderr_low = list.stderr.to_ascii_lowercase();
+            if list.exit_code == Some(0) {
+                let types: Vec<String> = String::from_utf8_lossy(&list.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if types.is_empty() {
+                    return ToolOutput::done("The clipboard is empty.");
+                }
+                let Some(mime) = select_clipboard_text_mime(&types) else {
+                    let preview: Vec<&str> = types.iter().take(6).map(String::as_str).collect();
+                    return ToolOutput::done(format!(
+                        "The clipboard currently holds non-text data ({}), not text.",
+                        preview.join(", ")
+                    ));
+                };
+                match run_clipboard_cmd(
+                    &o.user_command_prefix,
+                    "wl-paste",
+                    &["--no-newline", "--type", &mime],
+                    cancel,
+                ) {
+                    Ok(res) if res.cancelled => return ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"),
+                    Ok(res) if res.timed_out => {
+                        return ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out");
+                    }
+                    Ok(res) if res.exit_code == Some(0) => {
+                        let text = String::from_utf8_lossy(&res.stdout);
+                        return paginate_clipboard_text(&text, offset, max_chars, res.truncated);
+                    }
+                    Ok(res) => {
+                        let msg = res.stderr.trim();
+                        if msg.to_ascii_lowercase().contains("nothing is copied")
+                            || msg.to_ascii_lowercase().contains("no selection")
+                        {
+                            return ToolOutput::done("The clipboard is empty.");
+                        }
+                        return ToolOutput::failed(if msg.is_empty() {
+                            "wl-paste failed to read clipboard".into()
+                        } else {
+                            format!("wl-paste failed: {msg}")
+                        });
+                    }
+                    Err(e) => return ToolOutput::failed(format!("couldn't run wl-paste: {e}")),
+                }
+            } else if stderr_low.contains("nothing is copied") || stderr_low.contains("no selection") {
+                return ToolOutput::done("The clipboard is empty.");
+            } else if !stderr_low.contains("wayland") && !stderr_low.contains("display") {
+                return ToolOutput::failed(format!("wl-paste failed: {}", list.stderr.trim()));
+            }
+            // Otherwise fall through to X11 fallback if Wayland display wasn't reachable.
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return ToolOutput::failed(format!("couldn't run wl-paste: {e}")),
+    }
+
+    // 2. X11 fallback (`xclip` / `xsel`) for non-Wayland environments.
+    for (prog, args) in [("xclip", &["-o", "-selection", "clipboard"][..]), ("xsel", &["-ob"][..])] {
+        match run_clipboard_cmd(&o.user_command_prefix, prog, args, cancel) {
+            Ok(res) if res.cancelled => return ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"),
+            Ok(res) if res.timed_out => return ToolOutput::with_status(ToolStatus::TimedOut, format!("{prog} timed out")),
+            Ok(res) if res.exit_code == Some(0) => {
+                let text = String::from_utf8_lossy(&res.stdout);
+                return paginate_clipboard_text(&text, offset, max_chars, res.truncated);
+            }
+            Ok(_) | Err(_) => continue,
+        }
+    }
+
+    ToolOutput::failed("couldn't read the clipboard: wl-paste (Wayland) is unavailable or not connected to a display")
+}
+
+/// Through tasuke-helper: pkexec asks for the password, or directly when
+/// Tasuke itself runs as root (the evaluation VM). It can't be cancelled
+/// part-way: the person can't signal a root process.
+fn run_as_root(command: &str, purpose: &str, timeout_seconds: u32) -> ToolOutput {
+    use crate::root::{RootError, RootRequest};
+    let request = RootRequest { command: command.to_owned(), purpose: purpose.to_owned(), timeout_seconds };
+    match crate::root::run_as_root(&request) {
+        Ok(r) if r.refused.is_some() => ToolOutput::with_status(ToolStatus::Refused, r.refused.unwrap_or_default()),
+        Ok(r) => {
+            let run = exec::Run {
+                exit_code: r.exit_code,
+                output: r.output,
+                truncated: r.truncated,
+                timed_out: r.timed_out,
+                cancelled: false,
+            };
+            run_output(&run, Duration::from_secs(u64::from(timeout_seconds)))
+        }
+        Err(RootError::Dismissed) => {
+            ToolOutput::with_status(ToolStatus::Denied, "The person closed the password dialog; nothing ran.")
+        }
+        Err(RootError::NotAuthorized) => ToolOutput::with_status(
+            ToolStatus::Denied,
+            "The administrator password wasn't given or wasn't accepted; nothing ran.",
+        ),
+        Err(e) => ToolOutput::failed(e.to_string()),
+    }
+}
+
+fn read_file(path: &Path, offset: Option<u64>, limit: Option<u64>) -> ToolOutput {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return ToolOutput::failed(format!("{}: {e}", path.display())),
+    };
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return ToolOutput::done(format!("{} is a binary file ({} bytes).", path.display(), bytes.len()));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let total = text.lines().count() as u64;
+    let start = offset.unwrap_or(1).max(1);
+    let n = limit.unwrap_or(READ_LINES).min(READ_LINES);
+    let mut out = String::new();
+    let mut shown = 0;
+    for line in text.lines().skip((start - 1) as usize).take(n as usize) {
+        if out.len() + line.len() > exec::OUTPUT_CAP {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        shown += 1;
+    }
+    let end = start + shown - 1;
+    let header = if total == 0 {
+        format!("{} is empty.", path.display())
+    } else if shown == 0 {
+        format!("{} has {total} lines; none from line {start}.", path.display())
+    } else if start == 1 && end >= total {
+        format!("{} ({total} lines):", path.display())
+    } else {
+        format!("{} (lines {start}–{end} of {total}):", path.display())
+    };
+    let mut o = ToolOutput::done(format!("{header}\n{out}"));
+    o.truncated = end < total;
+    o
+}
+
+/// Write atomically, keeping an existing file's owner and mode; a new file
+/// written as root belongs to its folder's owner (the eval's root writing
+/// into a person's home).
+fn write_file(path: &Path, content: &str) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = path.parent().ok_or("no folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let existing = std::fs::metadata(path).ok();
+    let owner = existing
+        .as_ref()
+        .map(|m| (m.uid(), m.gid()))
+        .or_else(|| std::fs::metadata(dir).ok().map(|m| (m.uid(), m.gid())));
+    let tmp =
+        dir.join(format!(".{}.tasuke-{}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    std::fs::write(&tmp, content).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let Some(m) = &existing {
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m.mode() & 0o7777));
+    }
+    // SAFETY: geteuid can't fail.
+    if unsafe { libc::geteuid() } == 0
+        && let Some((uid, gid)) = owner
+    {
+        let _ = std::os::unix::fs::chown(&tmp, Some(uid), Some(gid));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+fn unified_diff(old: &str, new: &str, path: &Path) -> String {
+    let name = path.display().to_string();
+    similar::TextDiff::from_lines(old, new).unified_diff().context_radius(3).header(&name, &name).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> Options {
+        let mut o = Options::new("http://x/v1", "m");
+        o.skills = crate::skills::Skills::default();
+        o
+    }
+
+    #[test]
+    fn modes_decide_what_is_offered() {
+        let mut o = opts();
+        let n = names(&schemas(&o, (1440, 900)));
+        assert!(n.contains(&"run_as_root".to_owned()) && n.contains(&"write_file".to_owned()));
+        assert!(!n.contains(&"click".to_owned()));
+        o.act = false;
+        let n = names(&schemas(&o, (1440, 900)));
+        assert!(!n.contains(&"run_as_root".to_owned()) && !n.contains(&"edit_file".to_owned()));
+        assert!(n.contains(&"run_command".to_owned()));
+        o.act = true;
+        o.desktop_control = true;
+        o.set_of_marks = true;
+        let n = names(&schemas(&o, (1440, 900)));
+        assert!(n.contains(&"click_element".to_owned()) && n.contains(&"ui_elements".to_owned()));
+        assert!(!n.contains(&"screenshot".to_owned()), "no images for a model without vision");
+    }
+
+    #[test]
+    fn arguments_are_checked() {
+        let o = opts();
+        let cancel = AtomicBool::new(false);
+        let d = Desktop::new(&o, &cancel, std::env::temp_dir());
+        let offered = names(&schemas(&o, (1440, 900)));
+        let c = parse("run_command", r#"{"command":"ls","purpose":"look","timeout":9999}"#, &offered, &d);
+        assert_eq!(c, ToolCall::RunCommand { command: "ls".into(), purpose: "look".into(), timeout_seconds: 300 });
+        let c = parse("run_command", r#""{\"command\":\"ls\"}""#, &offered, &d);
+        assert!(matches!(c, ToolCall::RunCommand { .. }), "double-encoded arguments: {c:?}");
+        assert!(matches!(parse("run_command", "{}", &offered, &d), ToolCall::Invalid { .. }));
+        assert!(matches!(parse("run_command", "[1]", &offered, &d), ToolCall::Invalid { .. }));
+        assert!(matches!(parse("rm_everything", "{}", &offered, &d), ToolCall::Invalid { .. }));
+        assert!(matches!(parse("click_element", r#"{"mark":3}"#, &offered, &d), ToolCall::Invalid { .. }));
+        let home = home_dir();
+        let c = parse("read_file", r#"{"path":"~/x.txt","limit":9000}"#, &offered, &d);
+        assert_eq!(c, ToolCall::ReadFile { path: home.join("x.txt"), offset: None, limit: Some(400) });
+    }
+
+    #[test]
+    fn typing_requires_a_text_control_including_terminal_and_multiline_editors() {
+        let mut o = opts();
+        o.desktop_control = true;
+        o.set_of_marks = true;
+        let cancel = AtomicBool::new(false);
+        let mut d = Desktop::new(&o, &cancel, std::env::temp_dir());
+        let offered = names(&schemas(&o, (1440, 900)));
+        for role in ["list", "button", "textinput", "multilinetextinput", "searchinput", "passwordinput"] {
+            d.marks = vec![crate::desktop::Mark {
+                id: MarkId(1),
+                role: role.into(),
+                label: "control".into(),
+                state: String::new(),
+                area: crate::desktop::Area { x: 0.0, y: 0.0, w: 100.0, h: 20.0 },
+                place: "window".into(),
+            }];
+            let typed = parse("type_into", r#"{"mark":1,"text":"hello"}"#, &offered, &d);
+            if matches!(role, "list" | "button") {
+                assert!(matches!(typed, ToolCall::Invalid { .. }), "{role}: {typed:?}");
+            } else {
+                assert!(matches!(typed, ToolCall::TypeInto { .. }), "{role}: {typed:?}");
+            }
+            assert!(matches!(parse("click_element", r#"{"mark":1}"#, &offered, &d), ToolCall::ClickElement { .. }));
+        }
+    }
+
+    #[test]
+    fn edits_must_match_once() {
+        let dir = std::env::temp_dir().join(format!("tasuke-edit-{}", crate::ids::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.toml");
+        std::fs::write(&f, "theme = \"night\"\nx = 1\nx = 1\n").unwrap();
+        let o = opts();
+        let cancel = AtomicBool::new(false);
+        let d = Desktop::new(&o, &cancel, dir.clone());
+        let offered = names(&schemas(&o, (1, 1)));
+        let args = |old: &str| json!({"path": f, "old": old, "new": "theme = \"day\""}).to_string();
+        assert!(matches!(parse("edit_file", &args("x = 1"), &offered, &d), ToolCall::Invalid { .. }));
+        assert!(matches!(parse("edit_file", &args("nope"), &offered, &d), ToolCall::Invalid { .. }));
+        let call = parse("edit_file", &args("theme = \"night\""), &offered, &d);
+        let ToolCall::EditFile { diff, .. } = &call else { panic!("{call:?}") };
+        assert!(diff.contains("-theme = \"night\"") && diff.contains("+theme = \"day\""));
+        let mut d = d;
+        let out = execute(&call, &o, &mut d, &cancel, false);
+        assert_eq!(out.output.status, ToolStatus::Done);
+        assert!(std::fs::read_to_string(&f).unwrap().starts_with("theme = \"day\""));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_keep_their_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tasuke-write-{}", crate::ids::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("s.sh");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o750)).unwrap();
+        write_file(&f, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o750);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reading_pages_and_spots_binaries() {
+        let dir = std::env::temp_dir().join(format!("tasuke-read-{}", crate::ids::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("l.txt");
+        std::fs::write(&f, (1..=1000).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        let o = read_file(&f, Some(10), Some(5));
+        assert!(
+            o.text.contains("(lines 10–14 of 1000)") && o.text.contains("line 14\n") && !o.text.contains("line 15")
+        );
+        assert!(o.truncated);
+        std::fs::write(&f, b"\x00\x01binary").unwrap();
+        assert!(read_file(&f, None, None).text.contains("binary file"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_vision_tools_work_without_desktop_control_or_act() {
+        let mut o = opts();
+        o.act = false;
+        o.desktop_control = false;
+        o.vision = true;
+        o.screen_vision = true;
+        let offered = names(&schemas(&o, (1024, 576)));
+        assert!(offered.contains(&"look_at_screen".to_owned()));
+        assert!(offered.contains(&"zoom_screen".to_owned()));
+        assert!(!offered.contains(&"click".to_owned()));
+        assert!(!offered.contains(&"type_text".to_owned()));
+
+        let cancel = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(format!("tasuke-vision-tool-{}", crate::ids::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Desktop::new(&o, &cancel, dir.clone());
+        let frame = std::sync::Arc::new(crate::vision::CapturedFrame::from_rgba(
+            1,
+            crate::vision::CaptureTarget::FocusedWindow,
+            1920,
+            1080,
+            vec![128u8; 1920 * 1080 * 4],
+            Some(crate::vision::WindowContext {
+                id: Some(7),
+                title: "World of Warcraft".into(),
+                app_id: "wow.exe".into(),
+                output: None,
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            }),
+            9,
+        ));
+        d.attach_preflight(frame);
+
+        let look = parse("look_at_screen", r#"{}"#, &offered, &d);
+        assert_eq!(approval(&look, &o, false), Approval::None);
+        let out = execute(&look, &o, &mut d, &cancel, false);
+        assert_eq!(out.output.status, ToolStatus::Done);
+        assert!(out.image.as_ref().is_some_and(|p| p.exists()));
+        assert!(out.for_model.contains("World of Warcraft"));
+
+        let zoom = parse("zoom_screen", r#"{"x":100,"y":50,"width":200,"height":120}"#, &offered, &d);
+        assert_eq!(approval(&zoom, &o, false), Approval::None);
+        let zout = execute(&zoom, &o, &mut d, &cancel, false);
+        assert_eq!(zout.output.status, ToolStatus::Done);
+        assert!(zout.image.as_ref().is_some_and(|p| p.exists()));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_tools_store_recall_and_update_state() {
+        let dir = std::env::temp_dir().join(format!("tasuke-mem-tools-{}", crate::ids::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut o = opts();
+        o.data_dir = crate::options::DataDir::new(&dir);
+        let cancel = AtomicBool::new(false);
+        let mut d = Desktop::new(&o, &cancel, dir.clone());
+        let offered = names(&schemas(&o, (1024, 576)));
+        assert!(offered.contains(&"recall_memory".to_owned()));
+        assert!(offered.contains(&"update_state".to_owned()));
+
+        let rem = parse(
+            "remember",
+            r#"{"text":"Farming Scarlet Monastery Graveyard for silk cloth","category":"game","tags":["wow","gold"],"pinned":true}"#,
+            &offered,
+            &d,
+        );
+        let out = execute(&rem, &o, &mut d, &cancel, false);
+        assert_eq!(out.output.status, ToolStatus::Done);
+        assert!(out.memory_changed);
+
+        let rec = parse("recall_memory", r#"{"query":"Scarlet silk","category":"game","limit":4}"#, &offered, &d);
+        let rout = execute(&rec, &o, &mut d, &cancel, false);
+        assert_eq!(rout.output.status, ToolStatus::Done);
+        assert!(rout.for_model.contains("Scarlet Monastery"));
+
+        let st = parse(
+            "update_state",
+            r#"{"scope":"wow","key":"zone","value":"Tirisfal Glades"}"#,
+            &offered,
+            &d,
+        );
+        let sout = execute(&st, &o, &mut d, &cancel, false);
+        assert_eq!(sout.output.status, ToolStatus::Done);
+        assert!(sout.memory_changed);
+        assert_eq!(
+            Memory::load(&o.data_dir).unwrap().get_state("wow", "zone").unwrap().as_deref(),
+            Some("Tirisfal Glades")
+        );
+
+        // Raw SQLite tools: non-destructive CREATE/INSERT + REGEXP query work with Approval::None.
+        assert!(offered.contains(&"memory_query".to_owned()));
+        assert!(offered.contains(&"memory_exec".to_owned()));
+        let create = parse(
+            "memory_exec",
+            r#"{"sql":"CREATE TABLE quests(id INT PRIMARY KEY, name TEXT); INSERT INTO quests VALUES (1, 'Tiger Mastery');","purpose":"Track quests"}"#,
+            &offered,
+            &d,
+        );
+        assert_eq!(approval(&create, &o, false), Approval::None);
+        let cout = execute(&create, &o, &mut d, &cancel, false);
+        assert_eq!(cout.output.status, ToolStatus::Done);
+        assert!(cout.memory_changed);
+
+        let q = parse("memory_query", r#"{"sql":"SELECT name FROM quests WHERE name REGEXP '^Tiger'"}"#, &offered, &d);
+        assert_eq!(approval(&q, &o, false), Approval::None);
+        let qout = execute(&q, &o, &mut d, &cancel, false);
+        assert_eq!(qout.output.status, ToolStatus::Done);
+        assert!(qout.for_model.contains("Tiger Mastery"));
+
+        // Destructive SQL asks approval; protected core-table mutation is refused outright.
+        let drop_custom = parse("memory_exec", r#"{"sql":"DROP TABLE quests"}"#, &offered, &d);
+        assert!(matches!(approval(&drop_custom, &o, false), Approval::Ask { .. }));
+        let drop_core = parse("memory_exec", r#"{"sql":"DROP TABLE notes"}"#, &offered, &d);
+        assert!(matches!(approval(&drop_core, &o, false), Approval::Refused { .. }));
+
+        // Project/multi-session/global memory tools (`remember`, `tag_memory`, `recall_memory`).
+        drop(d);
+        o.project = Some("wow-quest-pilot".into());
+        o.session = Some(crate::ids::SessionId::parse("20261207-1111").unwrap());
+        let mut d = Desktop::new(&o, &cancel, dir.clone());
+        let scoped = parse(
+            "remember",
+            r#"{"text":"QuestPilotStockades saves per-character","projects":["current"],"sessions":["current","20261207-2222"]}"#,
+            &offered,
+            &d,
+        );
+        let sout = execute(&scoped, &o, &mut d, &cancel, false);
+        assert_eq!(sout.output.status, ToolStatus::Done);
+        assert!(sout.for_model.contains("@wow-quest-pilot"), "{}", sout.for_model);
+        assert!(sout.for_model.contains("2 session(s)"), "{}", sout.for_model);
+
+        let tag_call = parse(
+            "tag_memory",
+            r#"{"id":"m2","add_sessions":["20261207-3333"],"add_projects":["sekka"]}"#,
+            &offered,
+            &d,
+        );
+        assert_eq!(approval(&tag_call, &o, false), Approval::None);
+        let tout = execute(&tag_call, &o, &mut d, &cancel, false);
+        assert_eq!(tout.output.status, ToolStatus::Done);
+        assert!(tout.memory_changed);
+        assert!(tout.for_model.contains("@sekka"), "{}", tout.for_model);
+        assert!(tout.for_model.contains("20261207-3333"), "{}", tout.for_model);
+
+        let gsearch = parse("recall_memory", r#"{"query":"*","scope":"global"}"#, &offered, &d);
+        let gout = execute(&gsearch, &o, &mut d, &cancel, false);
+        assert!(gout.for_model.contains("Scarlet Monastery"), "{}", gout.for_model);
+        assert!(!gout.for_model.contains("QuestPilotStockades"), "{}", gout.for_model);
+
+        let ssearch = parse(
+            "recall_memory",
+            r#"{"query":"Stockades","scope":"session","session":"20261207-3333"}"#,
+            &offered,
+            &d,
+        );
+        let ssout = execute(&ssearch, &o, &mut d, &cancel, false);
+        assert!(ssout.for_model.contains("QuestPilotStockades"), "{}", ssout.for_model);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn approvals_follow_the_modes() {
+        let mut o = opts();
+        let root =
+            ToolCall::RunAsRoot { command: "systemctl restart x".into(), purpose: String::new(), timeout_seconds: 60 };
+        assert!(matches!(approval(&root, &o, false), Approval::AskRoot { .. }));
+        let click = ToolCall::Click { at: ScreenPoint { x: 1.0, y: 1.0 }, button: MouseButton::Left };
+        assert!(matches!(approval(&click, &o, false), Approval::Refused { .. }));
+        o.desktop_control = true;
+        assert!(matches!(approval(&click, &o, false), Approval::Ask { .. }));
+        assert_eq!(approval(&click, &o, true), Approval::None);
+        o.act = false;
+        assert!(matches!(approval(&root, &o, false), Approval::Refused { .. }));
+        assert_eq!(approval(&ToolCall::LoadSkill { name: "x".into(), section: None }, &o, false), Approval::None);
+        assert_eq!(approval(&ToolCall::SearchConversations { query: "x".into() }, &o, false), Approval::None);
+        assert!(matches!(
+            approval(&ToolCall::ReadClipboard { offset: None, max_chars: None }, &o, false),
+            Approval::Refused { .. }
+        ));
+        assert!(!names(&schemas(&o, (1024, 576))).contains(&"read_clipboard".to_owned()));
+        o.clipboard = true;
+        assert_eq!(
+            approval(&ToolCall::ReadClipboard { offset: None, max_chars: None }, &o, false),
+            Approval::None
+        );
+        assert!(names(&schemas(&o, (1024, 576))).contains(&"read_clipboard".to_owned()));
+    }
+
+    #[test]
+    fn auto_approve_commands_and_generic_tool_gating() {
+        let mut o = opts();
+        let var_cmd = ToolCall::RunCommand {
+            command: r#"base="$HOME/work"; ls "$base""#.into(),
+            purpose: "Inspect files".into(),
+            timeout_seconds: 60,
+        };
+        let dangerous = ToolCall::RunCommand {
+            command: "rm -rf ~".into(),
+            purpose: "Wipe home".into(),
+            timeout_seconds: 60,
+        };
+        let root = ToolCall::RunAsRoot {
+            command: "systemctl restart foo".into(),
+            purpose: "Restart foo".into(),
+            timeout_seconds: 60,
+        };
+
+        // By default, var assignment asks.
+        assert!(matches!(approval(&var_cmd, &o, false), Approval::Ask { .. }));
+        // Turning on auto_approve_commands runs Ask commands without prompting,
+        // while hard refusals and root commands remain strictly guarded.
+        o.auto_approve_commands = true;
+        assert_eq!(approval(&var_cmd, &o, false), Approval::None);
+        assert!(matches!(approval(&dangerous, &o, false), Approval::Refused { .. }));
+        assert!(matches!(approval(&root, &o, false), Approval::AskRoot { .. }));
+        // Act=off still blocks non-read-only commands even if auto_approve_commands is true.
+        o.act = false;
+        assert!(matches!(approval(&var_cmd, &o, false), Approval::Refused { .. }));
+
+        // Disabling generic tools hides their schemas and refuses calls.
+        o.act = true;
+        o.tools.generic.memory_sql = false;
+        o.tools.generic.run_command = false;
+        let offered = names(&schemas(&o, (1024, 576)));
+        assert!(!offered.contains(&"memory_query".to_owned()));
+        assert!(!offered.contains(&"memory_exec".to_owned()));
+        assert!(!offered.contains(&"run_command".to_owned()));
+        assert!(matches!(
+            approval(&ToolCall::MemoryQuery { sql: "SELECT 1".into() }, &o, false),
+            Approval::Refused { .. }
+        ));
+        assert!(matches!(approval(&var_cmd, &o, false), Approval::Refused { .. }));
+    }
+
+    #[test]
+    fn clipboard_mime_selection_and_pagination_preserve_large_exports() {
+        assert_eq!(
+            select_clipboard_text_mime(&["image/png".into(), "text/plain;charset=utf-8".into(), "text/plain".into()])
+                .as_deref(),
+            Some("text/plain;charset=utf-8")
+        );
+        assert_eq!(select_clipboard_text_mime(&["image/png".into(), "image/jpeg".into()]), None);
+        assert_eq!(
+            select_clipboard_text_mime(&["application/json".into()]).as_deref(),
+            Some("application/json")
+        );
+
+        // Large single-line export (like a WoW character JSON/base64 export) paginates losslessly.
+        let export = "A".repeat(1200) + &"B".repeat(800);
+        let p1 = paginate_clipboard_text(&export, Some(0), Some(1000), false);
+        assert!(p1.truncated);
+        assert!(p1.text.starts_with(&"A".repeat(1000)));
+        assert!(p1.text.contains("offset=1000"));
+        let p2 = paginate_clipboard_text(&export, Some(1000), Some(1000), false);
+        assert!(!p2.truncated);
+        assert!(p2.text.starts_with(&("A".repeat(200) + &"B".repeat(800))));
+    }
+}

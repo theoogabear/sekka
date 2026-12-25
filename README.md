@@ -244,6 +244,59 @@ other desktops, and Super in Aizome.
 
 *Current application in Tatami, in a NixOS test VM.*
 
+### Tasuke: help with your computer, in your own words
+
+Ask Tasuke 助, Sekka's assistant, in your own words: "my sound stopped
+working", "why is my disk filling up?", "how do I share my screen?", or
+anything else you'd ask a knowledgeable friend. It thinks with your own
+ChatGPT plan or Anthropic key, or with a model running on your own graphics
+card, in which case nothing you ask, and nothing it sees on your computer,
+is sent anywhere.
+
+It looks before it acts. Reading logs, settings and system state happens at
+once; anything that would change something appears as a card with the exact
+command or file change and why Tasuke wants it, and runs only when
+you press **Run**. Administrator changes then ask for your password, as
+any other app would. It won't end your session, delete your files or weaken
+your security to make something work. It knows Sekka and Aizome from
+guides checked against their source, and it says so when it isn't sure.
+
+**Give my computer a check-up** looks over services, errors, disk space,
+memory, updates, network and battery, and reports what needs attention
+first. A weekly check-up can run on its own and stays quiet unless
+something is wrong. With **Mouse and keys** on, it can also do things on
+your screen for you, such as switching the theme or making a note, pressing
+the controls Aizome's apps describe to it.
+
+Its **Model** settings look at your computer's graphics memory (or shared
+memory on machines that have it) and recommend models that fit, with who
+made each one, where it comes from, its licence, and how it did in Sekka's
+own evaluations. You choose, download once, and switch any time.
+**Compare models** puts every model Sekka measured side by side, local and
+cloud, and **Time it** times any of them on your computer.
+
+What it remembers between conversations is yours to read and change, in its
+**Memory** settings: the notes it made, the tables it keeps, and what each
+backup holds before you go back to one. **Prompt** shows what Tasuke is told
+before every conversation; rewrite it to suit you, and go back to the
+built-in one whenever you like.
+
+[![Tasuke explaining a full disk and asking before it frees space](desktop/aizome/docs/screenshots/tasuke/night-diagnose.png)](desktop/aizome/docs/screenshots/tasuke/night-diagnose.png)
+
+*A made-up conversation (the window's `diagnose` fixture) in Aizome's Night theme.*
+
+You choose what it thinks with when you first open it. With your own account,
+it uses the strongest models there are: sign in with a ChatGPT plan, or paste
+an OpenAI or Anthropic API key (it stays in your keyring, and the company
+bills it by use). While one of those is in use, what you ask and what Tasuke
+sees is sent to that company, and the window says so wherever the model
+shows. Running a model yourself needs a graphics card with at least 8 GB of
+memory, or shared memory fast enough for one; on a laptop without either it
+still works, slowly. Smaller models make more mistakes, and the window says
+how each one measured. Either way, commands wait for your **Run**. Using the
+mouse and keys works best in Aizome's own apps. It is opt-in for now
+(`programs.tasuke.enable`), not yet one of Genkan's choices.
+
 ### Prefer a familiar desktop?
 
 Plasma, GNOME and Xfce are available too. Multiple installed desktops share your account and one login screen: Aizome's own when Aizome is installed, listing every desktop you chose, and GDM when GNOME is, since GNOME locks its screen only under GDM (`calamares.loginScreen` chooses otherwise).

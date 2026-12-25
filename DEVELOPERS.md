@@ -3460,6 +3460,140 @@ real machine's live session under build load for about 15 minutes.
 ganymede's results. Per-application time slices and sched-ext schedulers are
 held for later, in [docs/interactive-scheduling.md](docs/interactive-scheduling.md).
 
+## Local models and agent evaluations
+
+`legacyPackages.x86_64-linux.local-models` (`nix/local-models.nix`) builds
+llama.cpp with CUDA for the RTX 50 series (SM120 only, so the build is short)
+and `sekka-model-server`, which downloads the models pinned in
+`tests/agent-evals/models.toml` and serves any of them behind one
+OpenAI-compatible endpoint: llama.cpp as a local process, vLLM and SGLang in
+their pinned upstream containers under rootless Docker, given the GPU devices
+and the host driver directly (no NVIDIA container toolkit). CUDA is unfree,
+so none of this is in `checks`, the ISO or installed systems.
+[docs/local-models.md](docs/local-models.md) compares the runtimes measured on
+runnymede's RTX 5090 and recommends models.
+
+`legacyPackages.x86_64-linux.agent-evals` (`tests/agent-evals`) breaks a
+Sekka system with Aizome in a disposable VM and lets a local model fix it
+through a root shell, or use the desktop through screenshots and the
+compositor's input, then checks the machine. Each scenario is validated
+with no agent (its check fails) and a known fix (its check passes without
+collateral damage) before it scores a model.
+[tests/agent-evals/README.md](tests/agent-evals/README.md) describes the
+machine, the scenarios and grading;
+[docs/agent-evals](docs/agent-evals/README.md) holds results and analysis.
+The diagnostics run in a bare tool loop or, with `--agent omp`, in
+oh-my-pi inside the VM (the flake's `omp` input) against the same model
+server; `agent-evals.demo-driver` records a demonstration of one fix on
+a 1920×1080 screen with Aizome's own screen recorder.
+The skills in `.agents/skills/sekka-agent-evals` and
+`.agents/skills/sekka-troubleshooting` cover running the evaluations and
+diagnosing a Sekka machine.
+
+```sh
+nix run .#local-models.serve -- download qwen3.8-27b
+nix run .#agent-evals.run -- --agent oracle --track diagnostics
+nix run .#agent-evals.run -- --models qwen3.8-27b --track diagnostics --parallel 4
+```
+
+## Tasuke, the local assistant
+
+Tasuke 助 (its generic name is Assistant) is an agent that runs on the machine's own
+GPU or CPU. [apps/tasuke/DESIGN.md](apps/tasuke/DESIGN.md) is the contract
+between its pieces:
+
+- `apps/tasuke` is its own Cargo workspace. `tasuke-models` detects the
+  hardware, reads the eval-backed catalog (`catalog/models.toml`, every
+  file pinned by sha256), works out what fits and recommends per role,
+  downloads with resume, and runs llama.cpp in router mode.
+  `tasuke-agent` is the loop, tools, command policy, context, skills,
+  memory and sessions. `tasuke-cli` is `tasuke` (`hardware`, `recommend`,
+  `models`, `download`, `use`, `server`, `ask`, `checkup`);
+  `tasuke-helper` runs one approved command as root behind pkexec.
+- `desktop/aizome/apps/tasuke` is the window, `aizome-tasuke`
+  (`org.aizome.Tasuke`), on the same libraries. `--fixture NAME` plays
+  made-up conversations and machines for screenshots and golden renders.
+- `apps/tasuke/skills` holds the knowledge loaded on demand. Each skill
+  was checked against this repository's source; `skills/README.md` lists
+  what each was checked against.
+
+How a turn stays safe and fast:
+
+- **Approvals.** `policy.rs` classifies every command default-deny: a
+  bash-faithful lexer, a per-program allowlist of read-only forms, private
+  paths that ask, and refusals (ending the session, wiping home, stopping
+  Tasuke's server) that look through sudo, `bash -c`, eval and pipes into
+  shells. Commands run as `bash --noprofile --norc` in the home folder
+  with `BASH_ENV`, `ENV` and exported functions removed, so what the
+  policy read is what runs. Root goes through `tasuke-helper` and the
+  polkit action `io.github.bitemyapp.Tasuke.run-as-root`.
+- **Context.** The system prompt is short and stable (llama.cpp's prompt
+  cache keeps hitting); a Rust-gathered environment block opens each
+  conversation; old screenshots drop out, old outputs become stubs at
+  55 % of the context, and the model summarizes past 75 %.
+- **Robustness.** Text tool calls are recovered, malformed ones are
+  told back, a reply that turns into a loop is cut off and resampled,
+  and a turn starts `tasuke-llm.service` when Tasuke's port is dead.
+- **Desktop.** Kit apps report their controls (`AIZOME_KIT_INSPECT`);
+  Tasuke numbers them on the screenshot and in a list (set-of-marks) so
+  models click `[7]` rather than guess pixels.
+
+`programs.tasuke` (`apps/tasuke/nix/module.nix`) installs the package and
+the helper's polkit action and runs the user unit `tasuke-llm.service`
+(llama.cpp's router on 127.0.0.1:8737, `Nice=10`, `CPUWeight=20`,
+`IOWeight=20`, idle unload); `checkup.enable` adds a weekly read-only
+check-up that notifies only when something needs attention. It is opt-in
+and not part of `calamares.nixosModules.desktops`.
+
+```sh
+# The libraries, CLI and helper; the window; the VM test with a scripted model
+bash -c 'cd apps/tasuke && cargo test'
+bash -c 'cd desktop/aizome && cargo test -p aizome-tasuke'
+nix build .#checks.x86_64-linux.tasuke-vm
+# The window on Aizome: Run as administrator, and a password typed into the
+# shell's real polkit dialog (no rule stands in for it)
+nix build .#checks.x86_64-linux.tasuke-dialog
+# First run downloading a real model from Hugging Face through the window
+# (needs the internet, so not a check: run the driver outside the sandbox)
+nix build .#tasuke-download.driver && ./result/bin/nixos-test-driver
+# The window on Aizome answering through a real model: start `tasuke server
+# start` on the host with port 18737, then name its key (not a check either)
+nix build .#tasuke-live.driver
+TASUKE_LIVE_KEY=$XDG_RUNTIME_DIR/tasuke/api-key ./result/bin/nixos-test-driver
+# The window on a real model without a VM, in the kit's test harness
+bash -c 'cd desktop/aizome && cargo test -p aizome-tasuke --test live_model -- --ignored'
+```
+
+The evaluations grade the product itself: `run.py --agent tasuke` runs
+`tasuke ask` inside the VM (as root, its commands as alice through
+`--user-prefix as-alice`, every approval granted) against the host's
+server. `SEKKA_EVAL_TASUKE` names a store path holding `bin/tasuke`,
+`libexec/tasuke-helper` and `share/tasuke/skills` (the VM shares the
+host's store). `--marks` turns on set-of-marks for computer use. The harness
+may answer one explicit permission request with a reply limited to the original
+task; it does not answer every question or accept optional closing offers.
+`--followup-policy legacy-yes` retains the old unconditional reply for controlled
+comparisons. The decision uses only the visible answer, and first-turn task and
+invariant checks are recorded separately from final results. See the evaluation
+README for the policy's limits and the matched-comparison runner.
+
+For staged model comparisons, `--param KEY=JSON`, `--max-tokens`,
+`--keep-reasoning`, `--seed` and `--tasuke-note` record explicit experimental
+conditions without changing the faults or skills. `tests/agent-evals/capacity.py`
+measures loaded and peak GPU memory, host RSS, prefill and decode at specified
+context, slot, KV and batch settings; see the evaluation README for commands.
+The [small-model and memory report](docs/agent-evals/small-models-2026-11.md)
+separates measured allocations from estimates for other hardware.
+
+The local agent retries one empty model reply without repeating any executed
+tool. A local context rejection after normal compaction can trim even recent
+long tool results once, keeping call/result pairs and retrying without tool
+replay. Local chat requests coalesce adjacent user messages (including a summary
+followed by the retained request), preserving images and tool boundaries for
+templates that require alternating roles. The model server explicitly fixes
+its prefill batches, disables the separate host prompt cache and bounds partial
+context checkpoints; the fit accounts for those checkpoints on shared memory.
+
 ## Boot splash
 
 Genkan writes `calamares.bootSplash.enable = true;` into every installation; the
